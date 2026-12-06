@@ -385,7 +385,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function isReservedVanishPath(relativePath: string): boolean {
-  return relativePath === '.vanish' || relativePath.startsWith('.vanish/');
+  const lower = relativePath.toLowerCase();
+  return lower === '.vanish' || lower.startsWith('.vanish/');
 }
 
 function isValidRewriteSource(value: unknown): value is string {
@@ -395,10 +396,11 @@ function isValidRewriteSource(value: unknown): value is string {
   if (!value.startsWith('/') || /[\x00-\x1F\x7F\s\\?#]/.test(value) || value.includes('//')) {
     return false;
   }
-  if (value === '/.vanish' || value.startsWith('/.vanish/')) {
+  const segments = value.slice(1).split('/');
+  const firstLower = segments[0].toLowerCase();
+  if (firstLower === '.vanish' || firstLower.startsWith('.vanish*')) {
     return false;
   }
-  const segments = value.slice(1).split('/');
   return !segments.some(segment => segment === '.' || segment === '..');
 }
 

@@ -313,6 +313,16 @@ describe('site settings contract and serveSite extraction', () => {
           keepUntil: null,
         },
       });
+
+      // Expired site -> 410
+      sqlite.prepare('UPDATE sites SET expires_at = ? WHERE id = ?')
+        .run('2020-01-01T00:00:00.000Z', draft.id);
+      const expired = await api(FREE_KEY, `/sites/${draft.id}/settings`, {
+        method: 'PATCH',
+        body: { presentation: 'mobile' },
+      });
+      expect(expired.status).toBe(410);
+      expect(await expired.json()).toMatchObject({ code: 'site_expired' });
     });
 
     it('rejects invalid settings on POST /sites, publish, and replacement publish without mutating state', async () => {

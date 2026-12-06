@@ -731,11 +731,6 @@ sites.post('/sites/:id/publish', async (c) => {
     return c.json(quota, 413);
   }
 
-  const preparedAccess = await preparePublishedSiteAccess(c.env, site.id, auth.userId ? auth.tier : null, payload.access);
-  if (!preparedAccess.ok) {
-    return c.json({ error: preparedAccess.error, code: preparedAccess.code }, preparedAccess.status);
-  }
-
   let settingsPatch: SiteSettingsInput | null = null;
   if (payload.settings !== undefined) {
     const validatedSettings = validateSettingsInput(payload.settings);
@@ -743,6 +738,11 @@ sites.post('/sites/:id/publish', async (c) => {
       return c.json(structuredError(validatedSettings.code, validatedSettings.error, 400), 400);
     }
     settingsPatch = validatedSettings.value;
+  }
+
+  const preparedAccess = await preparePublishedSiteAccess(c.env, site.id, auth.userId ? auth.tier : null, payload.access);
+  if (!preparedAccess.ok) {
+    return c.json({ error: preparedAccess.error, code: preparedAccess.code }, preparedAccess.status);
   }
 
   const publishedAt = freshSite.published_at || new Date().toISOString();
@@ -846,11 +846,6 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     return c.json(quota, 413);
   }
 
-  const preparedAccess = await preparePublishedSiteAccess(c.env, target.id, user.tier, payload.access);
-  if (!preparedAccess.ok) {
-    return c.json({ error: preparedAccess.error, code: preparedAccess.code }, preparedAccess.status);
-  }
-
   let settingsPatch: SiteSettingsInput | null = null;
   if (payload.settings !== undefined) {
     const validatedSettings = validateSettingsInput(payload.settings);
@@ -858,6 +853,11 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       return c.json(structuredError(validatedSettings.code, validatedSettings.error, 400), 400);
     }
     settingsPatch = validatedSettings.value;
+  }
+
+  const preparedAccess = await preparePublishedSiteAccess(c.env, target.id, user.tier, payload.access);
+  if (!preparedAccess.ok) {
+    return c.json({ error: preparedAccess.error, code: preparedAccess.code }, preparedAccess.status);
   }
 
   const oldFiles = await listSiteObjectKeys(c.env, target.id);
