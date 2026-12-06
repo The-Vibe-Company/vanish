@@ -46,6 +46,10 @@ function retiredSlugConflict(excludeCollectionId = 'NULL'): string {
   ].join(' OR ');
 }
 
+const ACTIVE_RESERVATION_CONFLICT = `EXISTS (
+  SELECT 1 FROM domain_reservations WHERE slug IN (?1, ?2)
+)`;
+
 // SQLite CASE evaluates only the chosen branch. The identifiable JSON path error
 // aborts the entire D1 batch before any files, snapshots or settings can change.
 export function buildAssertSlugAvailableForSiteStatement(
@@ -61,7 +65,7 @@ export function buildAssertSlugAvailableForSiteStatement(
       ) OR EXISTS (
         SELECT 1 FROM sites
         WHERE deleted_at IS NULL AND id IS NOT ?5 AND (id IN (?1, ?2) OR slug IN (?1, ?2))
-      ) THEN json_extract('{}', '${SLUG_CLAIM_CONFLICT}')
+      ) OR ${ACTIVE_RESERVATION_CONFLICT} THEN json_extract('{}', '${SLUG_CLAIM_CONFLICT}')
     END
   `).bind(input.id ?? null, input.slug ?? null, input.actorOrgId ?? null, input.actorUserId ?? null, input.excludeSiteId ?? null);
 }
@@ -90,9 +94,7 @@ function buildAssertSlugAvailableForCollectionOrReservation(
       WHEN EXISTS (
         SELECT 1 FROM sites
         WHERE deleted_at IS NULL AND (id IN (?1, ?2) OR slug IN (?1, ?2))
-      ) OR EXISTS (
-        SELECT 1 FROM domain_reservations WHERE slug IN (?1, ?2)
-      ) OR EXISTS (
+      ) OR ${ACTIVE_RESERVATION_CONFLICT} OR EXISTS (
         SELECT 1 FROM collections
         WHERE deleted_at IS NULL AND id IS NOT ?5 AND (id IN (?1, ?2) OR slug IN (?1, ?2))
       ) THEN json_extract('{}', '${SLUG_CLAIM_CONFLICT}')
@@ -251,15 +253,14 @@ export async function checkSlugAvailability(
   const slug = validated.slug;
 
   // 1. Vanish namespace reservations (domain_reservations)
+  let ownedReservation = false;
   try {
     const reservation = await env.DB.prepare(`
       SELECT hostname, user_id, org_id FROM domain_reservations WHERE slug = ? LIMIT 1
     `).bind(slug).first<{ hostname: string; user_id: string | null; org_id?: string | null }>();
-    if (
-      reservation &&
-      (!options.allowOwnedReservationOrgId || resourceOrgId(reservation) !== options.allowOwnedReservationOrgId)
-    ) {
-      return { available: false, slug, reason: 'reservation' };
+    if (reservation) {
+      ownedReservation = !!options.allowOwnedReservationOrgId && resourceOrgId(reservation) === options.allowOwnedReservationOrgId;
+      if (!ownedReservation) return { available: false, slug, reason: 'reservation' };
     }
   } catch (error) {
     if (!isMissingTableError(error, 'domain_reservations')) {
@@ -296,7 +297,9 @@ export async function checkSlugAvailability(
   }
 
   // 4. Tombstones (single call site: 30-day collection tombstones + pluggable site tombstones)
-  if (await isSlugTombstoned(env, slug, options)) {
+  // A verified, already-owned namespace may provision child routes even when
+  // the reservation originally used a personal-to-team tombstone exception.
+  if (!ownedReservation && await isSlugTombstoned(env, slug, options)) {
     return { available: false, slug, reason: 'tombstone' };
   }
 

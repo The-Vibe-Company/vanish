@@ -55,7 +55,7 @@ import {
   validateVersionLabel,
 } from '../lib/site-versions.js';
 import { utcDay, visitDayLimit } from '../lib/visits.js';
-import { retireSiteChannel } from '../lib/site-health.js';
+import { archiveRetiredChannel, retireSiteChannel } from '../lib/site-health.js';
 import { siteHealthResponse } from './site-health.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
 import { orgOwnsResource, personalOrgId, requestOrgId, resolveChannelHolder } from '../lib/orgs.js';
@@ -341,7 +341,8 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
       statements.push(buildUpsertSiteSettingsStatement(c.env.DB, id, settingsPatch, { requirePreviousChange: true }));
     }
 
-    if (user && channel && channelHolderUserId) {
+    if (user && channel && channelHolderUserId && orgId) {
+      statements.push(archiveRetiredChannel(c.env.DB, orgId, channel));
       statements.push(c.env.DB.prepare(`
         DELETE FROM site_channels
         WHERE ((user_id = ? AND channel = ?) OR (org_id = ? AND channel = ?))
@@ -1327,7 +1328,7 @@ sites.delete('/sites/:id', async (c) => {
   }
 
   await deleteSiteAndVersions(c.env, site.id);
-  if (site.org_id) await retireSiteChannel(c.env.DB, site.id, site.org_id, site.published_at);
+  if (site.org_id) await retireSiteChannel(c.env.DB, site.id);
 
   return c.json({ ok: true });
 });

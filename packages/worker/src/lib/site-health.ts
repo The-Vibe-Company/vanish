@@ -78,22 +78,32 @@ export async function getSiteHealth(env: Env, identifier: string, customHostname
   };
 }
 
-export async function retireSiteChannel(db: D1Database, siteId: string, ownerId: string, publishedAt: string | null): Promise<void> {
+// Keep the last published target observable when a channel is reused for a draft.
+export function archiveRetiredChannel(db: D1Database, orgId: string, channel: string): D1PreparedStatement {
+  return buildRetiredChannelArchive(db, 'sc.org_id = ? AND sc.channel = ?', orgId, channel);
+}
+
+export async function retireSiteChannel(db: D1Database, siteId: string): Promise<void> {
   try {
     await db.batch([
-      db.prepare(`
-        INSERT OR REPLACE INTO idempotency_keys (scope, owner, idempotency_key, status, response_json, expires_at)
-        SELECT ?, sc.org_id, sc.channel, 410, json_object('siteId', sc.site_id), datetime('now', '+400 days')
-        FROM site_channels sc
-        WHERE sc.site_id = ? AND sc.org_id = ? AND ? IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM custom_domains d WHERE d.org_id = sc.org_id AND d.channel = sc.channel
-          )
-      `).bind(RETIRED_CHANNEL_SCOPE, siteId, ownerId, publishedAt),
+      buildRetiredChannelArchive(db, 'sc.site_id = ?', siteId),
       db.prepare('DELETE FROM site_channels WHERE site_id = ?').bind(siteId),
     ]);
   } catch (error) {
     // Older self-hosted schemas predate channels.
     if (!(error instanceof Error) || !error.message.includes('no such table')) throw error;
   }
+}
+
+function buildRetiredChannelArchive(db: D1Database, filter: string, ...params: string[]): D1PreparedStatement {
+  return db.prepare(`
+    INSERT OR REPLACE INTO idempotency_keys (scope, owner, idempotency_key, status, response_json, expires_at)
+    SELECT ?, sc.org_id, sc.channel, 410, json_object('siteId', sc.site_id), datetime('now', '+400 days')
+    FROM site_channels sc JOIN sites s ON s.id = sc.site_id
+    WHERE ${filter} AND s.published_at IS NOT NULL
+      AND (s.deleted_at IS NOT NULL OR datetime(s.expires_at) <= datetime('now'))
+      AND EXISTS (
+        SELECT 1 FROM custom_domains d WHERE d.org_id = sc.org_id AND d.channel = sc.channel
+      )
+  `).bind(RETIRED_CHANNEL_SCOPE, ...params);
 }

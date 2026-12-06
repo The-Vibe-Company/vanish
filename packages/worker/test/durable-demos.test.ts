@@ -628,14 +628,19 @@ describe('durable demo public seams', () => {
     expect((await create({ slug: 'aged-collection' }, OTHER)).slug).toBe('aged-collection');
   });
 
-  it('keeps retired slug health unchanged when its owner creates a replacement draft', async () => {
+  it.each(['explicit deletion', 'expiry cleanup'])('preserves retired health across a draft after %s', async mode => {
     const published = await create({ slug: 'retired-health', channel: 'retired-health' });
     await publish(published);
     sqlite.prepare(`
       INSERT INTO custom_domains (hostname, user_id, channel, status)
       VALUES ('retired.example.com', 'owner', 'retired-health', 'active')
     `).run();
-    expect((await call(`/sites/${published.id}`, { method: 'DELETE', key: PRO })).status).toBe(200);
+    if (mode === 'expiry cleanup') {
+      sqlite.prepare("UPDATE sites SET expires_at = datetime('now', '-1 day') WHERE id = ?").run(published.id);
+      await scheduled(now);
+    } else {
+      expect((await call(`/sites/${published.id}`, { method: 'DELETE', key: PRO })).status).toBe(200);
+    }
     const probes = [
       new URL('.vanish/health', published.url).href,
       'https://retired.example.com/.vanish/health',
@@ -658,7 +663,7 @@ describe('durable demo public seams', () => {
     expect(await byDraftId.json()).toEqual(await (await call('/sites/unknown/health')).json());
   });
 
-  it.each(['active', 'retired'])('rolls back the replacement batch when a competing %s slug claim appears', async claim => {
+  it.each(['active', 'retired', 'reservation'])('rolls back the replacement batch when a competing %s slug claim appears', async claim => {
     const target = await create({ slug: 'replacement-target' });
     await publish(target);
     const response = await call(`/sites/${target.id}/replacements`, { method: 'POST', key: PRO, body: DEMO });
@@ -674,10 +679,17 @@ describe('durable demo public seams', () => {
 
     const batch = env.DB.batch.bind(env.DB);
     const spy = vi.spyOn(env.DB, 'batch').mockImplementationOnce(async statements => {
-      sqlite.prepare(`
-        INSERT INTO sites (id, user_id, slug, name, root_path, published_at, deleted_at)
-        VALUES ('concurrent-claim', 'other', 'replacement-contested', 'Competing site', 'index.html', datetime('now'), ?)
-      `).run(claim === 'retired' ? new Date().toISOString() : null);
+      if (claim === 'reservation') {
+        sqlite.prepare(`
+          INSERT INTO domain_reservations (hostname, slug, user_id, org_id)
+          VALUES ('replacement-contested.vanish.sh', 'replacement-contested', 'other', 'porg_other')
+        `).run();
+      } else {
+        sqlite.prepare(`
+          INSERT INTO sites (id, user_id, slug, name, root_path, published_at, deleted_at)
+          VALUES ('concurrent-claim', 'other', 'replacement-contested', 'Competing site', 'index.html', datetime('now'), ?)
+        `).run(claim === 'retired' ? new Date().toISOString() : null);
+      }
       return batch(statements);
     });
     try {
@@ -721,6 +733,41 @@ describe('durable demo public seams', () => {
       expect(await denied.json()).toMatchObject({ code: 'slug_tombstoned' });
     }
     expect((await create({ slug: 'personal-move' }, myTeamKey)).url).toBe(original.url);
+  });
+
+  it('provisions a team child hostname after the owner reclaims their personal slug as its namespace', async () => {
+    const original = await create({ slug: 'move-namespace' });
+    await publish(original);
+    expect((await call(`/sites/${original.id}`, { method: 'DELETE', key: PRO })).status).toBe(200);
+    sqlite.exec(`
+      INSERT INTO orgs (id, slug, name, plan) VALUES ('move-team', 'move-team', 'Move team', 'pro');
+      INSERT INTO org_members (org_id, user_id, role) VALUES ('move-team', 'owner', 'owner');
+    `);
+    const personalKey = 'vnsh_namespace_personal';
+    const serviceKey = 'vnsh_namespace_service';
+    sqlite.prepare(`
+      INSERT INTO api_keys (key_hash, user_id, org_id, kind) VALUES
+        (?, 'owner', 'move-team', 'personal'), (?, 'owner', 'move-team', 'service')
+    `).run(await hashApiKey(personalKey), await hashApiKey(serviceKey));
+    expect((await call('/domains/reservation', {
+      method: 'POST', key: personalKey, body: { slug: 'move-namespace' },
+    })).status).toBe(201);
+    await create({ slug: 'team-child-site', channel: 'team-child' }, serviceKey);
+
+    env.CLOUDFLARE_API_TOKEN = 'fixture';
+    env.CLOUDFLARE_ZONE_ID = 'fixture';
+    const hostname = 'docs.move-namespace.vanish.sh';
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => Response.json({
+      success: true,
+      result: init?.method === 'GET' ? [] : {
+        id: 'managed-fixture', hostname, status: 'active', ssl: { status: 'active' },
+      },
+    })));
+    const child = await call('/domains', {
+      method: 'POST', key: serviceKey, body: { hostname, channel: 'team-child' },
+    });
+    expect(child.status).toBe(201);
+    expect(await child.json()).toMatchObject({ hostname, parentHostname: 'move-namespace.vanish.sh', status: 'active' });
   });
 
   it('allows the same owner to reclaim deleted or expired slugs and releases tombstones after 400 days', async () => {
