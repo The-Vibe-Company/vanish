@@ -6,6 +6,13 @@ import type { SiteRoutingConfig } from './site-config.js';
 
 export type AccessMode = 'link' | 'password' | 'email';
 
+export type Presentation = 'none' | 'mobile' | 'tablet' | 'desktop';
+
+/** Server-side site settings (`settings` on site JSON). */
+export interface SiteSettingsInfo extends Partial<SiteRoutingConfig> {
+  presentation?: Presentation;
+}
+
 /** Access settings sent by the owner. Passwords never come from argv. */
 export type AccessInput =
   | { mode: 'link' }
@@ -102,6 +109,7 @@ export interface PublishSiteResult {
   expires: string | null;
   version?: SiteVersionInfo;
   access?: SiteAccessInfo;
+  settings?: SiteSettingsInfo;
 }
 
 export interface ApiError {
@@ -207,8 +215,8 @@ export interface SiteInfo {
   deleted: boolean;
   access_mode?: AccessMode;
   versionsBytes?: number;
-  settings?: Partial<SiteRoutingConfig>;
   visits?: { total: number; lastVisitAt: string | null };
+  settings?: SiteSettingsInfo;
 }
 
 export interface SiteVisits {
@@ -330,7 +338,7 @@ interface RequestOptions {
 interface PublishSiteOptions extends RequestOptions {
   access?: Exclude<AccessInput, { mode: 'link' }>;
   label?: string;
-  settings?: Partial<SiteRoutingConfig>;
+  settings?: Partial<SiteSettingsInfo>;
 }
 
 export class VanishApiError extends Error {
@@ -527,7 +535,7 @@ export class VanishClient {
       days?: number;
       access?: Exclude<AccessInput, { mode: 'link' }>;
       label?: string;
-      settings?: Partial<SiteRoutingConfig>;
+      settings?: Partial<SiteSettingsInfo>;
     },
     requestOptions?: RequestOptions,
   ): Promise<PublishSiteResult> {
@@ -687,6 +695,21 @@ export class VanishClient {
       await throwApiError(response, 'Failed to get site access');
     }
     return response.json() as Promise<SiteAccessInfo>;
+  }
+
+  async updateSiteSettings(
+    siteIdOrSlug: string,
+    settings: Partial<SiteSettingsInfo>,
+  ): Promise<{ siteId: string; settings: SiteSettingsInfo }> {
+    const response = await fetch(`${this.apiUrl}/sites/${encodeURIComponent(siteIdOrSlug)}/settings`, {
+      method: 'PATCH',
+      headers: this.jsonHeaders(),
+      body: JSON.stringify(settings),
+    });
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to update site settings');
+    }
+    return response.json() as Promise<{ siteId: string; settings: SiteSettingsInfo }>;
   }
 
   async setSiteAccess(
