@@ -31,6 +31,7 @@ export interface SiteOptions {
   domain?: string;
   passwordStdin?: boolean;
   allowEmail?: string[];
+  label?: string;
   spa?: boolean;
   cleanUrls?: boolean;
   notFound?: string;
@@ -272,6 +273,7 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
         : undefined;
     const publishOptions = {
       access: publishAccess,
+      ...(options.label !== undefined ? { label: options.label } : {}),
       ...(Object.keys(routing.patch).length ? { settings: routing.patch } : {}),
     };
     const published = isUpdate
@@ -337,6 +339,7 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       domain: customDomain,
       domainError: domainError || undefined,
       access,
+      version: published.version,
       updateCommand: canManageSite
         ? buildUpdateCommand(folder, rootPath, published.id)
         : undefined,
@@ -361,6 +364,10 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
     if (!options.json) {
       if (result.expiresInHours !== null) {
         process.stderr.write(`Expires in ${result.expiresInHours}h.\n`);
+      }
+      if (published.version) {
+        const labelPart = published.version.label ? ` (${published.version.label})` : '';
+        process.stderr.write(`Version: v${published.version.number}${labelPart}\n`);
       }
       if (canManageSite) {
         process.stderr.write(`Update this URL: ${result.updateCommand}\n`);

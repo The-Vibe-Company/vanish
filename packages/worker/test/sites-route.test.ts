@@ -381,8 +381,9 @@ describe('site routes', () => {
     expect(await request(env, `/s/${draft.id}/new.css`, {
       headers: { Cookie: accessCookie },
     })).toHaveProperty('status', 200);
+    // Free tier retains up to 3 versions, so v1's objects remain in R2 for rollback until pruned or site deleted.
     for (const key of oldKeys) {
-      expect(bucket.objects.has(key)).toBe(false);
+      expect(bucket.objects.has(key)).toBe(true);
     }
     expect(countRows('pending_r2_deletions')).toBe(0);
 
@@ -469,10 +470,10 @@ describe('site routes', () => {
     expect(events().map(event => event.name)).toContain('site_update_used');
   });
 
-  it('keeps failed old object deletes retryable after replacement publish', async () => {
+  it('keeps failed old object deletes retryable after version pruning on replacement publish', async () => {
     const key = await addUser('user1', 'free');
     const draft = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, key);
-    await uploadSiteFile(env, draft.id, draft.token, 'index.html', '<h1>old</h1>', key);
+    await uploadSiteFile(env, draft.id, draft.token, 'index.html', '<h1>v1</h1>', key);
     const [oldKey] = Array.from(bucket.objects.keys());
     await request(env, `/sites/${draft.id}/publish`, {
       method: 'POST',
@@ -481,21 +482,24 @@ describe('site routes', () => {
     bucket.failDeletes.add(oldKey);
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
-    const replacement = await request(env, `/sites/${draft.id}/replacements`, {
-      method: 'POST',
-      headers: authHeaders(key, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ rootPath: 'index.html', fileCount: 1, totalBytes: 12 }),
-    });
-    const replacementDraft = await replacement.json() as { id: string; token: string };
-    await uploadSiteFile(env, replacementDraft.id, replacementDraft.token, 'index.html', '<h1>new</h1>', key);
+    // Free tier keeps 3 versions, so v2 and v3 retain v1; v4 prunes v1 and attempts R2 deletion.
+    for (const version of ['v2', 'v3', 'v4']) {
+      const replacement = await request(env, `/sites/${draft.id}/replacements`, {
+        method: 'POST',
+        headers: authHeaders(key, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ rootPath: 'index.html', fileCount: 1, totalBytes: 12 }),
+      });
+      const replacementDraft = await replacement.json() as { id: string; token: string };
+      await uploadSiteFile(env, replacementDraft.id, replacementDraft.token, 'index.html', `<h1>${version}</h1>`, key);
 
-    const publish = await request(env, `/sites/${draft.id}/replacements/${replacementDraft.id}/publish`, {
-      method: 'POST',
-      headers: authHeaders(key, { 'Content-Type': 'application/json', 'X-Site-Token': replacementDraft.token }),
-      body: JSON.stringify({}),
-    });
+      const publish = await request(env, `/sites/${draft.id}/replacements/${replacementDraft.id}/publish`, {
+        method: 'POST',
+        headers: authHeaders(key, { 'Content-Type': 'application/json', 'X-Site-Token': replacementDraft.token }),
+        body: JSON.stringify({}),
+      });
+      expect(publish.status).toBe(200);
+    }
 
-    expect(publish.status).toBe(200);
     expect(bucket.objects.has(oldKey)).toBe(true);
     expect(hasPendingR2Deletion(oldKey)).toBe(true);
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to delete 1 pending R2 object'), expect.any(Error));

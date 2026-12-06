@@ -114,6 +114,10 @@ class StorageStatement {
   async first<T>(): Promise<T | null> {
     const normalized = this.sql.replace(/\s+/g, ' ');
 
+    if (normalized.includes('FROM site_version_files')) {
+      return { total_bytes: 0 } as T;
+    }
+
     if (normalized.includes('FROM uploads')) {
       const [userId] = this.args as [string];
       return { total_bytes: sumActive(this.db.uploads, userId) } as T;
