@@ -47,8 +47,11 @@ class CleanupBucket {
     this.objects = new Set(keys);
   }
 
-  async delete(key: string): Promise<void> {
-    this.objects.delete(key);
+  async delete(keyOrKeys: string | string[]): Promise<void> {
+    const keys = Array.isArray(keyOrKeys) ? keyOrKeys : [keyOrKeys];
+    for (const key of keys) {
+      this.objects.delete(key);
+    }
   }
 }
 
@@ -91,6 +94,9 @@ class CleanupStatement {
 
   async all<T>(): Promise<{ results: T[] }> {
     const sql = normalizeSql(this.sql);
+    if (sql.includes('FROM site_versions')) {
+      return { results: [] };
+    }
     if (sql.includes('SELECT id FROM uploads') || sql.includes('expires_at IS NOT NULL')) {
       return { results: [] };
     }
@@ -124,8 +130,10 @@ class CleanupStatement {
       return { meta: { changes: 1 } };
     }
     if (sql.includes('DELETE FROM pending_r2_deletions')) {
-      this.db.pending.delete(this.args[0] as string);
-      return { meta: { changes: 1 } };
+      for (const key of this.args as string[]) {
+        this.db.pending.delete(key);
+      }
+      return { meta: { changes: this.args.length } };
     }
     if (sql.startsWith('DELETE FROM auth_sessions') ||
         sql.startsWith('DELETE FROM idempotency_keys') ||

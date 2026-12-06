@@ -1,5 +1,6 @@
 import type { Env, Tier } from '../types.js';
 import { TIER_LIMITS } from '../types.js';
+import { getOrgVersionsBytes } from './site-versions.js';
 
 /** Active bytes (files, sites, bundles) counted against an org's quota. */
 export async function getActiveStorageBytes(env: Env, orgId: string): Promise<number> {
@@ -36,7 +37,9 @@ export async function getActiveStorageBytes(env: Env, orgId: string): Promise<nu
     bundleBytes = 0;
   }
 
-  return (uploads?.total_bytes || 0) + (sites?.total_bytes || 0) + bundleBytes;
+  const siteVersionsBytes = await getOrgVersionsBytes(env.DB, orgId);
+
+  return (uploads?.total_bytes || 0) + (sites?.total_bytes || 0) + siteVersionsBytes + bundleBytes;
 }
 
 export async function ensureStorageAvailable(
@@ -44,7 +47,13 @@ export async function ensureStorageAvailable(
   tier: Tier,
   orgId: string | null,
   incomingBytes: number,
-  options: { excludeSiteId?: string; excludeSiteIds?: string[]; excludeBundleId?: string; excludeBundleIds?: string[] } = {},
+  options: {
+    excludeSiteId?: string;
+    excludeSiteIds?: string[];
+    excludeBundleId?: string;
+    excludeBundleIds?: string[];
+    extraFreeBytes?: number;
+  } = {},
 ): Promise<{ ok: true } | { ok: false; error: string; maxTotalBytes?: number; usedBytes?: number }> {
   const limits = TIER_LIMITS[tier];
 
@@ -94,6 +103,10 @@ export async function ensureStorageAvailable(
         throw err;
       }
     }
+  }
+
+  if (options.extraFreeBytes && options.extraFreeBytes > 0) {
+    usedBytes = Math.max(0, usedBytes - options.extraFreeBytes);
   }
 
   if (usedBytes + incomingBytes > limits.maxTotalStorage) {

@@ -78,6 +78,7 @@ describe('TIER_LIMITS', () => {
     expect(TIER_LIMITS.anonymous.versionsKept).toBe(0);
     expect(TIER_LIMITS.free.versionsKept).toBe(3);
     expect(TIER_LIMITS.pro.versionsKept).toBe(20);
+    expect(TIER_LIMITS.unlimited.versionsKept).toBe(50);
 
     expect(TIER_LIMITS.anonymous.visitStats).toBe(false);
     expect(TIER_LIMITS.free.visitStats).toBe(false);

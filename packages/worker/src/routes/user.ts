@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import type { Env, Upload } from '../types.js';
 import { TIER_LIMITS } from '../types.js';
+import { getOrgVersionsBytes } from '../lib/site-versions.js';
 import { orgToJson, requestOrgId } from '../lib/orgs.js';
 import { listMemberOrgsJson } from './orgs.js';
 
@@ -70,6 +71,7 @@ user.get('/me', async (c) => {
   const publishedSiteBytes = siteStats?.published_bytes || 0;
   const draftSiteBytes = siteStats?.draft_bytes || 0;
   const siteBytes = publishedSiteBytes + draftSiteBytes;
+  const siteVersionsBytes = await getOrgVersionsBytes(c.env.DB, org.id);
   const bundleBytes = bundleStats?.total_bytes || 0;
 
   // Service keys act for the org, not for the person who created them.
@@ -96,8 +98,9 @@ user.get('/me', async (c) => {
       site_bytes: siteBytes,
       published_site_bytes: publishedSiteBytes,
       draft_site_bytes: draftSiteBytes,
+      site_versions_bytes: siteVersionsBytes,
       bundle_bytes: bundleBytes,
-      total_bytes: uploadBytes + siteBytes + bundleBytes,
+      total_bytes: uploadBytes + siteBytes + siteVersionsBytes + bundleBytes,
     },
     limits: {
       maxFileSize: limits.maxFileSize,
@@ -108,6 +111,7 @@ user.get('/me', async (c) => {
       imageOnly: limits.imageOnly,
       customTtl: limits.customTtl,
       rateLimit: limits.rateLimit,
+      versionsKept: limits.versionsKept,
     },
   });
 });

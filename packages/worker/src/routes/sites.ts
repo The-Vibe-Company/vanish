@@ -32,6 +32,20 @@ import {
   validateSettingsInput,
   type SiteSettingsInput,
 } from '../lib/site-settings.js';
+import {
+  buildLegacyBackfillVersionStatements,
+  buildPruneSiteVersionsStatements,
+  buildSnapshotSiteVersionStatements,
+  countSiteVersions,
+  deleteSiteVersionsAndObjects,
+  drainPendingR2Candidates,
+  getPrunableVersionBytes,
+  getSiteVersionById,
+  getSiteVersionsBytes,
+  listPrunableVersionObjectKeys,
+  serializeSiteVersion,
+  validateVersionLabel,
+} from '../lib/site-versions.js';
 import { utcDay, visitDayLimit } from '../lib/visits.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
 import { PERSONAL_ORG_PREFIX, channelClaimedInOtherOrg, orgOwnsResource, requestOrgId } from '../lib/orgs.js';
@@ -82,6 +96,7 @@ interface PatchSiteRequest {
 
 interface PublishReplacementRequest extends PatchSiteRequest {
   settings?: unknown;
+  label?: unknown;
 }
 
 interface SiteAccessRequest {
@@ -93,6 +108,7 @@ interface SiteAccessRequest {
 interface PublishSiteRequest {
   access?: SiteAccessRequest;
   settings?: unknown;
+  label?: unknown;
 }
 
 sites.use('*', async (c, next) => {
@@ -392,7 +408,7 @@ sites.patch('/sites/:id', async (c) => {
     return c.json({ error: 'Site not found' }, 404);
   }
   if (isExpired(site.expires_at)) {
-    await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
+    await deleteSiteAndVersions(c.env, site.id);
     return c.json({ error: 'This site has expired' }, 410);
   }
 
@@ -475,7 +491,7 @@ sites.patch('/sites/:id/settings', async (c) => {
     return c.json(structuredError('site_not_found', 'Site not found', 404), 404);
   }
   if (isExpired(site.expires_at)) {
-    await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
+    await deleteSiteAndVersions(c.env, site.id);
     return c.json(structuredError('site_expired', 'This site has expired', 410), 410);
   }
 
@@ -512,7 +528,7 @@ sites.post('/sites/:id/replacements', async (c) => {
     return c.json({ error: 'Only published sites can be updated' }, 409);
   }
   if (isExpired(target.expires_at)) {
-    await deleteSiteObjectsAndMarkDeleted(c.env, target.id);
+    await deleteSiteAndVersions(c.env, target.id);
     return c.json({ error: 'This site has expired' }, 410);
   }
 
@@ -560,8 +576,12 @@ sites.post('/sites/:id/replacements', async (c) => {
     }, 403);
   }
 
-  const quota = await ensureStorageAvailable(c.env, user.tier, requestOrgId(c), totalBytes, {
-    excludeSiteId: target.id,
+  const prunableBytes = limits.versionsKept > 0
+    ? await getPrunableVersionBytes(c.env.DB, target.id, limits.versionsKept)
+    : 0;
+  const quota = await ensureStorageAvailable(c.env, c.get('tier'), requestOrgId(c), totalBytes, {
+    excludeSiteId: limits.versionsKept === 0 ? target.id : undefined,
+    extraFreeBytes: prunableBytes,
   });
   if (!quota.ok) {
     return c.json(quota, 413);
@@ -630,7 +650,7 @@ sites.put('/sites/:id/files', async (c) => {
   }
 
   if (isExpired(site.expires_at)) {
-    await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
+    await deleteSiteAndVersions(c.env, site.id);
     return c.json({ error: 'This site has expired' }, 410);
   }
 
@@ -692,8 +712,12 @@ sites.put('/sites/:id/files', async (c) => {
 
   const replacementTargetId = getReplacementTargetId(site);
   const nextSiteSize = site.size_bytes - (existingFile?.size_bytes || 0) + size;
+  const prunableBytes = replacementTargetId && limits.versionsKept > 0
+    ? await getPrunableVersionBytes(c.env.DB, replacementTargetId, limits.versionsKept)
+    : 0;
   const quota = await ensureStorageAvailable(c.env, auth.tier, auth.orgId, nextSiteSize, {
-    excludeSiteIds: [site.id, ...(replacementTargetId ? [replacementTargetId] : [])],
+    excludeSiteIds: [site.id, ...(replacementTargetId && limits.versionsKept === 0 ? [replacementTargetId] : [])],
+    extraFreeBytes: prunableBytes,
   });
   if (!quota.ok) {
     return c.json(quota, 413);
@@ -779,7 +803,7 @@ sites.post('/sites/:id/publish', async (c) => {
   }
 
   if (isExpired(site.expires_at)) {
-    await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
+    await deleteSiteAndVersions(c.env, site.id);
     return c.json({ error: 'This site has expired' }, 410);
   }
 
@@ -825,6 +849,11 @@ sites.post('/sites/:id/publish', async (c) => {
     return c.json(quota, 413);
   }
 
+  const validatedLabel = validateVersionLabel(payload.label);
+  if (!validatedLabel.ok) {
+    return c.json(structuredError(validatedLabel.code, validatedLabel.error, validatedLabel.status), validatedLabel.status);
+  }
+
   let settingsPatch: SiteSettingsInput | null = null;
   if (payload.settings !== undefined) {
     const validatedSettings = validateSettingsInput(payload.settings, { tier: auth.tier });
@@ -845,6 +874,19 @@ sites.post('/sites/:id/publish', async (c) => {
   }
 
   const publishedAt = freshSite.published_at || new Date().toISOString();
+  const versionsKept = TIER_LIMITS[auth.tier].versionsKept;
+  const versionSnapshot = versionsKept > 0 && !freshSite.published_at
+    ? buildSnapshotSiteVersionStatements(c.env.DB, {
+        siteId: site.id,
+        rootPath: freshSite.root_path,
+        sizeBytes: freshSite.size_bytes,
+        fileCount: freshSite.file_count,
+        createdAt: publishedAt,
+        createdBy: auth.userId,
+        label: validatedLabel.value,
+        initialOnly: true,
+      })
+    : null;
   const publishStatements = [
     ...routing.statements,
     c.env.DB.prepare(`
@@ -853,6 +895,7 @@ sites.post('/sites/:id/publish', async (c) => {
       WHERE id = ?
     `).bind(publishedAt, site.id),
   ];
+  if (versionSnapshot) publishStatements.push(...versionSnapshot.statements);
   if (preparedAccess.statement) publishStatements.push(preparedAccess.statement);
   try {
     await c.env.DB.batch(publishStatements);
@@ -864,6 +907,9 @@ sites.post('/sites/:id/publish', async (c) => {
   }
   const accessResponse = await publishedAccessResponse(c.env, preparedAccess.response);
   const settings = await getSiteSettings(c.env.DB, site.id);
+  const createdVersion = versionSnapshot
+    ? await getSiteVersionById(c.env.DB, versionSnapshot.versionId)
+    : null;
 
   await logSitePublished(c, freshSite, auth, false);
 
@@ -878,6 +924,7 @@ sites.post('/sites/:id/publish', async (c) => {
     expectedFileCount: freshSite.expected_file_count,
     expires: freshSite.expires_at,
     settings,
+    ...(createdVersion ? { version: serializeSiteVersion(createdVersion, createdVersion.number) } : {}),
     ...(accessResponse ? { access: accessResponse } : {}),
   });
 });
@@ -896,7 +943,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     return c.json({ error: 'Site not found' }, 404);
   }
   if (isExpired(target.expires_at)) {
-    await deleteSiteObjectsAndMarkDeleted(c.env, target.id);
+    await deleteSiteAndVersions(c.env, target.id);
     return c.json({ error: 'This site has expired' }, 410);
   }
 
@@ -941,8 +988,19 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     return c.json({ error: patch.error }, patch.status);
   }
 
-  const quota = await ensureStorageAvailable(c.env, user.tier, requestOrgId(c), freshDraft.size_bytes, {
-    excludeSiteIds: [target.id, freshDraft.id],
+  const validatedLabel = validateVersionLabel(payload.label);
+  if (!validatedLabel.ok) {
+    return c.json(structuredError(validatedLabel.code, validatedLabel.error, validatedLabel.status), validatedLabel.status);
+  }
+
+  const tier = c.get('tier');
+  const versionsKept = TIER_LIMITS[tier].versionsKept;
+  const prunableBytes = versionsKept > 0
+    ? await getPrunableVersionBytes(c.env.DB, target.id, versionsKept)
+    : 0;
+  const quota = await ensureStorageAvailable(c.env, tier, requestOrgId(c), freshDraft.size_bytes, {
+    excludeSiteIds: versionsKept === 0 ? [target.id, freshDraft.id] : [freshDraft.id],
+    extraFreeBytes: prunableBytes,
   });
   if (!quota.ok) {
     return c.json(quota, 413);
@@ -967,13 +1025,37 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     return c.json({ error: preparedAccess.error, code: preparedAccess.code }, preparedAccess.status);
   }
 
-  const oldFiles = await listSiteObjectKeys(c.env, target.id);
-  const replacementStatements = [
-    ...routing.statements,
-    c.env.DB.prepare(`
-      INSERT OR IGNORE INTO pending_r2_deletions (r2_key)
-      SELECT r2_key FROM site_files WHERE site_id = ?
-    `).bind(target.id),
+  const oldFiles = versionsKept === 0 ? await listSiteObjectKeys(c.env, target.id) : [];
+  const existingVersionCount = versionsKept > 0 ? await countSiteVersions(c.env.DB, target.id) : 0;
+  const prunableCandidates = versionsKept > 0
+    ? await listPrunableVersionObjectKeys(c.env.DB, target.id, Math.max(0, versionsKept - 1))
+    : [];
+  const publishedAt = new Date().toISOString();
+  const versionSnapshot = versionsKept > 0
+    ? buildSnapshotSiteVersionStatements(c.env.DB, {
+        siteId: target.id,
+        rootPath: freshDraft.root_path,
+        sizeBytes: freshDraft.size_bytes,
+        fileCount: freshDraft.file_count,
+        createdAt: publishedAt,
+        createdBy: user.id,
+        label: validatedLabel.value,
+      })
+    : null;
+
+  const replacementStatements: D1PreparedStatement[] = [...routing.statements];
+  if (versionsKept === 0) {
+    replacementStatements.push(
+      c.env.DB.prepare(`
+        INSERT OR IGNORE INTO pending_r2_deletions (r2_key)
+        SELECT r2_key FROM site_files WHERE site_id = ?
+      `).bind(target.id),
+    );
+  } else if (existingVersionCount === 0) {
+    replacementStatements.push(...buildLegacyBackfillVersionStatements(c.env.DB, target));
+  }
+
+  replacementStatements.push(
     c.env.DB.prepare(`
       INSERT OR REPLACE INTO site_files (site_id, path, content_type, size_bytes, r2_key, created_at)
       SELECT ?, path, content_type, size_bytes, r2_key, created_at
@@ -1022,15 +1104,14 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       SET upload_token = NULL, size_bytes = 0, file_count = 0, deleted_at = datetime('now')
       WHERE id = ?
     `).bind(freshDraft.id),
-  ];
-  const siteUpdateIndex = routing.statements.length + 2;
+  );
+  if (versionSnapshot) {
+    replacementStatements.push(...versionSnapshot.statements);
+    replacementStatements.push(...buildPruneSiteVersionsStatements(c.env.DB, target.id, versionsKept));
+  }
   if (preparedAccess.statement) replacementStatements.push(preparedAccess.statement);
   try {
-    const batchResults = await c.env.DB.batch(replacementStatements);
-    const updatedMeta = (batchResults?.[siteUpdateIndex] as { meta?: { changes?: number } } | undefined)?.meta;
-    if (updatedMeta && updatedMeta.changes !== 1 && patch.slug) {
-      return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is already taken`, 409), 409);
-    }
+    await c.env.DB.batch(replacementStatements);
   } catch (error) {
     if (isSiteRewriteConflict(error)) {
       return c.json(structuredError('site_rewrites_changed', 'Site routing changed during publish. Retry publish.', 409, { retryable: true }), 409);
@@ -1045,8 +1126,15 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
   }
   const accessResponse = await publishedAccessResponse(c.env, preparedAccess.response);
   const settings = await getSiteSettings(c.env.DB, target.id);
+  const createdVersion = versionSnapshot
+    ? await getSiteVersionById(c.env.DB, versionSnapshot.versionId)
+    : null;
 
-  await deletePendingR2Objects(c.env, oldFiles);
+  if (versionsKept === 0) {
+    await deletePendingR2Objects(c.env, oldFiles);
+  } else {
+    await drainPendingR2Candidates(c.env, prunableCandidates);
+  }
 
   const updated = await getSite(c.env, target.id);
   await logSitePublished(c, updated || target, { tier: user.tier, userId: user.id }, true);
@@ -1061,6 +1149,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     expectedFileCount: updated?.expected_file_count || freshDraft.expected_file_count,
     expires: updated?.expires_at || patch.expiresAt,
     settings,
+    ...(createdVersion ? { version: serializeSiteVersion(createdVersion, createdVersion.number) } : {}),
     ...(accessResponse ? { access: accessResponse } : {}),
   });
 });
@@ -1168,8 +1257,14 @@ sites.get('/sites/:id', async (c) => {
     return c.json({ error: 'Site not found' }, 404);
   }
 
-  const settings = await getSiteSettings(c.env.DB, site.id);
-  return c.json(siteToJson(c.env.BASE_URL)({ ...site, settings }));
+  const [settings, versionsBytes] = await Promise.all([
+    getSiteSettings(c.env.DB, site.id),
+    getSiteVersionsBytes(c.env.DB, site.id),
+  ]);
+  return c.json({
+    ...siteToJson(c.env.BASE_URL)({ ...site, settings }),
+    versionsBytes,
+  });
 });
 
 sites.delete('/sites/:id', async (c) => {
@@ -1192,7 +1287,7 @@ sites.delete('/sites/:id', async (c) => {
       : c.json({ error: 'Not authorized' }, 403);
   }
 
-  await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
+  await deleteSiteAndVersions(c.env, site.id);
   if (site.user_id) {
     try {
       await c.env.DB.prepare('DELETE FROM site_channels WHERE site_id = ?')
@@ -1689,6 +1784,11 @@ function sanitizeSiteName(value: string): string {
 function getExtension(path: string): string {
   const filename = path.split('/').pop() || '';
   return filename.includes('.') ? '.' + filename.split('.').pop()!.toLowerCase() : '';
+}
+
+async function deleteSiteAndVersions(env: Env, siteId: string): Promise<void> {
+  await deleteSiteVersionsAndObjects(env, siteId);
+  await deleteSiteObjectsAndMarkDeleted(env, siteId);
 }
 
 function isNamespaceClaimConflict(error: unknown): boolean {

@@ -13,6 +13,7 @@ import billingRoutes from './routes/billing.js';
 import landingRoutes from './routes/landing.js';
 import dashboardRoutes from './routes/dashboard.js';
 import siteRoutes from './routes/sites.js';
+import siteVersionRoutes from './routes/site-versions.js';
 import siteVisitRoutes from './routes/site-visits.js';
 import collectionRoutes from './routes/collections.js';
 import bundleRoutes from './routes/bundles.js';
@@ -56,6 +57,9 @@ app.route('/', domainRoutes);
 // Sites need to run before the landing page so *.vanish.sh can serve /.
 app.route('/', siteRoutes);
 app.route('/', siteVisitRoutes);
+
+// Site deploy versions and rollback.
+app.route('/', siteVersionRoutes);
 
 // Collections share the *.vanish.sh namespace and resolve right after sites.
 app.route('/', collectionRoutes);
