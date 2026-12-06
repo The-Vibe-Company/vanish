@@ -4,15 +4,19 @@ import { siteVisitsCommand } from '../src/commands/site-visits.js';
 const API_URL = 'https://vanish.test';
 const TARGET = 'aaaa0000bbbb';
 const CHANNEL_SITE = 'cccc1111dddd';
-const EMPTY = { total: 0, firstVisitAt: null, lastVisitAt: null, byDay: [] };
+const EMPTY = {
+  total: 0, daysRequested: 30, daysApplied: 7, firstVisitAt: null, lastVisitAt: null, byDay: [],
+};
 const VISITED = {
   total: 1,
+  daysRequested: 14,
+  daysApplied: 14,
   firstVisitAt: '2026-12-06T12:00:00.000Z',
   lastVisitAt: '2026-12-06T12:00:00.000Z',
   byDay: [{ day: '2026-12-06', mobile: 1, tablet: 0, desktop: 0, other: 0 }],
 };
 
-describe('sites visits target resolution', () => {
+describe('sites visits', () => {
   beforeEach(() => {
     vi.stubEnv('VANISH_API_URL', API_URL);
     vi.stubEnv('VANISH_API_KEY', 'vnsh_visits_cli_test');
@@ -61,4 +65,19 @@ describe('sites visits target resolution', () => {
     ]);
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify(VISITED, null, 2));
   });
+
+  it.each([
+    { daysRequested: 30, daysApplied: 7, note: ['Showing 7 days of visit history (30 requested).'] },
+    { daysRequested: 7, daysApplied: 7, note: [] },
+  ])('reports the plan cap in text only when requested $daysRequested differs from applied $daysApplied',
+    async ({ daysRequested, daysApplied, note }) => {
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ...EMPTY, daysRequested, daysApplied })));
+
+      await siteVisitsCommand(TARGET, { days: String(daysRequested) });
+
+      expect(log.mock.calls.map(([line]) => line)).toEqual([
+        ...note, '0 visits in range', 'First visit: none', 'Last visit:  none',
+      ]);
+    });
 });

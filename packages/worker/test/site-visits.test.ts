@@ -121,6 +121,8 @@ describe('site visit reporting', () => {
     expect(result.headers.get('Cache-Control')).toBe('private, no-store');
     expect(await result.json()).toEqual({
       total: 3,
+      daysRequested: 30,
+      daysApplied: 7,
       firstVisitAt: DAY_ONE,
       lastVisitAt: DAY_TWO,
       byDay: [
@@ -132,6 +134,48 @@ describe('site visit reporting', () => {
     expect(await list.json()).toMatchObject({
       sites: [{ id: 'demo', visits: { total: 3, lastVisitAt: DAY_TWO } }],
     });
+  });
+
+  it.each([
+    'facebookexternalhit/1.1', 'Facebot', 'WhatsApp/2.24',
+    'Slackbot-LinkExpanding 1.0', 'Slack-ImgProxy', 'TelegramBot',
+    'Twitterbot/1.0', 'LinkedInBot/1.0', 'Discordbot/2.0',
+    'SkypeUriPreview Preview/0.5', 'Microsoft Office/16.0', 'ms-office', 'MSOffice',
+    'Microsoft Outlook/16.0', 'SkypeSpaces/1.0', 'BingPreview/1.0b',
+    'Google-InspectionTool/1.0', 'GoogleImageProxy', 'Googlebot/2.1', 'Applebot/0.1',
+    'facebookexternalhit/1.1 Twitterbot/1.0',
+    'Mimecast', 'Proofpoint', 'Barracuda', 'urlscan.io', 'SafeLinks',
+    'HeadlessChrome/133.0', 'Chrome-Lighthouse', 'PhantomJS/2.1',
+    'node-fetch/3.0', 'axios/1.8', 'Go-http-client/1.1', 'okhttp/4.12',
+    'Java/21', 'libwww-perl/6.0', '', '   ',
+  ])('serves HTML without counting automated or empty user agent %j', async (agent) => {
+    const response = await request('/s/demo/', { headers: navigation(agent) });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(HTML);
+    expect(await (await report()).json()).toMatchObject({
+      total: 0, firstVisitAt: null, lastVisitAt: null, byDay: [],
+    });
+  });
+
+  it('skips navigation requests without a user agent header', async () => {
+    const headers = navigation();
+    headers.delete('User-Agent');
+    expect((await request('/s/demo/', { headers })).status).toBe(200);
+    expect(await (await report()).json()).toMatchObject({ total: 0, firstVisitAt: null });
+  });
+
+  it.each([
+    ['Purpose', 'prefetch'],
+    ['Purpose', 'prerender'],
+    ['Sec-Purpose', 'prefetch'],
+    ['Sec-Purpose', 'prerender'],
+    ['Sec-Purpose', 'Prefetch;prerender'],
+    ['Sec-Purpose', 'preview, prefetch;anonymous-client-ip'],
+  ])('skips speculative navigation with %s: %s', async (name, value) => {
+    const headers = navigation();
+    headers.set(name, value);
+    expect((await request('/s/demo/', { headers })).status).toBe(200);
+    expect(await (await report()).json()).toMatchObject({ total: 0, firstVisitAt: null });
   });
 
   it('records tablets, the mobile client hint, and other devices while skipping anonymous sites', async () => {
@@ -166,7 +210,9 @@ describe('site visit reporting', () => {
     expect(response.status).toBe(200);
     expect(response.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
     expect(await response.text()).toBe(HTML);
-    expect(await (await report()).json()).toEqual({ total: 0, firstVisitAt: null, lastVisitAt: null, byDay: [] });
+    expect(await (await report()).json()).toEqual({
+      total: 0, daysRequested: 30, daysApplied: 7, firstVisitAt: null, lastVisitAt: null, byDay: [],
+    });
   });
 
   it('returns 404 for non-owners, 401 without a key, and 400 for invalid days', async () => {
@@ -190,14 +236,16 @@ describe('site visit reporting', () => {
     }
     expect(await (await report('?days=401')).json()).toMatchObject({
       total: 2,
+      daysRequested: 401,
+      daysApplied: 7,
       firstVisitAt: dayAt(400).toISOString(),
       lastVisitAt: DAY_TWO,
       byDay: [{ day: '2026-11-30' }, { day: '2026-12-06' }],
     });
-    expect(await (await report('?days=1')).json()).toMatchObject({ total: 1 });
+    expect(await (await report('?days=1')).json()).toMatchObject({ total: 1, daysRequested: 1, daysApplied: 1 });
     sqlite.prepare("UPDATE users SET tier = 'pro' WHERE id = 'owner'").run();
-    expect(await (await report()).json()).toMatchObject({ total: 3 });
-    expect(await (await report('?days=401')).json()).toMatchObject({ total: 4 });
+    expect(await (await report()).json()).toMatchObject({ total: 3, daysRequested: 30, daysApplied: 30 });
+    expect(await (await report('?days=401')).json()).toMatchObject({ total: 4, daysRequested: 401, daysApplied: 400 });
   });
 
   it('prunes days older than 400 and all visits and marks for soft-deleted sites', async () => {

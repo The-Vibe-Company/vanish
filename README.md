@@ -217,6 +217,8 @@ Owners can see approximate counts of successful top-level HTML requests from
 the CLI or `GET /sites/:id/visits?days=30`. The report counts visits by UTC day
 and device class (mobile, tablet, desktop, other). It defaults to 30 days and
 caps the daily counts at 7 days on Free and 400 days on Pro, including today.
+The JSON response includes `daysRequested` and `daysApplied`. The CLI text
+output shows the applied window when the plan caps the request.
 The CLI resolves a site ID before checking for a channel with the same name.
 Days with no visits are omitted from the JSON `byDay` array. The first and last
 timestamps cover the lifetime of the site. The `GET /sites` list includes a
@@ -224,12 +226,13 @@ timestamps cover the lifetime of the site. The `GET /sites` list includes a
 Anonymous sites have no visit reporting.
 
 Each qualifying request can count again when someone reloads. Cached opens
-may be missed, device classes are inferred, and obvious bots, embedded frames,
-raw showcase requests, checks with `X-Vanish-Probe: 1`, and requests carrying
-the owner's API key are excluded. Visit statistics store only aggregate counts
-and first/last timestamps, with no cookies, IP addresses, user agents, or
-referrers. Cleanup removes daily aggregates older than 400 days and all visit
-data for deleted sites.
+may be missed, and device classes are inferred. Visit counts exclude all iframe
+embeds. Filters also exclude recognized bots, link previews, mail scanners,
+prefetch and prerender requests, requests without a user agent, raw showcase
+requests, probes marked with `X-Vanish-Probe: 1`, and requests carrying the
+owner's API key. Visit statistics store only aggregate counts and first/last
+timestamps, with no cookies, IP addresses, user agents, or referrers. Cleanup
+removes daily aggregates older than 400 days and all visit data for deleted sites.
 
 ### Site settings API
 

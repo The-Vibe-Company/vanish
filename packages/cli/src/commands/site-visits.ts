@@ -21,6 +21,9 @@ export async function siteVisitsCommand(site: string, options: { days: string; j
       return;
     }
 
+    if (visits.daysApplied !== visits.daysRequested) {
+      console.log(`Showing ${visits.daysApplied} days of visit history (${visits.daysRequested} requested).`);
+    }
     console.log(`${visits.total} visits in range`);
     if (visits.byDay.length) {
       console.log(renderSparkline(visits.byDay));

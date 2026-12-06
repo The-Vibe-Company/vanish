@@ -20,12 +20,14 @@ visits.get('/sites/:id/visits', async (c) => {
   }
 
   const raw = c.req.query('days');
-  const days = raw === undefined ? DEFAULT_VISIT_DAYS : Number(raw);
-  if ((raw !== undefined && !/^\d+$/.test(raw)) || !Number.isSafeInteger(days) || days < 1) {
+  const daysRequested = raw === undefined ? DEFAULT_VISIT_DAYS : Number(raw);
+  if ((raw !== undefined && !/^\d+$/.test(raw)) || !Number.isSafeInteger(daysRequested) || daysRequested < 1) {
     return c.json(structuredError('invalid_days', 'days must be a positive integer', 400), 400);
   }
 
-  return c.json(await getSiteVisits(c.env.DB, site.id, Math.min(days, dayLimit)));
+  const daysApplied = Math.min(daysRequested, dayLimit);
+  const report = await getSiteVisits(c.env.DB, site.id, daysApplied);
+  return c.json({ ...report, daysRequested, daysApplied });
 });
 
 export default visits;

@@ -3,7 +3,18 @@ import type { Site, Tier } from '../types.js';
 export const VISIT_RETENTION_DAYS = 400;
 export const DEFAULT_VISIT_DAYS = 30;
 
-const BOT_USER_AGENT = /bot|crawler|spider|curl|wget|python-requests|playwright|headlesschrome|uptime/i;
+// The generic "bot" fragment also covers named agents like Googlebot and Slackbot.
+const AUTOMATED_USER_AGENT_FRAGMENTS = [
+  'bot', 'crawler', 'spider', 'uptime', 'curl', 'wget', 'python-requests',
+  'facebookexternalhit', 'whatsapp', 'slack-imgproxy', 'skypeuripreview',
+  'microsoft office', 'ms-office', 'msoffice', 'outlook', 'skypespaces',
+  'bingpreview', 'google-inspectiontool', 'googleimageproxy',
+  'mimecast', 'proofpoint', 'barracuda', 'urlscan', 'safelinks',
+  'playwright', 'headlesschrome', 'lighthouse', 'phantomjs',
+  'node-fetch', 'axios', 'go-http-client', 'okhttp', 'java/', 'libwww',
+];
+const SPECULATIVE_PURPOSE = /(?:^|[\s,;])(?:prefetch|prerender)(?=$|[\s,;])/i;
+
 type Device = 'mobile' | 'tablet' | 'desktop' | 'other';
 type VisitDay = { day: string } & Record<Device, number>;
 
@@ -37,7 +48,7 @@ export function recordSiteVisit(
   const destination = headers.get('Sec-Fetch-Dest');
   const mode = headers.get('Sec-Fetch-Mode');
   const contentType = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
-  const userAgent = headers.get('User-Agent') ?? '';
+  const userAgent = headers.get('User-Agent')?.trim().toLowerCase() ?? '';
   if (
     !site.user_id || viewerId === site.user_id ||
     request.method !== 'GET' || response.status !== 200 ||
@@ -46,7 +57,9 @@ export function recordSiteVisit(
     (mode !== null && mode !== 'navigate') ||
     (destination === null && mode === null && !acceptsHtml(headers.get('Accept'))) ||
     headers.get('X-Vanish-Probe') === '1' ||
-    BOT_USER_AGENT.test(userAgent) ||
+    !userAgent || AUTOMATED_USER_AGENT_FRAGMENTS.some(fragment => userAgent.includes(fragment)) ||
+    SPECULATIVE_PURPOSE.test(headers.get('Purpose') ?? '') ||
+    SPECULATIVE_PURPOSE.test(headers.get('Sec-Purpose') ?? '') ||
     new URL(request.url).searchParams.getAll('vanish-raw').includes('1')
   ) {
     return;

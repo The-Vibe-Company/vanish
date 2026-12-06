@@ -135,6 +135,8 @@ export interface SiteInfo {
 
 export interface SiteVisits {
   total: number;
+  daysRequested: number;
+  daysApplied: number;
   firstVisitAt: string | null;
   lastVisitAt: string | null;
   byDay: Array<{ day: string; mobile: number; tablet: number; desktop: number; other: number }>;
