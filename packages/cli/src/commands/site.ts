@@ -29,6 +29,7 @@ export interface SiteOptions {
   domain?: string;
   passwordStdin?: boolean;
   allowEmail?: string[];
+  label?: string;
 }
 
 interface SiteFile {
@@ -250,18 +251,24 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
           slug: options.slug,
           days: options.days,
           access: publishAccess,
+          label: options.label,
         }, { idempotencyKey: `${options.idempotencyKey}:publish` })
         : await client.publishSiteReplacement(updateTarget!, draft.id, draft.token, {
           slug: options.slug,
           days: options.days,
           access: publishAccess,
+          label: options.label,
         }))
       : (options.idempotencyKey
         ? await client.publishSite(draft.id, draft.token, {
           idempotencyKey: `${options.idempotencyKey}:publish`,
           access: publishAccess,
+          label: options.label,
         })
-        : await client.publishSite(draft.id, draft.token, { access: publishAccess }));
+        : await client.publishSite(draft.id, draft.token, {
+          access: publishAccess,
+          label: options.label,
+        }));
     spinner.stop();
     draft = null;
 
@@ -307,6 +314,7 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       domain: customDomain,
       domainError: domainError || undefined,
       access,
+      version: published.version,
       updateCommand: canManageSite
         ? buildUpdateCommand(folder, rootPath, published.id)
         : undefined,
@@ -331,6 +339,10 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
     if (!options.json) {
       if (result.expiresInHours !== null) {
         process.stderr.write(`Expires in ${result.expiresInHours}h.\n`);
+      }
+      if (published.version) {
+        const labelPart = published.version.label ? ` (${published.version.label})` : '';
+        process.stderr.write(`Version: v${published.version.number}${labelPart}\n`);
       }
       if (canManageSite) {
         process.stderr.write(`Update this URL: ${result.updateCommand}\n`);

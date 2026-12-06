@@ -57,6 +57,38 @@ export interface CreateReplacementResult {
   expires: string | null;
 }
 
+export interface SiteVersionInfo {
+  id: string;
+  number: number;
+  rootPath: string;
+  sizeBytes: number;
+  fileCount: number;
+  createdAt: string;
+  createdBy: string | null;
+  label: string | null;
+  current?: boolean;
+}
+
+export interface SiteVersionsResult {
+  siteId: string;
+  url: string;
+  currentVersion: number | null;
+  versionsKept: number;
+  versionsBytes: number;
+  versions: SiteVersionInfo[];
+}
+
+export interface RollbackSiteResult {
+  ok: true;
+  id: string;
+  url: string;
+  rootPath: string;
+  size: number;
+  fileCount: number;
+  rolledBackTo: number;
+  version: SiteVersionInfo;
+}
+
 export interface PublishSiteResult {
   ok: true;
   id: string;
@@ -66,6 +98,7 @@ export interface PublishSiteResult {
   fileCount: number;
   expectedFileCount?: number;
   expires: string | null;
+  version?: SiteVersionInfo;
   access?: SiteAccessInfo;
 }
 
@@ -99,6 +132,7 @@ export interface MeResult {
     site_bytes?: number;
     published_site_bytes?: number;
     draft_site_bytes?: number;
+    site_versions_bytes?: number;
     bundle_bytes?: number;
     total_bytes: number;
   };
@@ -111,6 +145,7 @@ export interface MeResult {
     imageOnly: boolean;
     customTtl: boolean;
     rateLimit: number;
+    versionsKept?: number;
   };
 }
 
@@ -130,6 +165,7 @@ export interface SiteInfo {
   expired: boolean;
   deleted: boolean;
   access_mode?: AccessMode;
+  versionsBytes?: number;
 }
 
 export interface SiteFileInfo {
@@ -239,6 +275,7 @@ interface RequestOptions {
 
 interface PublishSiteOptions extends RequestOptions {
   access?: Exclude<AccessInput, { mode: 'link' }>;
+  label?: string;
 }
 
 export class VanishApiError extends Error {
@@ -400,10 +437,18 @@ export class VanishClient {
       headers['Idempotency-Key'] = options.idempotencyKey;
     }
 
+    const body: Record<string, unknown> = {};
+    if (options?.access) {
+      body.access = options.access;
+    }
+    if (options?.label !== undefined) {
+      body.label = options.label;
+    }
+
     const response = await fetch(`${this.apiUrl}/sites/${siteId}/publish`, {
       method: 'POST',
       headers,
-      body: JSON.stringify(options?.access ? { access: options.access } : {}),
+      body: JSON.stringify(body),
     });
 
     if (!response.ok) {
@@ -421,6 +466,7 @@ export class VanishClient {
       slug?: string;
       days?: number;
       access?: Exclude<AccessInput, { mode: 'link' }>;
+      label?: string;
     },
     requestOptions?: RequestOptions,
   ): Promise<PublishSiteResult> {
@@ -481,6 +527,34 @@ export class VanishClient {
     }
 
     return response.json() as Promise<{ site: SiteInfo; files: SiteFileInfo[] }>;
+  }
+
+  async listSiteVersions(siteIdOrSlug: string): Promise<SiteVersionsResult> {
+    const response = await fetch(`${this.apiUrl}/sites/${encodeURIComponent(siteIdOrSlug)}/versions`, {
+      headers: this.authHeaders(),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to list site versions');
+    }
+
+    return response.json() as Promise<SiteVersionsResult>;
+  }
+
+  async rollbackSiteVersion(siteIdOrSlug: string, versionNumber: number): Promise<RollbackSiteResult> {
+    const response = await fetch(
+      `${this.apiUrl}/sites/${encodeURIComponent(siteIdOrSlug)}/versions/${versionNumber}/rollback`,
+      {
+        method: 'POST',
+        headers: this.authHeaders(),
+      },
+    );
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to roll back site');
+    }
+
+    return response.json() as Promise<RollbackSiteResult>;
   }
 
   async getSiteChannel(channel: string): Promise<{ channel: string; site: SiteInfo } | null> {

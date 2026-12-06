@@ -1,5 +1,6 @@
 import type { Env } from '../types.js';
 import { maintainCustomDomains } from '../lib/custom-domains.js';
+import { cleanupDeletedSiteVersions, deleteSiteVersionsAndObjects } from '../lib/site-versions.js';
 
 const BATCH_SIZE = 100;
 
@@ -66,6 +67,7 @@ export async function handleCleanup(env: Env): Promise<void> {
     const siteIds = expiredSites.results.map(r => r.id);
     for (const siteId of siteIds) {
       await deleteSiteFiles(env, siteId);
+      await deleteSiteVersionsAndObjects(env, siteId);
     }
 
     const stmts = siteIds.map(siteId =>
@@ -79,6 +81,10 @@ export async function handleCleanup(env: Env): Promise<void> {
       break;
     }
   }
+
+  // Clean up any remaining version snapshots belonging to soft-deleted sites
+  // (e.g. expired sites marked deleted on read by serveSite).
+  await cleanupDeletedSiteVersions(env);
 
   // Drafts are temporary upload workspaces. A failed or interrupted publish
   // should not consume a user's quota for the full retention period.

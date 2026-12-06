@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/middleware/auth.js';
-import type { Env, Site, SiteAccess, SiteFile, Tier, User } from '../src/types.js';
+import type { Env, Site, SiteAccess, SiteFile, SiteVersion, SiteVersionFile, Tier, User } from '../src/types.js';
 
 describe('site routes', () => {
   let env: Env;
@@ -336,8 +336,9 @@ describe('site routes', () => {
     expect(await request(env, `/s/${draft.id}/new.css`, {
       headers: { Cookie: accessCookie },
     })).toHaveProperty('status', 200);
+    // Free tier retains up to 3 versions, so v1's objects remain in R2 for rollback until pruned or site deleted.
     for (const key of oldKeys) {
-      expect(bucket.objects.has(key)).toBe(false);
+      expect(bucket.objects.has(key)).toBe(true);
     }
     expect(db.pendingR2Deletions.size).toBe(0);
 
@@ -422,10 +423,10 @@ describe('site routes', () => {
     expect(db.events.map(event => event.name)).toContain('site_update_used');
   });
 
-  it('keeps failed old object deletes retryable after replacement publish', async () => {
+  it('keeps failed old object deletes retryable after version pruning on replacement publish', async () => {
     const key = await addUser(db, 'user1', 'free');
     const draft = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, key);
-    await uploadSiteFile(env, draft.id, draft.token, 'index.html', '<h1>old</h1>', key);
+    await uploadSiteFile(env, draft.id, draft.token, 'index.html', '<h1>v1</h1>', key);
     const [oldKey] = Array.from(bucket.objects.keys());
     await request(env, `/sites/${draft.id}/publish`, {
       method: 'POST',
@@ -434,21 +435,24 @@ describe('site routes', () => {
     bucket.failDeletes.add(oldKey);
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
-    const replacement = await request(env, `/sites/${draft.id}/replacements`, {
-      method: 'POST',
-      headers: authHeaders(key, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ rootPath: 'index.html', fileCount: 1, totalBytes: 12 }),
-    });
-    const replacementDraft = await replacement.json() as { id: string; token: string };
-    await uploadSiteFile(env, replacementDraft.id, replacementDraft.token, 'index.html', '<h1>new</h1>', key);
+    // Free tier keeps 3 versions, so v2 and v3 retain v1; v4 prunes v1 and attempts R2 deletion.
+    for (const version of ['v2', 'v3', 'v4']) {
+      const replacement = await request(env, `/sites/${draft.id}/replacements`, {
+        method: 'POST',
+        headers: authHeaders(key, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ rootPath: 'index.html', fileCount: 1, totalBytes: 12 }),
+      });
+      const replacementDraft = await replacement.json() as { id: string; token: string };
+      await uploadSiteFile(env, replacementDraft.id, replacementDraft.token, 'index.html', `<h1>${version}</h1>`, key);
 
-    const publish = await request(env, `/sites/${draft.id}/replacements/${replacementDraft.id}/publish`, {
-      method: 'POST',
-      headers: authHeaders(key, { 'Content-Type': 'application/json', 'X-Site-Token': replacementDraft.token }),
-      body: JSON.stringify({}),
-    });
+      const publish = await request(env, `/sites/${draft.id}/replacements/${replacementDraft.id}/publish`, {
+        method: 'POST',
+        headers: authHeaders(key, { 'Content-Type': 'application/json', 'X-Site-Token': replacementDraft.token }),
+        body: JSON.stringify({}),
+      });
+      expect(publish.status).toBe(200);
+    }
 
-    expect(publish.status).toBe(200);
     expect(bucket.objects.has(oldKey)).toBe(true);
     expect(db.pendingR2Deletions.has(oldKey)).toBe(true);
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to delete 1 pending R2 object'), expect.any(Error));
@@ -850,6 +854,8 @@ class FakeBucket {
 class FakeDB {
   sites = new Map<string, Site>();
   siteFiles = new Map<string, SiteFile>();
+  siteVersions = new Map<string, SiteVersion>();
+  siteVersionFiles: SiteVersionFile[] = [];
   siteAccess = new Map<string, SiteAccess>();
   users = new Map<string, User>();
   apiKeys = new Map<string, User>();
@@ -918,6 +924,21 @@ class FakeStatement {
 
     if (sql.includes('FROM site_settings')) {
       return null;
+    }
+
+    if (sql.includes('FROM site_version_files svf') && sql.includes('SUM(size_bytes)')) {
+      return { total_bytes: 0 } as T;
+    }
+
+    if (sql.includes('SELECT COUNT(*) AS count FROM site_versions WHERE site_id = ?')) {
+      const [siteId] = this.args as [string];
+      const count = Array.from(this.db.siteVersions.values()).filter(v => v.site_id === siteId).length;
+      return { count } as T;
+    }
+
+    if (sql.includes('FROM site_versions WHERE id = ?')) {
+      const [id] = this.args as [string];
+      return (this.db.siteVersions.get(id) || null) as T | null;
     }
 
     if (sql.includes('SELECT COUNT(*) as count FROM rate_limits')) {
@@ -1048,6 +1069,46 @@ class FakeStatement {
       };
     }
 
+    if (sql.includes('SELECT DISTINCT svf.r2_key AS r2_key FROM site_version_files svf')) {
+      const [siteId, offset, after, limit] = this.args as [string, number, string, number];
+      const prunableIds = new Set(
+        Array.from(this.db.siteVersions.values())
+          .filter(v => v.site_id === siteId)
+          .sort((a, b) => b.number - a.number)
+          .slice(offset)
+          .map(v => v.id),
+      );
+      const keys = Array.from(new Set(
+        this.db.siteVersionFiles
+          .filter(f => prunableIds.has(f.version_id) && f.r2_key > after)
+          .map(f => f.r2_key),
+      )).sort().slice(0, limit);
+      return { results: keys.map(r2_key => ({ r2_key })) as T[] };
+    }
+
+    if (sql.includes('SELECT id FROM site_versions WHERE site_id = ? LIMIT ?')) {
+      const [siteId, limit] = this.args as [string, number];
+      const rows = Array.from(this.db.siteVersions.values())
+        .filter(v => v.site_id === siteId)
+        .slice(0, limit)
+        .map(v => ({ id: v.id }));
+      return { results: rows as T[] };
+    }
+
+    if (sql.includes('SELECT DISTINCT r2_key FROM site_version_files WHERE version_id = ?')) {
+      const [versionId, limit] = this.args as [string, number];
+      const keys = Array.from(new Set(
+        this.db.siteVersionFiles.filter(f => f.version_id === versionId).map(f => f.r2_key),
+      )).slice(0, limit);
+      return { results: keys.map(r2_key => ({ r2_key })) as T[] };
+    }
+
+    if (sql.includes('SELECT r2_key FROM pending_r2_deletions WHERE r2_key IN')) {
+      const candidates = this.args as string[];
+      const matched = candidates.filter(key => this.db.pendingR2Deletions.has(key));
+      return { results: matched.map(r2_key => ({ r2_key })) as T[] };
+    }
+
     if (sql.includes('SELECT r2_key FROM pending_r2_deletions')) {
       return {
         results: Array.from(this.db.pendingR2Deletions).map(r2_key => ({ r2_key })).slice(0, 100) as T[],
@@ -1121,6 +1182,124 @@ class FakeStatement {
     }
 
     if (sql.includes('UPDATE api_keys SET last_used_at')) {
+      return;
+    }
+
+    if (sql.includes('INSERT INTO site_versions')) {
+      if (sql.includes('COALESCE((SELECT MAX(number)')) {
+        const [id, siteId, , rootPath, sizeBytes, fileCount, createdAt, createdBy, label] = this.args as [
+          string, string, string, string, number, number, string, string | null, string | null,
+        ];
+        const maxNum = Array.from(this.db.siteVersions.values())
+          .filter(v => v.site_id === siteId)
+          .reduce((max, v) => Math.max(max, v.number), 0);
+        this.db.siteVersions.set(id, {
+          id,
+          site_id: siteId,
+          number: maxNum + 1,
+          root_path: rootPath,
+          size_bytes: sizeBytes,
+          file_count: fileCount,
+          created_at: createdAt,
+          created_by: createdBy,
+          label,
+        });
+      } else {
+        const [id, siteId, rootPath, sizeBytes, fileCount, createdAt, createdBy] = this.args as [
+          string, string, string, number, number, string, string | null,
+        ];
+        this.db.siteVersions.set(id, {
+          id,
+          site_id: siteId,
+          number: 1,
+          root_path: rootPath,
+          size_bytes: sizeBytes,
+          file_count: fileCount,
+          created_at: createdAt,
+          created_by: createdBy,
+          label: null,
+        });
+      }
+      return;
+    }
+
+    if (sql.includes('INSERT INTO site_version_files')) {
+      const [versionId, siteId] = this.args as [string, string];
+      for (const file of this.db.siteFiles.values()) {
+        if (file.site_id === siteId) {
+          this.db.siteVersionFiles.push({
+            version_id: versionId,
+            path: file.path,
+            r2_key: file.r2_key,
+            size_bytes: file.size_bytes,
+            content_type: file.content_type,
+          });
+        }
+      }
+      return;
+    }
+
+    if (sql.includes('INSERT OR IGNORE INTO pending_r2_deletions') && sql.includes('FROM site_version_files svf')) {
+      const [siteId, keep] = this.args as [string, number];
+      const prunableIds = new Set(
+        Array.from(this.db.siteVersions.values())
+          .filter(v => v.site_id === siteId)
+          .sort((a, b) => b.number - a.number)
+          .slice(keep)
+          .map(v => v.id),
+      );
+      const liveKeys = new Set(
+        Array.from(this.db.siteFiles.values()).filter(f => f.site_id === siteId).map(f => f.r2_key),
+      );
+      const keptVersionKeys = new Set(
+        this.db.siteVersionFiles.filter(f => !prunableIds.has(f.version_id)).map(f => f.r2_key),
+      );
+      for (const f of this.db.siteVersionFiles) {
+        if (prunableIds.has(f.version_id) && !liveKeys.has(f.r2_key) && !keptVersionKeys.has(f.r2_key)) {
+          this.db.pendingR2Deletions.add(f.r2_key);
+        }
+      }
+      return;
+    }
+
+    if (sql.includes('DELETE FROM site_version_files WHERE version_id IN')) {
+      const [siteId, keep] = this.args as [string, number];
+      const prunableIds = new Set(
+        Array.from(this.db.siteVersions.values())
+          .filter(v => v.site_id === siteId)
+          .sort((a, b) => b.number - a.number)
+          .slice(keep)
+          .map(v => v.id),
+      );
+      this.db.siteVersionFiles = this.db.siteVersionFiles.filter(f => !prunableIds.has(f.version_id));
+      return;
+    }
+
+    if (sql.includes('DELETE FROM site_versions WHERE id IN')) {
+      const [siteId, keep] = this.args as [string, number];
+      const prunableIds = Array.from(this.db.siteVersions.values())
+        .filter(v => v.site_id === siteId)
+        .sort((a, b) => b.number - a.number)
+        .slice(keep)
+        .map(v => v.id);
+      for (const id of prunableIds) {
+        this.db.siteVersions.delete(id);
+      }
+      return;
+    }
+
+    if (sql.includes('DELETE FROM site_version_files WHERE version_id = ? AND r2_key IN')) {
+      const [versionId, ...keys] = this.args as string[];
+      const keySet = new Set(keys);
+      this.db.siteVersionFiles = this.db.siteVersionFiles.filter(
+        f => !(f.version_id === versionId && keySet.has(f.r2_key)),
+      );
+      return;
+    }
+
+    if (sql === 'DELETE FROM site_versions WHERE id = ?') {
+      const [versionId] = this.args as [string];
+      this.db.siteVersions.delete(versionId);
       return;
     }
 

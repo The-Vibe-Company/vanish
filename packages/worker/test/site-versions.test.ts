@@ -1,0 +1,712 @@
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import worker from '../src/index.js';
+import { handleCleanup } from '../src/cron/cleanup.js';
+import { hashApiKey } from '../src/lib/api-key.js';
+import { getActiveStorageBytes } from '../src/lib/storage.js';
+import { validateVersionLabel } from '../src/lib/site-versions.js';
+import type { Env, Tier } from '../src/types.js';
+import { createSqliteD1 } from './helpers/sqlite-d1.js';
+
+const FREE_KEY = 'vnsh_free_versions_test_key';
+const PRO_KEY = 'vnsh_pro_versions_test_key';
+const OTHER_KEY = 'vnsh_other_versions_test_key';
+
+describe('site deploy history and rollback', () => {
+  let env: Env;
+  let sqlite: DatabaseSync;
+  let bucket: MemoryBucket;
+
+  beforeEach(async () => {
+    const db = createSqliteD1();
+    sqlite = db.sqlite;
+    bucket = new MemoryBucket();
+    env = {
+      DB: db.d1,
+      BUCKET: bucket as unknown as R2Bucket,
+      BASE_URL: 'http://localhost:8787',
+      SELF_HOSTED: 'false',
+      DEFAULT_TIER: 'free',
+      ACCESS_SESSION_SECRET: 'test-access-secret-with-enough-entropy-for-versions',
+    };
+    await seedUser('free-user', 'free', FREE_KEY);
+    await seedUser('pro-user', 'pro', PRO_KEY);
+    await seedUser('other-user', 'free', OTHER_KEY);
+  });
+
+  afterEach(() => {
+    sqlite.close();
+  });
+
+  async function seedUser(id: string, tier: Tier, key: string) {
+    sqlite.prepare('INSERT INTO users (id, github_username, tier) VALUES (?, ?, ?)').run(id, id, tier);
+    sqlite.prepare('INSERT INTO api_keys (key_hash, user_id) VALUES (?, ?)').run(await hashApiKey(key), id);
+  }
+
+  async function fetchWorker(path: string, init?: RequestInit): Promise<Response> {
+    const waitUntilPromises: Promise<unknown>[] = [];
+    const req = new Request(`http://localhost:8787${path}`, withContentLength(init));
+    const response = await worker.fetch(req, env, {
+      waitUntil: (promise: Promise<unknown>) => {
+        waitUntilPromises.push(Promise.resolve(promise));
+      },
+      passThroughOnException: () => undefined,
+    } as unknown as ExecutionContext);
+    await Promise.all(waitUntilPromises);
+    return response;
+  }
+
+  async function publishNewSite(
+    apiKey: string | null,
+    files: Record<string, string>,
+    options: {
+      rootPath?: string;
+      slug?: string;
+      channel?: string;
+      label?: string;
+      settings?: Record<string, unknown>;
+      access?: { mode: 'password'; password: string };
+    } = {},
+  ) {
+    const rootPath = options.rootPath ?? 'index.html';
+    const entries = Object.entries(files);
+    const totalBytes = entries.reduce((sum, [, body]) => sum + new TextEncoder().encode(body).byteLength, 0);
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const createRes = await fetchWorker('/sites', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name: 'demo',
+        rootPath,
+        fileCount: entries.length,
+        totalBytes,
+        slug: options.slug,
+        channel: options.channel,
+        settings: options.settings,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const draft = await createRes.json() as { id: string; token: string; slug: string; url: string };
+
+    for (const [path, body] of entries) {
+      const uploadHeaders: Record<string, string> = {
+        'X-Site-Token': draft.token,
+        'Content-Type': 'application/octet-stream',
+      };
+      if (apiKey) uploadHeaders.Authorization = `Bearer ${apiKey}`;
+      const putRes = await fetchWorker(`/sites/${draft.id}/files?path=${encodeURIComponent(path)}`, {
+        method: 'PUT',
+        headers: uploadHeaders,
+        body,
+      });
+      expect(putRes.status).toBe(200);
+    }
+
+    const publishHeaders: Record<string, string> = {
+      'X-Site-Token': draft.token,
+      'Content-Type': 'application/json',
+    };
+    if (apiKey) publishHeaders.Authorization = `Bearer ${apiKey}`;
+
+    const publishBody: Record<string, unknown> = {};
+    if (options.label !== undefined) publishBody.label = options.label;
+    if (options.access) publishBody.access = options.access;
+
+    const pubRes = await fetchWorker(`/sites/${draft.id}/publish`, {
+      method: 'POST',
+      headers: publishHeaders,
+      body: JSON.stringify(publishBody),
+    });
+    expect(pubRes.status).toBe(200);
+    const published = await pubRes.json() as {
+      ok: true;
+      id: string;
+      url: string;
+      rootPath: string;
+      size: number;
+      fileCount: number;
+      version?: { id: string; number: number; label: string | null; current?: boolean };
+    };
+    return { draft, published };
+  }
+
+  async function replaceSite(
+    apiKey: string,
+    siteIdOrSlug: string,
+    files: Record<string, string>,
+    options: { rootPath?: string; label?: string } = {},
+  ) {
+    const rootPath = options.rootPath ?? 'index.html';
+    const entries = Object.entries(files);
+    const totalBytes = entries.reduce((sum, [, body]) => sum + new TextEncoder().encode(body).byteLength, 0);
+
+    const repRes = await fetchWorker(`/sites/${siteIdOrSlug}/replacements`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'demo',
+        rootPath,
+        fileCount: entries.length,
+        totalBytes,
+      }),
+    });
+    expect(repRes.status).toBe(201);
+    const draft = await repRes.json() as { id: string; token: string };
+
+    for (const [path, body] of entries) {
+      const putRes = await fetchWorker(`/sites/${draft.id}/files?path=${encodeURIComponent(path)}`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'X-Site-Token': draft.token,
+          'Content-Type': 'application/octet-stream',
+        },
+        body,
+      });
+      expect(putRes.status).toBe(200);
+    }
+
+    const pubRes = await fetchWorker(`/sites/${siteIdOrSlug}/replacements/${draft.id}/publish`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'X-Site-Token': draft.token,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(options.label !== undefined ? { label: options.label } : {}),
+    });
+    expect(pubRes.status).toBe(200);
+    return pubRes.json() as Promise<{
+      ok: true;
+      id: string;
+      url: string;
+      version?: { id: string; number: number; label: string | null; current?: boolean };
+    }>;
+  }
+
+  it('validates version labels cleanly', () => {
+    expect(validateVersionLabel(undefined)).toEqual({ ok: true, value: null });
+    expect(validateVersionLabel(null)).toEqual({ ok: true, value: null });
+    expect(validateVersionLabel('   ')).toEqual({ ok: true, value: null });
+    expect(validateVersionLabel('  v2 après retours  ')).toEqual({ ok: true, value: 'v2 après retours' });
+    expect(validateVersionLabel(42)).toMatchObject({ ok: false, status: 400, code: 'invalid_label' });
+    expect(validateVersionLabel('a'.repeat(201))).toMatchObject({ ok: false, status: 400, code: 'invalid_label' });
+    expect(validateVersionLabel('line1\nline2')).toMatchObject({ ok: false, status: 400, code: 'invalid_label' });
+  });
+
+  it('publishes v1, replaces with v2, rolls back to v1 byte-for-byte with access & settings intact, and rolls back again to v2', async () => {
+    const v1Html = '<!doctype html><h1>Demo v1 — éàü</h1>';
+    const v1Css = 'body { color: #111; }';
+    const v2Html = '<!doctype html><h1>Demo v2 — broken deploy</h1>';
+    const v2Js = 'console.log("v2");';
+
+    const { published: p1 } = await publishNewSite(
+      PRO_KEY,
+      { 'v1.html': v1Html, 'v1.css': v1Css },
+      {
+        rootPath: 'v1.html',
+        slug: 'tender-demo',
+        label: 'initial submission',
+        settings: { presentation: 'mobile', cleanUrls: false, spaFallback: true },
+        access: { mode: 'password', password: 'buyer-password-123' },
+      },
+    );
+    expect(p1.version).toMatchObject({
+      number: 1,
+      rootPath: 'v1.html',
+      label: 'initial submission',
+      current: true,
+    });
+
+    const p2 = await replaceSite(
+      PRO_KEY,
+      'tender-demo',
+      { 'index.html': v2Html, 'v2.js': v2Js },
+      { rootPath: 'index.html', label: 'v2 après retours' },
+    );
+    expect(p2.url).toBe(p1.url);
+    expect(p2.version).toMatchObject({
+      number: 2,
+      rootPath: 'index.html',
+      label: 'v2 après retours',
+      current: true,
+    });
+
+    // Unlock protected site once; cookie must keep working across rollbacks because access policy is untouched.
+    const unlock = await fetchWorker('/.vanish/access', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        site: p1.id,
+        password: 'buyer-password-123',
+        return: `/s/${p1.id}/`,
+      }),
+      redirect: 'manual',
+    });
+    expect(unlock.status).toBe(303);
+    const cookie = unlock.headers.get('Set-Cookie')!.split(';')[0];
+
+    expect(await (await fetchWorker(`/s/tender-demo/`, { headers: { Cookie: cookie } })).text()).toBe(v2Html);
+    expect((await fetchWorker(`/s/tender-demo/v2.js`, { headers: { Cookie: cookie } })).status).toBe(200);
+    expect((await fetchWorker(`/s/tender-demo/v1.css`, { headers: { Cookie: cookie } })).status).toBe(404);
+
+    // List versions before rollback
+    const list1 = await fetchWorker(`/sites/tender-demo/versions`, {
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    });
+    expect(list1.status).toBe(200);
+    const history1 = await list1.json() as {
+      siteId: string;
+      url: string;
+      currentVersion: number;
+      versionsKept: number;
+      versionsBytes: number;
+      versions: Array<{ number: number; label: string | null; current: boolean; rootPath: string }>;
+    };
+    expect(history1.siteId).toBe(p1.id);
+    expect(history1.url).toBe(p1.url);
+    expect(history1.currentVersion).toBe(2);
+    expect(history1.versionsKept).toBe(20);
+    expect(history1.versionsBytes).toBe(
+      new TextEncoder().encode(v1Html).byteLength + new TextEncoder().encode(v1Css).byteLength,
+    );
+    expect(history1.versions.map(v => [v.number, v.label, v.current, v.rootPath])).toEqual([
+      [2, 'v2 après retours', true, 'index.html'],
+      [1, 'initial submission', false, 'v1.html'],
+    ]);
+
+    // Rollback to v1
+    const rb1Res = await fetchWorker(`/sites/tender-demo/versions/1/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    });
+    expect(rb1Res.status).toBe(200);
+    const rb1 = await rb1Res.json() as {
+      ok: true;
+      id: string;
+      url: string;
+      rootPath: string;
+      rolledBackTo: number;
+      version: { number: number; label: string; current: boolean };
+    };
+    expect(rb1).toMatchObject({
+      ok: true,
+      id: p1.id,
+      url: p1.url,
+      rootPath: 'v1.html',
+      rolledBackTo: 1,
+      version: { number: 3, label: 'rollback of 1', current: true },
+    });
+
+    // Served content is v1 byte-for-byte at the exact same URL!
+    const servedV1Root = await fetchWorker(`/s/tender-demo/`, { headers: { Cookie: cookie } });
+    expect(servedV1Root.status).toBe(200);
+    expect(await servedV1Root.text()).toBe(v1Html);
+    const servedV1Css = await fetchWorker(`/s/tender-demo/v1.css`, { headers: { Cookie: cookie } });
+    expect(servedV1Css.status).toBe(200);
+    expect(await servedV1Css.text()).toBe(v1Css);
+    expect((await fetchWorker(`/s/tender-demo/v2.js`, { headers: { Cookie: cookie } })).status).toBe(404);
+
+    // Unauthenticated visitor still hits the password gate (access policy intact)
+    const gated = await fetchWorker(`/s/tender-demo/`);
+    expect(gated.headers.get('X-Vanish-Access')).toBe('password-required');
+
+    // Site settings intact + GET /sites/:id exposes versionsBytes (only v2 objects, not live v1 objects!)
+    const siteInfoRes = await fetchWorker(`/sites/${p1.id}`, {
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    });
+    expect(siteInfoRes.status).toBe(200);
+    const siteInfo = await siteInfoRes.json() as {
+      url: string;
+      root_path: string;
+      settings: { presentation: string; cleanUrls: boolean; spaFallback: boolean };
+      versionsBytes: number;
+    };
+    expect(siteInfo.url).toBe(p1.url);
+    expect(siteInfo.root_path).toBe('v1.html');
+    expect(siteInfo.settings).toMatchObject({
+      presentation: 'mobile',
+      cleanUrls: false,
+      spaFallback: true,
+    });
+    expect(siteInfo.versionsBytes).toBe(
+      new TextEncoder().encode(v2Html).byteLength + new TextEncoder().encode(v2Js).byteLength,
+    );
+
+    // Rollback again -> previous version is now #2 (v2)!
+    const rb2Res = await fetchWorker(`/sites/tender-demo/versions/2/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    });
+    expect(rb2Res.status).toBe(200);
+    const rb2 = await rb2Res.json() as { rolledBackTo: number; version: { number: number; label: string } };
+    expect(rb2).toMatchObject({
+      rolledBackTo: 2,
+      version: { number: 4, label: 'rollback of 2' },
+    });
+
+    const servedV2Root = await fetchWorker(`/s/tender-demo/`, { headers: { Cookie: cookie } });
+    expect(servedV2Root.status).toBe(200);
+    expect(await servedV2Root.text()).toBe(v2Html);
+    expect(await (await fetchWorker(`/s/tender-demo/v2.js`, { headers: { Cookie: cookie } })).text()).toBe(v2Js);
+    expect((await fetchWorker(`/s/tender-demo/v1.css`, { headers: { Cookie: cookie } })).status).toBe(404);
+
+    // Non-live version bytes deduplicate shared R2 keys across v1 and v3!
+    const siteInfoAfterRb2 = await (await fetchWorker(`/sites/${p1.id}`, {
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    })).json() as { versionsBytes: number };
+    expect(siteInfoAfterRb2.versionsBytes).toBe(
+      new TextEncoder().encode(v1Html).byteLength + new TextEncoder().encode(v1Css).byteLength,
+    );
+  });
+
+  it('prunes beyond versionsKept and deletes only unreferenced R2 objects while preserving shared objects', async () => {
+    // Free tier keeps 3 versions.
+    const { published: p1 } = await publishNewSite(FREE_KEY, {
+      'index.html': '<h1>v1</h1>',
+      'shared.txt': 'unchanged-shared-payload',
+    });
+    const v1Rows = sqlite.prepare('SELECT path, r2_key FROM site_files WHERE site_id = ?').all(p1.id) as Array<{
+      path: string;
+      r2_key: string;
+    }>;
+    const v1IndexKey = v1Rows.find(r => r.path === 'index.html')!.r2_key;
+    const sharedKey = v1Rows.find(r => r.path === 'shared.txt')!.r2_key;
+
+    // Publish v2 and simulate a shared unchanged object referenced by both v1 and v2.
+    await replaceSite(FREE_KEY, p1.id, {
+      'index.html': '<h1>v2</h1>',
+      'shared.txt': 'unchanged-shared-payload',
+    });
+    const v2 = sqlite.prepare('SELECT id FROM site_versions WHERE site_id = ? AND number = 2').get(p1.id) as { id: string };
+    const v2SharedOldKey = (sqlite.prepare(
+      'SELECT r2_key FROM site_version_files WHERE version_id = ? AND path = ?',
+    ).get(v2.id, 'shared.txt') as { r2_key: string }).r2_key;
+    // Point v2's shared.txt to the exact same R2 object as v1 and remove the duplicate test upload object.
+    sqlite.prepare('UPDATE site_version_files SET r2_key = ? WHERE version_id = ? AND path = ?')
+      .run(sharedKey, v2.id, 'shared.txt');
+    sqlite.prepare('UPDATE site_files SET r2_key = ? WHERE site_id = ? AND path = ?')
+      .run(sharedKey, p1.id, 'shared.txt');
+    bucket.objects.delete(v2SharedOldKey);
+
+    const v2IndexKey = (sqlite.prepare(
+      'SELECT r2_key FROM site_version_files WHERE version_id = ? AND path = ?',
+    ).get(v2.id, 'index.html') as { r2_key: string }).r2_key;
+
+    // Publish v3 (3 versions total -> still within Free limit of 3, nothing pruned!)
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': '<h1>v3</h1>' });
+    expect(bucket.objects.has(v1IndexKey)).toBe(true);
+    expect(bucket.objects.has(sharedKey)).toBe(true);
+    expect(bucket.objects.has(v2IndexKey)).toBe(true);
+
+    // Publish v4 -> prunes v1!
+    // v1IndexKey is ONLY in v1 -> MUST be deleted from R2.
+    // sharedKey is ALSO in v2 (still retained!) -> MUST NOT be deleted from R2!
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': '<h1>v4</h1>' });
+
+    const versionsAfterV4 = (await (await fetchWorker(`/sites/${p1.id}/versions`, {
+      headers: { Authorization: `Bearer ${FREE_KEY}` },
+    })).json() as { versions: Array<{ number: number }> }).versions;
+    expect(versionsAfterV4.map(v => v.number)).toEqual([4, 3, 2]);
+
+    expect(bucket.objects.has(v1IndexKey)).toBe(false);
+    expect(bucket.objects.has(sharedKey)).toBe(true);
+    expect(bucket.objects.has(v2IndexKey)).toBe(true);
+
+    // Roll back to v2 (which uses sharedKey and v2IndexKey) -> creates v5 and prunes v2!
+    // Because v5 (and live site) now reference sharedKey and v2IndexKey, NEITHER may be deleted!
+    const rbRes = await fetchWorker(`/sites/${p1.id}/versions/2/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FREE_KEY}` },
+    });
+    expect(rbRes.status).toBe(200);
+    expect(bucket.objects.has(sharedKey)).toBe(true);
+    expect(bucket.objects.has(v2IndexKey)).toBe(true);
+    expect(await (await fetchWorker(`/s/${p1.id}/shared.txt`)).text()).toBe('unchanged-shared-payload');
+    expect(await (await fetchWorker(`/s/${p1.id}/`)).text()).toBe('<h1>v2</h1>');
+
+    // Now publish v6, v7, v8 -> v5 is finally pruned, so sharedKey and v2IndexKey are no longer referenced anywhere!
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': '<h1>v6</h1>' });
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': '<h1>v7</h1>' });
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': '<h1>v8</h1>' });
+
+    expect(bucket.objects.has(sharedKey)).toBe(false);
+    expect(bucket.objects.has(v2IndexKey)).toBe(false);
+  });
+
+  it('counts only non-live retained version objects toward user storage and GET /me', async () => {
+    const v1Body = 'a'.repeat(1000);
+    const v2Body = 'b'.repeat(2000);
+
+    const { published: p1 } = await publishNewSite(FREE_KEY, { 'index.html': v1Body });
+
+    // Only v1 exists and matches live site -> versionsBytes = 0, total storage = 1000.
+    expect(await getActiveStorageBytes(env, 'free-user')).toBe(1000);
+    const me1 = await (await fetchWorker('/me', { headers: { Authorization: `Bearer ${FREE_KEY}` } })).json() as {
+      stats: { site_bytes: number; site_versions_bytes: number; total_bytes: number };
+      limits: { versionsKept: number };
+    };
+    expect(me1.stats.site_bytes).toBe(1000);
+    expect(me1.stats.site_versions_bytes).toBe(0);
+    expect(me1.stats.total_bytes).toBe(1000);
+    expect(me1.limits.versionsKept).toBe(3);
+
+    // Replace with v2 -> live = 2000, non-live retained v1 = 1000, total = 3000.
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': v2Body });
+    expect(await getActiveStorageBytes(env, 'free-user')).toBe(3000);
+    const me2 = await (await fetchWorker('/me', { headers: { Authorization: `Bearer ${FREE_KEY}` } })).json() as {
+      stats: { site_bytes: number; site_versions_bytes: number; total_bytes: number };
+    };
+    expect(me2.stats.site_bytes).toBe(2000);
+    expect(me2.stats.site_versions_bytes).toBe(1000);
+    expect(me2.stats.total_bytes).toBe(3000);
+
+    // Roll back to v1 -> live = 1000, non-live retained v2 = 2000, total still 3000 (v1 & v3 share the same live R2 key).
+    const rb = await fetchWorker(`/sites/${p1.id}/versions/1/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FREE_KEY}` },
+    });
+    expect(rb.status).toBe(200);
+    expect(await getActiveStorageBytes(env, 'free-user')).toBe(3000);
+  });
+
+  it('enforces quota including retained non-live versions and credits bytes freed by pruning', async () => {
+    const freeLimit = 50 * 1024 * 1024;
+    // Seed an existing upload taking 44 MB, leaving 6 MB for sites + retained versions.
+    sqlite.prepare(
+      "INSERT INTO uploads (id, user_id, filename, size_bytes, expires_at) VALUES ('big-up', 'free-user', 'big.bin', ?, '2099-01-01T00:00:00.000Z')",
+    ).run(freeLimit - 6 * 1024 * 1024);
+
+    // Publish v1 (2 MB), v2 (2 MB), v3 (2 MB) -> total = 44 + 6 = 50 MB (at quota, 3 versions kept).
+    // Seed v1/v2/v3 with 2 MB size_bytes metadata directly to keep the test fast in memory.
+    const { published: p1 } = await publishNewSite(FREE_KEY, { 'index.html': 'v1' });
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': 'v2' });
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': 'v3' });
+    sqlite.prepare('UPDATE sites SET size_bytes = ? WHERE id = ?').run(2 * 1024 * 1024, p1.id);
+    sqlite.prepare('UPDATE site_files SET size_bytes = ? WHERE site_id = ?').run(2 * 1024 * 1024, p1.id);
+    sqlite.prepare('UPDATE site_versions SET size_bytes = ? WHERE site_id = ?').run(2 * 1024 * 1024, p1.id);
+    sqlite.prepare('UPDATE site_version_files SET size_bytes = ?').run(2 * 1024 * 1024);
+
+    expect(await getActiveStorageBytes(env, 'free-user')).toBe(freeLimit);
+
+    // Replacing with a 3 MB v4 exceeds 50 MB even after pruning v1 (2 MB): 50 - 2 + 3 = 51 > 50 -> 413!
+    const tooLarge = await fetchWorker(`/sites/${p1.id}/replacements`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FREE_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'demo', rootPath: 'index.html', fileCount: 1, totalBytes: 3 * 1024 * 1024 }),
+    });
+    expect(tooLarge.status).toBe(413);
+
+    // Replacing with a 2 MB v4 succeeds because pruning v1 frees 2 MB: 50 - 2 + 2 = 50 <= 50 -> 201!
+    const fitsAfterPrune = await fetchWorker(`/sites/${p1.id}/replacements`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FREE_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'demo', rootPath: 'index.html', fileCount: 1, totalBytes: 2 * 1024 * 1024 }),
+    });
+    expect(fitsAfterPrune.status).toBe(201);
+  });
+
+  it('removes all versions and R2 objects on DELETE /sites/:id', async () => {
+    const { published: p1 } = await publishNewSite(FREE_KEY, { 'index.html': '<h1>v1</h1>', 'a.txt': 'alpha' });
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': '<h1>v2</h1>', 'b.txt': 'beta' });
+    expect(bucket.objects.size).toBe(4);
+
+    const del = await fetchWorker(`/sites/${p1.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${FREE_KEY}` },
+    });
+    expect(del.status).toBe(200);
+
+    expect(bucket.objects.size).toBe(0);
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(p1.id)).toEqual({ c: 0 });
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_version_files').get()).toEqual({ c: 0 });
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_files WHERE site_id = ?').get(p1.id)).toEqual({ c: 0 });
+  });
+
+  it('removes all versions and R2 objects when expired sites are cleaned by cron or expired on read', async () => {
+    const { published: s1 } = await publishNewSite(FREE_KEY, { 'index.html': '<h1>s1-v1</h1>' });
+    await replaceSite(FREE_KEY, s1.id, { 'index.html': '<h1>s1-v2</h1>' });
+
+    const { published: s2 } = await publishNewSite(FREE_KEY, { 'index.html': '<h1>s2-v1</h1>' });
+    await replaceSite(FREE_KEY, s2.id, { 'index.html': '<h1>s2-v2</h1>' });
+
+    expect(bucket.objects.size).toBe(4);
+
+    // Expire both sites
+    sqlite.prepare("UPDATE sites SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id IN (?, ?)").run(s1.id, s2.id);
+
+    // Trigger expiry-on-read via serveSite on s2 (which soft-deletes sites + live site_files without touching site_versions)
+    const servedExpired = await fetchWorker(`/s/${s2.id}/`);
+    expect(servedExpired.status).toBe(410);
+
+    // Cron cleanup cleans both s1 (expired) and s2 (orphaned versions of soft-deleted site)
+    await handleCleanup(env);
+
+    expect(bucket.objects.size).toBe(0);
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions').get()).toEqual({ c: 0 });
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_version_files').get()).toEqual({ c: 0 });
+  });
+
+  it('keeps anonymous tier (0 versions kept) behaving identically to today', async () => {
+    const { published } = await publishNewSite(null, { 'index.html': '<h1>anon</h1>' });
+    expect(published.version).toBeUndefined();
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions').get()).toEqual({ c: 0 });
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_version_files').get()).toEqual({ c: 0 });
+
+    const served = await fetchWorker(`/s/${published.id}/`);
+    expect(served.status).toBe(200);
+    expect(await served.text()).toBe('<h1>anon</h1>');
+  });
+
+  it('backfills v1 for a legacy published site on its first replacement so rollback works immediately', async () => {
+    const { published: p1 } = await publishNewSite(FREE_KEY, { 'index.html': '<h1>legacy-v1</h1>' });
+    // Simulate a site published before versioning existed by removing its version rows.
+    sqlite.prepare('DELETE FROM site_version_files').run();
+    sqlite.prepare('DELETE FROM site_versions WHERE site_id = ?').run(p1.id);
+
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': '<h1>new-v2</h1>' }, { label: 'first versioned deploy' });
+
+    const history = await (await fetchWorker(`/sites/${p1.id}/versions`, {
+      headers: { Authorization: `Bearer ${FREE_KEY}` },
+    })).json() as { versions: Array<{ number: number; label: string | null }> };
+    expect(history.versions.map(v => [v.number, v.label])).toEqual([
+      [2, 'first versioned deploy'],
+      [1, null],
+    ]);
+
+    const rb = await fetchWorker(`/sites/${p1.id}/versions/1/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FREE_KEY}` },
+    });
+    expect(rb.status).toBe(200);
+    expect(await (await fetchWorker(`/s/${p1.id}/`)).text()).toBe('<h1>legacy-v1</h1>');
+  });
+
+  it('enforces auth, ownership, draft, expiry, and validation errors on version endpoints', async () => {
+    const { published: p1 } = await publishNewSite(FREE_KEY, { 'index.html': '<h1>v1</h1>' });
+
+    // Unauthenticated
+    expect((await fetchWorker(`/sites/${p1.id}/versions`)).status).toBe(401);
+    expect((await fetchWorker(`/sites/${p1.id}/versions/1/rollback`, { method: 'POST' })).status).toBe(401);
+
+    // Non-owner
+    expect((await fetchWorker(`/sites/${p1.id}/versions`, {
+      headers: { Authorization: `Bearer ${OTHER_KEY}` },
+    })).status).toBe(403);
+    expect((await fetchWorker(`/sites/${p1.id}/versions/1/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OTHER_KEY}` },
+    })).status).toBe(403);
+
+    // Missing site
+    expect((await fetchWorker('/sites/does-not-exist/versions', {
+      headers: { Authorization: `Bearer ${FREE_KEY}` },
+    })).status).toBe(404);
+
+    // Invalid version number
+    for (const bad of ['0', '-1', 'abc', '1.5']) {
+      const res = await fetchWorker(`/sites/${p1.id}/versions/${bad}/rollback`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${FREE_KEY}` },
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ code: 'invalid_version_number' });
+    }
+
+    // Missing version number
+    const missingVer = await fetchWorker(`/sites/${p1.id}/versions/99/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FREE_KEY}` },
+    });
+    expect(missingVer.status).toBe(404);
+    expect(await missingVer.json()).toMatchObject({ code: 'version_not_found' });
+
+    // Unpublished draft cannot be rolled back
+    const draftRes = await fetchWorker('/sites', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FREE_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'draft', rootPath: 'index.html', fileCount: 1, totalBytes: 10 }),
+    });
+    const draft = await draftRes.json() as { id: string; token: string };
+    const draftRb = await fetchWorker(`/sites/${draft.id}/versions/1/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FREE_KEY}` },
+    });
+    expect(draftRb.status).toBe(409);
+    expect(await draftRb.json()).toMatchObject({ code: 'site_not_published' });
+
+    // Invalid label on publish
+    await fetchWorker(`/sites/${draft.id}/files?path=index.html`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${FREE_KEY}`, 'X-Site-Token': draft.token, 'Content-Type': 'text/html' },
+      body: '<h1>ok</h1>',
+    });
+    const badLabel = await fetchWorker(`/sites/${draft.id}/publish`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FREE_KEY}`, 'X-Site-Token': draft.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'x'.repeat(201) }),
+    });
+    expect(badLabel.status).toBe(400);
+    expect(await badLabel.json()).toMatchObject({ code: 'invalid_label' });
+
+    // Expired site returns 410 and removes its versions & R2 objects
+    sqlite.prepare("UPDATE sites SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(p1.id);
+    const expiredVersions = await fetchWorker(`/sites/${p1.id}/versions`, {
+      headers: { Authorization: `Bearer ${FREE_KEY}` },
+    });
+    expect(expiredVersions.status).toBe(410);
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(p1.id)).toEqual({ c: 0 });
+  });
+});
+
+function withContentLength(init?: RequestInit): RequestInit | undefined {
+  if (init?.body === null || init?.body === undefined) return init;
+
+  let size: number | null = null;
+  if (typeof init.body === 'string') {
+    size = new TextEncoder().encode(init.body).byteLength;
+  } else if (init.body instanceof URLSearchParams) {
+    size = new TextEncoder().encode(init.body.toString()).byteLength;
+  } else if (init.body instanceof ArrayBuffer) {
+    size = init.body.byteLength;
+  } else if (ArrayBuffer.isView(init.body)) {
+    size = init.body.byteLength;
+  }
+
+  if (size === null) return init;
+  const headers = new Headers(init.headers);
+  if (!headers.has('Content-Length')) {
+    headers.set('Content-Length', String(size));
+  }
+  return { ...init, headers };
+}
+
+class MemoryBucket {
+  objects = new Map<string, { body: ArrayBuffer; contentType?: string }>();
+
+  async put(key: string, body: ArrayBuffer | ReadableStream<Uint8Array>, options?: R2PutOptions): Promise<void> {
+    this.objects.set(key, {
+      body: await new Response(body).arrayBuffer(),
+      contentType: options?.httpMetadata?.contentType,
+    });
+  }
+
+  async get(key: string): Promise<{ body: ReadableStream | null } | null> {
+    const object = this.objects.get(key);
+    if (!object) return null;
+    return { body: new Response(object.body).body };
+  }
+
+  async delete(keyOrKeys: string | string[]): Promise<void> {
+    const keys = Array.isArray(keyOrKeys) ? keyOrKeys : [keyOrKeys];
+    for (const key of keys) {
+      this.objects.delete(key);
+    }
+  }
+}

@@ -91,6 +91,9 @@ class CleanupStatement {
 
   async all<T>(): Promise<{ results: T[] }> {
     const sql = normalizeSql(this.sql);
+    if (sql.includes('FROM site_versions')) {
+      return { results: [] };
+    }
     if (sql.includes('SELECT id FROM uploads') || sql.includes('expires_at IS NOT NULL')) {
       return { results: [] };
     }
