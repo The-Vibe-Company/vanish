@@ -35,7 +35,7 @@ export function parseCollectionTarget(raw: string): string {
         return decodeURIComponent(pathMatch[1]);
       }
       const hostParts = parsed.hostname.toLowerCase().split('.');
-      if (hostParts.length >= 3 && hostParts[0] && hostParts[0] !== 'www') {
+      if (hostParts.length === 3 && hostParts[0] && hostParts[0] !== 'www') {
         return hostParts[0];
       }
       if (hostParts.length === 2 && hostParts[1] === 'localhost' && hostParts[0]) {
@@ -56,6 +56,9 @@ export async function collectionCreateCommand(
   const client = authedClient(options);
 
   const labels = options.label || [];
+  if (labels.length > sites.length) {
+    fail('Error: more --label flags were provided than sites', options, 'invalid_label_count');
+  }
   const siteInputs: CollectionSiteInput[] = sites.map((site, idx) =>
     labels[idx] !== undefined ? { site, label: labels[idx] } : site,
   );
@@ -128,6 +131,9 @@ export async function collectionAddCommand(
   const client = authedClient(options);
   const target = parseCollectionTarget(collectionRef);
   const labels = options.label || [];
+  if (labels.length > sites.length) {
+    fail('Error: more --label flags were provided than sites', options, 'invalid_label_count');
+  }
   const addInputs: CollectionSiteInput[] = sites.map((site, idx) =>
     labels[idx] !== undefined ? { site, label: labels[idx] } : site,
   );

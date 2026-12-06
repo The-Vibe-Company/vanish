@@ -1382,6 +1382,7 @@ const CLIENT_SCRIPT = `
       } else if (event.key === 'Escape') {
         event.preventDefault();
         setView('grid');
+        if (tabGrid) tabGrid.focus();
       } else if (/^[1-9]$/.test(event.key)) {
         const idx = Number(event.key) - 1;
         if (idx < sites.length) {

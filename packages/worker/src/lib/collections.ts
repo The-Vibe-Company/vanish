@@ -141,7 +141,7 @@ export function extractIdentifierFromInput(raw: string): string {
         return decodeURIComponent(pathMatch[1]);
       }
       const hostParts = parsed.hostname.toLowerCase().split('.');
-      if (hostParts.length >= 3 && hostParts[0] && hostParts[0] !== 'www') {
+      if (hostParts.length === 3 && hostParts[0] && hostParts[0] !== 'www') {
         return hostParts[0];
       }
       if (hostParts.length === 2 && hostParts[1] === 'localhost' && hostParts[0]) {
@@ -475,9 +475,16 @@ export function computeCollectionExpiry(members: CollectionMemberJson[]): {
   };
 }
 
+function parseUtcTimestampMs(value: string): number {
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value)
+    ? value.replace(' ', 'T') + 'Z'
+    : value;
+  return Date.parse(normalized);
+}
+
 function isExpiredAt(expiresAt: string | null, nowMs: number): boolean {
   if (!expiresAt) return false;
-  const ms = Date.parse(expiresAt);
+  const ms = parseUtcTimestampMs(expiresAt);
   if (Number.isNaN(ms)) {
     return isExpired(expiresAt);
   }
@@ -489,7 +496,7 @@ function findLatestIsoDate(values: Array<string | null>): string | null {
   let latestMs = -Infinity;
   for (const value of values) {
     if (!value) continue;
-    const ms = Date.parse(value);
+    const ms = parseUtcTimestampMs(value);
     if (!Number.isNaN(ms) && ms > latestMs) {
       latestMs = ms;
       latest = value;

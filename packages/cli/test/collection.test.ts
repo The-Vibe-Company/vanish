@@ -186,4 +186,16 @@ describe('collection CLI commands', () => {
     });
     expect(errorSpy).not.toHaveBeenCalled();
   });
+
+  it('rejects extra --label flags exceeding the site count', async () => {
+    await expect(
+      collectionCreateCommand('Directions', ['dir-a'], { label: ['One', 'Two'], json: true }),
+    ).rejects.toThrow(CliExit);
+
+    expect(JSON.parse(String(logSpy.mock.calls[0][0]))).toMatchObject({
+      ok: false,
+      code: 'invalid_label_count',
+    });
+    expect(mocks.client.createCollection).not.toHaveBeenCalled();
+  });
 });

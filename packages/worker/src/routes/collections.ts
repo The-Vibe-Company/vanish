@@ -466,11 +466,14 @@ async function serveCollectionOrNotFound(
   }
 
   const hydrated = await hydrateCollection(c.env, collection);
-  if (hydrated.expired) {
-    return renderExpiredCollectionResponse(hydrated);
-  }
+  const response = hydrated.expired
+    ? renderExpiredCollectionResponse(hydrated)
+    : renderCollectionResponse(hydrated);
 
-  return renderCollectionResponse(hydrated);
+  if (c.req.method === 'HEAD') {
+    return new Response(null, { status: response.status, headers: response.headers });
+  }
+  return response;
 }
 
 async function loadOwnedCollection(

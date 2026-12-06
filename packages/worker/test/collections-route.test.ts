@@ -262,6 +262,15 @@ describe('collections routes and host gallery', () => {
     });
     expect(subPathRes.status).toBe(404);
 
+    // HEAD on collection host returns 200 with noindex headers and empty body.
+    const headRes = await fetchWorker('https://directions-ft.vanish.sh/', {
+      method: 'HEAD',
+      headers: { Host: 'directions-ft.vanish.sh' },
+    });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get('X-Robots-Tag')).toBe('noindex, nofollow, noarchive');
+    expect(await headRes.text()).toBe('');
+
     // Reorder + relabel via PATCH
     const patchRes = await fetchWorker(`/collections/${created.id}`, {
       method: 'PATCH',
