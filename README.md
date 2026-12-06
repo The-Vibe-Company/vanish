@@ -446,6 +446,45 @@ resource as "created by".
 | `admin` | Yes | Yes (cannot touch owners) |
 | `member` | Yes | No |
 
+### Organization CLI
+
+```bash
+vanish org ls
+vanish org create acme --name Acme
+vanish org use acme
+vanish org members          # or pass a slug explicitly
+vanish org invite ana --role member
+vanish org accept <token>   # run by the recipient
+vanish org role ana admin --org acme
+vanish org remove ana --org acme
+vanish keys create --org acme --service --name agent-ci
+vanish status
+```
+
+These commands support `--json`. Share the printed `vanish org accept`
+command privately with the invitee. For member commands, `--org <slug>`
+overrides the default target. Without it, an environment key uses its
+bound org and a local login uses its saved selection.
+
+`vanish org remove` and `vanish org role` ask for confirmation in a
+terminal. Pass `--yes` in non-interactive scripts. A successful
+`vanish org remove --yes --json` returns
+`{"ok":true,"org":"acme","user_id":"<user-id>"}`.
+A successful role change returns `{"member":{...}}`.
+
+`vanish org use` saves the selection in `~/.config/vanish/config.json` and
+updates the dashboard's active org. With a local login, the CLI reuses a
+personal key bound to the selected org. Use `vanish org use personal` to
+switch back. `VANISH_ORG` overrides the saved selection for a single process.
+Run `vanish org use <slug>` once for each team you want to select this way
+with a local login. The CLI revokes its cached org keys on logout.
+
+Give CI and agent sandboxes the service key as a secret `VANISH_API_KEY`.
+The CLI prints the key only when it is created. The key selects its org
+without a login or config file. If you also set `VANISH_ORG`, it must match
+the supplied key for resource commands. Text output identifies the team org
+on site and file commands. JSON output keeps its existing shape.
+
 API (Bearer key):
 
 ```bash
@@ -502,7 +541,7 @@ Subscriptions belong to an organization (your personal org or a team org): upgra
 Config is read in this order:
 
 1. CLI flags
-2. Environment variables (`VANISH_API_KEY`, `VANISH_API_URL`)
+2. Environment variables (`VANISH_API_KEY`, `VANISH_API_URL`, `VANISH_ORG`)
 3. Config file (`~/.config/vanish/config.json`)
 4. Defaults
 

@@ -7,6 +7,15 @@ description: Use this skill when the user or workflow needs to share by public l
 
 Upload files through Vanish and return temporary public URLs. Use this for documents, screenshots, generated reports, decks, spreadsheets, images, and any single-file artifact that needs to be shared outside the workspace. Use `vanish-publish-site` instead when the deliverable is a static folder or browser preview.
 
+## Team / Org Key
+
+For CI or an agent sandbox, have an org owner or admin run
+`vanish keys create --org <slug> --service --name <name>` outside the sandbox
+and inject the returned key as the secret environment variable `VANISH_API_KEY`.
+The key already selects its org. Agents in sandboxes must never run
+`vanish login`; if the key is missing, ask for it through the sandbox's secret
+configuration. Use `vanish status --json` to check the active org and plan.
+
 ## Workflow
 
 1. Confirm each target exists and is a file.
@@ -62,7 +71,7 @@ Use custom retention only when the user asks for a longer-lived link or the arti
 vanish upload report.pdf --days 90 --json --no-clipboard
 ```
 
-`--days` requires Pro and supports 1-365 days. If unavailable, route to `vanish-connect-upgrade`.
+`--days` works on Pro (up to 365 days) and Unlimited (up to 36,500 days). Unlimited defaults to no automatic expiry. If unavailable, route to `vanish-connect-upgrade`.
 
 ## Access Protection
 
@@ -73,7 +82,7 @@ printf '%s' "$PASSWORD" | vanish upload report.pdf --password-stdin --json --no-
 vanish upload report.pdf --allow-email ana@acme.com --json --no-clipboard
 ```
 
-Protection is applied atomically with the upload and requires login; `--allow-email` is Pro only. Change it later with `vanish files access <id-or-url> --mode link|password|email`. Protected files cannot be embedded in GitHub or Markdown previews.
+Protection is applied atomically with the upload and requires login; `--allow-email` is available on Pro and Unlimited. Change it later with `vanish files access <id-or-url> --mode link|password|email`. Protected files cannot be embedded in GitHub or Markdown previews.
 
 ## Privacy Gate
 

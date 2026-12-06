@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { VanishConfig } from './config.js';
@@ -125,12 +126,51 @@ export interface ApiError {
   usedBytes?: number;
 }
 
+export type OrgRole = 'owner' | 'admin' | 'member';
+
+export interface OrgInfo {
+  slug: string;
+  name: string;
+  plan: 'free' | 'pro' | 'unlimited';
+  personal: boolean;
+  role?: OrgRole;
+  current?: boolean;
+}
+
+export interface OrgMember {
+  user_id: string;
+  username: string | null;
+  email?: string | null;
+  role: OrgRole;
+  joined_at: string;
+}
+
+export interface OrgInvite {
+  invite: {
+    id: string;
+    org: string;
+    role: OrgRole;
+    email: string | null;
+    github_username: string | null;
+    expires_at: string;
+  };
+  token: string;
+  message: string;
+}
+
+export function isPaidTier(tier: string): boolean {
+  return tier === 'pro' || tier === 'unlimited';
+}
+
 export interface MeResult {
-  id: string;
+  id: string | null;
   username: string | null;
   email: string | null;
   tier: string;
-  created_at: string;
+  created_at: string | null;
+  org?: OrgInfo;
+  orgs?: OrgInfo[];
+  key_kind?: 'personal' | 'service';
   stats: {
     total_uploads: number;
     total_sites?: number;
@@ -150,7 +190,7 @@ export interface MeResult {
     maxSiteSize?: number;
     maxSiteFiles?: number;
     maxTotalStorage: number | null;
-    maxExpiryHours: number;
+    maxExpiryHours: number | null;
     imageOnly: boolean;
     customTtl: boolean;
     rateLimit: number;
@@ -245,6 +285,8 @@ export interface CreateKeyResult {
   prefix: string;
   name: string;
   message: string;
+  kind?: 'personal' | 'service';
+  org?: string;
 }
 
 export interface CreateBundleResult {
@@ -367,10 +409,12 @@ export class VanishApiError extends Error {
 export class VanishClient {
   private apiUrl: string;
   private apiKey?: string;
+  private idempotencyOrg?: string;
 
   constructor(config: VanishConfig) {
     this.apiUrl = config.api_url.replace(/\/$/, '');
     this.apiKey = config.api_key;
+    this.idempotencyOrg = config.idempotencyOrg;
   }
 
   get baseUrl(): string {
@@ -398,7 +442,7 @@ export class VanishClient {
       headers['X-Expires-Days'] = String(options.days);
     }
     if (options?.idempotencyKey) {
-      headers['Idempotency-Key'] = options.idempotencyKey;
+      headers['Idempotency-Key'] = this.scopeIdempotencyKey(options.idempotencyKey);
     }
     if (options?.access) {
       headers['X-Access-Mode'] = options.access.mode;
@@ -500,7 +544,7 @@ export class VanishClient {
       headers['Authorization'] = `Bearer ${this.apiKey}`;
     }
     if (options?.idempotencyKey) {
-      headers['Idempotency-Key'] = options.idempotencyKey;
+      headers['Idempotency-Key'] = this.scopeIdempotencyKey(options.idempotencyKey);
     }
 
     const body: Record<string, unknown> = {};
@@ -850,11 +894,11 @@ export class VanishClient {
     return data.keys;
   }
 
-  async createKey(name?: string): Promise<CreateKeyResult> {
+  async createKey(name?: string, org?: string, kind?: 'personal' | 'service'): Promise<CreateKeyResult> {
     const response = await fetch(`${this.apiUrl}/keys`, {
       method: 'POST',
       headers: this.jsonHeaders(),
-      body: JSON.stringify(name ? { name } : {}),
+      body: JSON.stringify({ name, org, kind }),
     });
 
     if (!response.ok) {
@@ -926,7 +970,7 @@ export class VanishClient {
       headers['Authorization'] = `Bearer ${this.apiKey}`;
     }
     if (options?.idempotencyKey) {
-      headers['Idempotency-Key'] = options.idempotencyKey;
+      headers['Idempotency-Key'] = this.scopeIdempotencyKey(options.idempotencyKey);
     }
 
     const response = await fetch(`${this.apiUrl}/bundles/${bundleId}/publish`, {
@@ -1069,11 +1113,54 @@ export class VanishClient {
     });
 
     if (!response.ok) {
-      const error = await response.json() as ApiError;
-      throw new Error(error.error || `Failed to fetch user info (status ${response.status})`);
+      await throwApiError(response, 'Failed to fetch user info');
     }
 
     return response.json() as Promise<MeResult>;
+  }
+
+  listOrgs(): Promise<{ orgs: OrgInfo[]; current: string | null }> {
+    return this.orgRequest('/orgs');
+  }
+
+  createOrg(slug: string, name?: string): Promise<{ org: OrgInfo }> {
+    return this.orgRequest('/orgs', 'POST', { slug, name });
+  }
+
+  useOrg(org: string): Promise<{ org: OrgInfo; note: string }> {
+    return this.orgRequest('/me/org', 'POST', { org });
+  }
+
+  listOrgMembers(org: string): Promise<{ members: OrgMember[] }> {
+    return this.orgRequest(`/orgs/${encodeURIComponent(org)}/members`);
+  }
+
+  inviteOrgMember(org: string, identity: { email: string } | { github_username: string }, role: Exclude<OrgRole, 'owner'>): Promise<OrgInvite> {
+    return this.orgRequest(`/orgs/${encodeURIComponent(org)}/invites`, 'POST', { ...identity, role });
+  }
+
+  removeOrgMember(org: string, userId: string): Promise<{ ok: true; org: string; user_id: string }> {
+    return this.orgRequest(`/orgs/${encodeURIComponent(org)}/members/${encodeURIComponent(userId)}`, 'DELETE');
+  }
+
+  acceptOrgInvite(token: string): Promise<{ org: OrgInfo }> {
+    return this.orgRequest('/orgs/invites/accept', 'POST', { token });
+  }
+
+  setOrgMemberRole(org: string, userId: string, role: OrgRole): Promise<{ member: OrgMember }> {
+    return this.orgRequest(`/orgs/${encodeURIComponent(org)}/members/${encodeURIComponent(userId)}`, 'PATCH', { role });
+  }
+
+  private async orgRequest<T>(path: string, method = 'GET', body?: object): Promise<T> {
+    const response = await fetch(`${this.apiUrl}${path}`, {
+      method,
+      headers: body ? this.jsonHeaders() : this.authHeaders(),
+      body: body && JSON.stringify(body),
+    });
+    if (!response.ok) {
+      await throwApiError(response, 'Organization request failed');
+    }
+    return response.json() as Promise<T>;
   }
 
   async health(): Promise<{ status: string; version: string }> {
@@ -1089,6 +1176,14 @@ export class VanishClient {
     return headers;
   }
 
+  private scopeIdempotencyKey(key: string): string {
+    if (!this.idempotencyOrg) return key;
+    // The Worker currently stores retry records per user. Keep each team's
+    // retries stable across its keys without sharing a cache with other orgs.
+    const hash = createHash('sha256').update(JSON.stringify([this.idempotencyOrg, key.trim()])).digest('hex');
+    return `org:${hash}`;
+  }
+
   private jsonHeaders(options?: RequestOptions): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -1098,7 +1193,7 @@ export class VanishClient {
       headers['Authorization'] = `Bearer ${this.apiKey}`;
     }
     if (options?.idempotencyKey) {
-      headers['Idempotency-Key'] = options.idempotencyKey;
+      headers['Idempotency-Key'] = this.scopeIdempotencyKey(options.idempotencyKey);
     }
 
     return headers;

@@ -3,6 +3,9 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { isPaidTier } from './lib/api-client.js';
+import { withOrgConfigLock } from './lib/config.js';
+import { orgListCommand, orgCreateCommand, orgUseCommand, orgMembersCommand, orgInviteCommand, orgAcceptCommand, orgRemoveCommand, orgRoleCommand, prepareOrgContext, revokeCachedOrgKeys } from './commands/org.js';
 import { Command } from 'commander';
 import { uploadCommand } from './commands/upload.js';
 import { siteCommand } from './commands/site.js';
@@ -57,7 +60,7 @@ program
   .option('--json', 'Output as JSON')
   .option('--md', 'Output as Markdown image link')
   .option('--no-clipboard', 'Do not copy URL to clipboard')
-  .option('--days <days>', 'Custom retention in days (paid plans, 1-365)', parseInt)
+  .option('--days <days>', 'Custom retention in days (paid plans)', parseInt)
   .option('--idempotency-key <key>', 'Stable key for safe agent retries')
   .option('--password-stdin', 'Protect the file with a password read from stdin')
   .option('--allow-email <email>', 'Only let these emails open the file, via a one-time code (Pro, repeatable)', collectEmail)
@@ -71,10 +74,10 @@ program
   .option('--update <site>', 'Replace an existing owned site by ID or slug')
   .option('--slug <slug>', 'Custom vanish.sh subdomain slug (paid plans)')
   .option('--channel <channel>', 'Owned stable channel that creates or updates the same site URL')
-  .option('--domain <hostname>', 'Attach or create a custom domain for this channel (Pro)')
+  .option('--domain <hostname>', 'Attach or create a custom domain for this channel (paid plans)')
   .option('--password-stdin', 'Protect the published site using a password read from stdin')
   .option('--allow-email <email>', 'Only let these emails open the site, via a one-time code (Pro, repeatable)', collectEmail)
-  .option('--days <days>', 'Custom retention in days (paid plans, 1-365)', parseInt)
+  .option('--days <days>', 'Custom retention in days (paid plans)', parseInt)
   .option('--label <label>', 'Optional label for this published version')
   .option('--spa', 'Serve the root file for unresolved routes')
   .option('--no-clean-urls', 'Disable extensionless HTML routes')
@@ -124,7 +127,7 @@ sites
   .command('extend')
   .description('Extend a paid-plan mini-site expiry')
   .argument('<site>', 'site ID or slug')
-  .requiredOption('--days <days>', 'Custom retention in days (paid plans, 1-365)', parseInt)
+  .requiredOption('--days <days>', 'Custom retention in days (paid plans)', parseInt)
   .option('--json', 'Output as JSON')
   .action(siteExtendCommand);
 
@@ -289,10 +292,68 @@ program
   .argument('<files...>', 'files to include')
   .option('--json', 'Output as JSON')
   .option('--no-clipboard', 'Do not copy URL to clipboard')
-  .option('--days <days>', 'Custom retention in days (paid plans, 1-365)', parseInt)
+  .option('--days <days>', 'Custom retention in days (paid plans)', parseInt)
   .option('--idempotency-key <key>', 'Stable key for safe agent retries')
   .option('--name <name>', 'Bundle display name')
   .action(bundleCommand);
+
+const org = program.command('org').description('Manage and switch organizations');
+
+org.command('ls')
+  .description('List your organizations')
+  .option('--json', 'Output as JSON')
+  .action(orgListCommand);
+
+org.command('create')
+  .description('Create a team organization')
+  .argument('<slug>')
+  .option('--name <name>', 'Display name')
+  .option('--json', 'Output as JSON')
+  .action(orgCreateCommand);
+
+org.command('use')
+  .description('Select the active organization')
+  .argument('<slug>')
+  .option('--json', 'Output as JSON')
+  .action(orgUseCommand);
+
+org.command('members')
+  .description('List organization members')
+  .argument('[slug]', 'Organization slug (defaults to the active org)')
+  .option('--org <slug>', 'Target organization')
+  .option('--json', 'Output as JSON')
+  .action(orgMembersCommand);
+
+org.command('invite')
+  .description('Invite someone to the active organization')
+  .argument('<email-or-github-username>')
+  .option('--org <slug>', 'Target organization')
+  .option('--role <role>', 'member or admin', 'member')
+  .option('--json', 'Output as JSON')
+  .action(orgInviteCommand);
+
+org.command('accept')
+  .description('Accept an organization invitation')
+  .argument('<token>')
+  .option('--json', 'Output as JSON')
+  .action(orgAcceptCommand);
+
+org.command('remove')
+  .description('Remove a member from the active organization')
+  .argument('<user>', 'User ID, GitHub username, or visible email')
+  .option('--org <slug>', 'Target organization')
+  .option('--yes', 'Confirm removal without prompting')
+  .option('--json', 'Output as JSON')
+  .action(orgRemoveCommand);
+
+org.command('role')
+  .description('Change an organization member’s role')
+  .argument('<user>', 'User ID, GitHub username, or visible email')
+  .argument('<role>', 'owner, admin, or member')
+  .option('--org <slug>', 'Target organization')
+  .option('--yes', 'Confirm the role change without prompting')
+  .option('--json', 'Output as JSON')
+  .action(orgRoleCommand);
 
 const keys = program
   .command('keys')
@@ -308,6 +369,8 @@ keys
   .command('create')
   .description('Create an API key')
   .option('--name <name>', 'API key name')
+  .option('--org <slug>', 'Organization the key belongs to')
+  .option('--service', 'Create an organization service key')
   .option('--json', 'Output as JSON')
   .action(keysCreateCommand);
 
@@ -326,7 +389,10 @@ program
 program
   .command('logout')
   .description('Remove saved API key')
-  .action(logoutCommand);
+  .action(() => withOrgConfigLock(async () => {
+    await revokeCachedOrgKeys();
+    logoutCommand();
+  }));
 
 program
   .command('upgrade')
@@ -360,8 +426,8 @@ program
         }
       } else if (response.ok) {
         const data = await response.json() as { error?: string; tier?: string };
-        if (data.tier === 'pro') {
-          console.log('You are already on the Pro tier!');
+        if (data.tier && isPaidTier(data.tier)) {
+          console.log(`You are already on the ${data.tier === 'unlimited' ? 'Unlimited' : 'Pro'} tier!`);
         } else if (data.error) {
           console.error(`Error: ${data.error}`);
         }
@@ -426,6 +492,16 @@ program
   .description('Update vanish-cli to the latest version')
   .action(updateCommand);
 
+const resourceCommands = new Set(['upload', 'site', 'sites', 'collection', 'collections', 'files', 'domains', 'bundle', 'ls', 'rm']);
+program.hook('preAction', async (_command, action) => {
+  let top = action;
+  while (top.parent && top.parent !== program) top = top.parent;
+  const name = top.name();
+  if (resourceCommands.has(name) || name === 'status' || name === 'whoami') {
+    await prepareOrgContext(action.opts(), resourceCommands.has(name));
+  }
+});
+
 // Default: if first arg looks like a file path, treat as upload
 const args = process.argv.slice(2);
 const siteLifecycleSubcommands = ['info', 'rm', 'extend', 'verify', 'versions', 'rollback'];
@@ -445,7 +521,7 @@ if (args[0] === 'site' && siteLifecycleSubcommands.includes(args[1] || '') && (!
   args.splice(0, 2, 'sites', args[1]);
 }
 
-if (args.length > 0 && !args[0].startsWith('-') && !['upload', 'up', 'site', 'sites', 'collection', 'collections', 'files', 'domains', 'bundle', 'keys', 'login', 'logout', 'upgrade', 'whoami', 'ls', 'rm', 'status', 'update', 'help', 'mcp-serve'].includes(args[0])) {
+if (args.length > 0 && !args[0].startsWith('-') && !['upload', 'up', 'site', 'sites', 'collection', 'collections', 'files', 'domains', 'bundle', 'org', 'keys', 'login', 'logout', 'upgrade', 'whoami', 'ls', 'rm', 'status', 'update', 'help', 'mcp-serve'].includes(args[0])) {
   // Shorthand: `vanish file.png` = `vanish upload file.png`
   process.argv.splice(2, 0, 'upload');
 }

@@ -2,11 +2,11 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, extname, isAbsolute, relative, resolve } from 'node:path';
 import type { CreateReplacementResult, CreateSiteResult, DomainInfo } from '../lib/api-client.js';
 import { loadConfig } from '../lib/config.js';
-import { VanishClient } from '../lib/api-client.js';
+import { isPaidTier, VanishClient } from '../lib/api-client.js';
 import { copyToClipboard } from '../lib/clipboard.js';
 import { Spinner, formatBytes } from '../lib/progress.js';
 import { describeAccessMode } from '../lib/access-options.js';
-import { fail, failWithUnknownError } from '../lib/output.js';
+import { CliExit, fail, failWithUnknownError } from '../lib/output.js';
 import { isPasswordGate, unlockSiteForVerification } from '../lib/site-access-session.js';
 import { effectiveSiteRouting, isSiteConfigPath, resolveSiteConfig } from '../lib/site-config.js';
 import type { SiteRoutingConfig } from '../lib/site-config.js';
@@ -167,11 +167,11 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       if (maxSiteSize && totalBytes > maxSiteSize) {
         fail(`Error: Site too large for ${me.tier}. Max ${formatBytes(maxSiteSize)}, folder is ${formatBytes(totalBytes)}.`, options, 'site_too_large');
       }
-      if ((options.slug || options.days) && me.tier !== 'pro') {
+      if ((options.slug || options.days) && !isPaidTier(me.tier)) {
         fail(`Error: ${options.slug ? '--slug' : '--days'} requires a paid account. Current tier: ${me.tier}.`, options, 'pro_required');
       }
-      if (options.domain && me.tier !== 'pro') {
-        fail(`Error: --domain requires a Pro account. Current tier: ${me.tier}.`, options, 'pro_required');
+      if (options.domain && !isPaidTier(me.tier)) {
+        fail(`Error: --domain requires a paid account. Current tier: ${me.tier}.`, options, 'pro_required');
       }
       if (!isUpdate && me.limits.maxTotalStorage && me.stats.total_bytes + totalBytes > me.limits.maxTotalStorage) {
         fail(
@@ -182,7 +182,8 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
         );
       }
     } catch (err) {
-      if (isUpdate || options.slug || options.days || totalBytes > ANONYMOUS_SITE_MAX_BYTES) {
+      if (err instanceof CliExit) throw err;
+      if (isUpdate || options.slug || options.days || options.domain || config.org || totalBytes > ANONYMOUS_SITE_MAX_BYTES) {
         failWithUnknownError(err, options, 'Failed to check account limits');
       }
       accountTier = 'anonymous';
