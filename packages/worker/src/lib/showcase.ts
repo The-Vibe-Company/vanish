@@ -2,7 +2,7 @@ import type { Context } from 'hono';
 import type { Env, Presentation } from '../types.js';
 import { DESKTOP_MIN_WIDTH, DEVICE_FRAME_CSS, DEVICE_SPECS, deviceFrameMarkup, type FramedDevice } from './device-frames.js';
 import { qrSvg } from './qr.js';
-import { RAW_PARAM, RAW_VALUE, isRawPageRequest, withoutRawParams } from './showcase-params.js';
+import { RAW_PARAM, RAW_VALUE, isFramedPresentation, isRawPageRequest, withoutRawParams } from './showcase-params.js';
 import { isAutomatedAgent } from './visits.js';
 import { pickLocale, type Locale } from './locale.js';
 
@@ -65,7 +65,6 @@ const STRINGS: Record<Locale, Record<
 
 const PHONE_UA = /iPhone|iPod|Android.+Mobile|Mobile.+Firefox|Windows Phone|IEMobile|BlackBerry|BB10|Opera Mini|webOS/i;
 const TABLET_UA = /iPad|Android|Tablet|Silk|Kindle|PlayBook/i;
-const FRAMED = new Set<string>(['mobile', 'tablet', 'desktop']);
 
 /**
  * Presentation hook for `serveSite`. Called with the site's already-loaded
@@ -87,7 +86,7 @@ export async function serveShowcase(
   presentation: Presentation | string | null | undefined,
   headers: Headers,
 ): Promise<Response | null> {
-  if (!presentation || !FRAMED.has(presentation) || !isHtmlContentType(headers.get('Content-Type'))) {
+  if (!isFramedPresentation(presentation) || !isHtmlContentType(headers.get('Content-Type'))) {
     return null;
   }
   const device = presentation as FramedDevice;
@@ -168,6 +167,7 @@ export function renderShowcase({ url, presentation, locale, baseHeaders }: Showc
     rawParam: RAW_PARAM,
     rawValue: RAW_VALUE,
     hiddenMs: HIDDEN_PAGE_FALLBACK_MS,
+    unframeableKey: `${UNFRAMEABLE_KEY_PREFIX}${siteScope(url.pathname)}`,
     desktopMin: DESKTOP_MIN_WIDTH,
     specs: DEVICE_SPECS,
   };
@@ -229,6 +229,11 @@ ${deviceFrameMarkup(iframe, escapeHtml(address), url.protocol === 'https:')}
   return new Response(html, { status: 200, headers });
 }
 
+/** Per-tab marker: this site cannot be framed, show its pages directly for the rest of the visit. */
+const UNFRAMEABLE_KEY_PREFIX = 'vs-unframeable:';
+/** Site scope of the marker: the local `/s/<id>/` prefix, or the whole host. */
+const SITE_SCOPE_JS = `((location.pathname.match(/^\\/s\\/[^/]+\\//)||['/'])[0])`;
+
 /**
  * Runs first in <head>:
  * - a shell nested in our own shell (browsers without Sec-Fetch) shows the page;
@@ -236,6 +241,8 @@ ${deviceFrameMarkup(iframe, escapeHtml(address), url.protocol === 'https:')}
  *   tab (e.g. a frame-busting page in a browser that ignores the sandbox) falls
  *   back to the page itself. Two loads (arriving, then a `target=_top` link) are
  *   legitimate. User reloads and history moves are not counted.
+ * - once the loop guard or the hidden-page check has given up on framing this
+ *   site, later shell loads in the tab go straight to the page itself.
  */
 function guardScript(): string {
   const param = JSON.stringify(RAW_PARAM);
@@ -244,14 +251,19 @@ function guardScript(): string {
 function raw(){var u=new URL(location.href);if(u.searchParams.getAll(${param}).indexOf(${value})<0)u.searchParams.append(${param},${value});location.replace(u.href);}
 try{if(window.parent!==window&&window.parent.document.documentElement.hasAttribute('data-vanish-showcase')){raw();return;}}catch(e){}
 try{
+if(sessionStorage.getItem(${JSON.stringify(UNFRAMEABLE_KEY_PREFIX)}+${SITE_SCOPE_JS})){raw();return;}
 var nav=performance.getEntriesByType&&performance.getEntriesByType('navigation')[0];
 if(nav&&nav.type!=='navigate')return;
 var key='vs-shell-loads',now=Date.now(),loads=JSON.parse(sessionStorage.getItem(key)||'[]').filter(function(t){return typeof t==='number'&&now-t>=0&&now-t<3000;});
 loads.push(now);
-if(loads.length>=3){sessionStorage.removeItem(key);raw();return;}
+if(loads.length>=3){sessionStorage.removeItem(key);sessionStorage.setItem(${JSON.stringify(UNFRAMEABLE_KEY_PREFIX)}+${SITE_SCOPE_JS},'1');raw();return;}
 sessionStorage.setItem(key,JSON.stringify(loads));
 }catch(e){}
 })();`;
+}
+
+function siteScope(pathname: string): string {
+  return pathname.match(/^\/s\/[^/]+\//)?.[0] ?? '/';
 }
 
 /** Clean URL encoded in the QR code; long visitor query strings are dropped. A phone gets the page anyway. */
@@ -466,6 +478,7 @@ function watchHidden(){
       clearInterval(hideTimer);
       var u=new URL(w.location.href);
       if(u.searchParams.getAll(cfg.rawParam).indexOf(cfg.rawValue)<0)u.searchParams.append(cfg.rawParam,cfg.rawValue);
+      try{sessionStorage.setItem(cfg.unframeableKey,'1');}catch(e){}
       location.replace(u.href);
     }catch(e){clearInterval(hideTimer);}
   },100);

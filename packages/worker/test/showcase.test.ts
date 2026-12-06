@@ -102,6 +102,13 @@ describe('presentation showcase', () => {
       // A framed page that keeps its body hidden (anti-clickjacking) falls back to the page itself.
       expect(html).toContain('"hiddenMs":1500');
       expect(html).toContain("s.display==='none'||s.visibility==='hidden'");
+      // Once framing is given up, the rest of the visit to this site goes straight to the page.
+      expect(html).toContain(`"unframeableKey":"vs-unframeable:/s/${site.id}/"`);
+      expect(head).toContain('vs-unframeable:');
+      // Both inline scripts are valid JavaScript.
+      const scripts = [...html.matchAll(/<script nonce="[^"]+">([\s\S]*?)<\/script>/g)].map(m => m[1]);
+      expect(scripts).toHaveLength(2);
+      for (const script of scripts) expect(() => new Function(script)).not.toThrow();
     });
 
     it('resolves the stored page before wrapping it: a missing object is a 404, never a shell', async () => {
@@ -525,6 +532,10 @@ class MemoryBucket {
   async get(key: string) {
     const bytes = this.objects.get(key);
     return bytes ? { body: new Response(bytes).body } : null;
+  }
+
+  async head(key: string) {
+    return this.objects.has(key) ? {} : null;
   }
 
   async delete(keys: string | string[]) {

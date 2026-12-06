@@ -397,6 +397,8 @@ describe('email allowlists and protected files', () => {
       const html = await renderAccessGate({ kind: 'site', id: site.id }, 'code', '/', { email: '"<b>x@y.co' }).text();
       expect(html).toContain('<strong>&quot;&lt;b&gt;x@y.co</strong>');
       expect(html).not.toContain('<b>x@y.co');
+      const unknown = await renderAccessGate({ kind: 'site', id: site.id }, 'code', '/', { acceptLanguage: 'fr' }).text();
+      expect(unknown).toContain('Si cette adresse est autorisée');
     });
   });
 

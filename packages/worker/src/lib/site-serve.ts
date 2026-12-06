@@ -117,17 +117,17 @@ async function serveFile(
   if (status === 404) headers.set('Vary', 'Accept');
   if (status === 404 || fallback) headers.set('Cache-Control', 'no-store');
 
-  const object = await c.env.BUCKET.get(file.r2_key);
-  if (!object) return null;
-
-  // Only a resolved HTML 200 is wrapped, so the shell never frames a 404.
   const showcase = status === 200 ? await serveShowcase(c, site.presentation, headers) : null;
   if (showcase) {
-    c.executionCtx.waitUntil(object.body.cancel().catch(() => undefined));
+    // Only a stored page is wrapped, so the shell never frames a 404.
+    if (!(await c.env.BUCKET.head(file.r2_key))) return null;
     // The shell is the top-level visit; the framed page load is not counted again.
     recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, showcase, site, c.get('user')?.id);
     return showcase;
   }
+
+  const object = await c.env.BUCKET.get(file.r2_key);
+  if (!object) return null;
 
   const response = new Response(object.body, { status, headers });
   if (status === 200) {

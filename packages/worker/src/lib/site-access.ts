@@ -164,10 +164,6 @@ export function isValidEmail(value: string): boolean {
   return EMAIL_PATTERN.test(value) && value.length <= 254;
 }
 
-export function renderPasswordGate(siteId: string, returnPath: string, invalid = false): Response {
-  return renderAccessGate({ kind: 'site', id: siteId }, 'password', returnPath, invalid ? { error: 'invalid_password' } : {});
-}
-
 type GateStep = 'password' | 'email' | 'code';
 export type GateError = 'invalid_password' | 'invalid_email' | 'rate_limited' | 'code_expired' | 'invalid_code';
 
@@ -175,7 +171,8 @@ interface GateStrings {
   title: Record<AccessSubject['kind'], string>;
   password: Record<AccessSubject['kind'], string>;
   email: Record<AccessSubject['kind'], string>;
-  code: (email: string) => string;
+  /** `email` is already escaped markup, or null when unknown. */
+  code: (email: string | null) => string;
   passwordLabel: string;
   emailLabel: string;
   codeLabel: string;
@@ -197,7 +194,7 @@ const GATE_STRINGS: Record<Locale, GateStrings> = {
       site: 'This page is shared with specific people. Enter your email address to receive a one-time code.',
       upload: 'This file is shared with specific people. Enter your email address to receive a one-time code.',
     },
-    code: email => `If ${email} is allowed, a 6-digit code is on its way. It expires in 10 minutes.`,
+    code: email => `If ${email ?? 'this address'} is allowed, a 6-digit code is on its way. It expires in 10 minutes.`,
     passwordLabel: 'Password',
     emailLabel: 'Email address',
     codeLabel: 'Code',
@@ -222,7 +219,7 @@ const GATE_STRINGS: Record<Locale, GateStrings> = {
       site: 'Cette page est réservée à certaines personnes. Saisissez votre adresse e-mail pour recevoir un code à usage unique.',
       upload: 'Ce fichier est réservé à certaines personnes. Saisissez votre adresse e-mail pour recevoir un code à usage unique.',
     },
-    code: email => `Si l’adresse ${email} est autorisée, un code à 6 chiffres vient de lui être envoyé. Il expire dans 10 minutes.`,
+    code: email => `Si ${email ? `l’adresse ${email}` : 'cette adresse'} est autorisée, un code à 6 chiffres vient de lui être envoyé. Il expire dans 10 minutes.`,
     passwordLabel: 'Mot de passe',
     emailLabel: 'Adresse e-mail',
     codeLabel: 'Code',
@@ -300,7 +297,7 @@ ${hidden}
 <button type="submit">${escapeHtml(t.sendCode)}</button>
 </form>`;
   } else {
-    intro = t.code(`<strong>${escapeHtml(options.email || '')}</strong>`);
+    intro = t.code(options.email ? `<strong>${escapeHtml(options.email)}</strong>` : null);
     const emailField = `<input type="hidden" name="email" value="${escapeHtml(options.email || '')}">`;
     form = `<form method="post" action="/.vanish/access/verify-code">
 ${hidden}

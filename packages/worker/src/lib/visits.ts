@@ -1,5 +1,5 @@
 import type { Site, Tier } from '../types.js';
-import { isRawPageRequest } from './showcase-params.js';
+import { isFramedPresentation, isRawPageRequest } from './showcase-params.js';
 
 export const VISIT_RETENTION_DAYS = 400;
 export const DEFAULT_VISIT_DAYS = 30;
@@ -58,7 +58,7 @@ function getDevice(userAgent: string, mobileHint: string | null): Device {
  * presentation; elsewhere it is the demo's own parameter.
  */
 function isShellFallback(request: Request, presentation: string | null | undefined): boolean {
-  return Boolean(presentation && presentation !== 'none')
+  return isFramedPresentation(presentation)
     && isRawPageRequest(new URL(request.url))
     && request.headers.get('Sec-Fetch-Site') === 'same-origin';
 }

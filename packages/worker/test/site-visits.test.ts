@@ -41,6 +41,7 @@ describe('site visit reporting', () => {
           const value = objects.get(key);
           return value === undefined ? null : { body: new Response(value).body };
         },
+        head: async (key: string) => (objects.has(key) ? {} : null),
       } as unknown as R2Bucket,
       BASE_URL: 'http://localhost:8787',
       SELF_HOSTED: 'false',
