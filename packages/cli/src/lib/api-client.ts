@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { VanishConfig } from './config.js';
@@ -318,10 +319,12 @@ export class VanishApiError extends Error {
 export class VanishClient {
   private apiUrl: string;
   private apiKey?: string;
+  private idempotencyOrg?: string;
 
   constructor(config: VanishConfig) {
     this.apiUrl = config.api_url.replace(/\/$/, '');
     this.apiKey = config.api_key;
+    this.idempotencyOrg = config.idempotencyOrg;
   }
 
   get baseUrl(): string {
@@ -349,7 +352,7 @@ export class VanishClient {
       headers['X-Expires-Days'] = String(options.days);
     }
     if (options?.idempotencyKey) {
-      headers['Idempotency-Key'] = options.idempotencyKey;
+      headers['Idempotency-Key'] = this.scopeIdempotencyKey(options.idempotencyKey);
     }
     if (options?.access) {
       headers['X-Access-Mode'] = options.access.mode;
@@ -451,7 +454,7 @@ export class VanishClient {
       headers['Authorization'] = `Bearer ${this.apiKey}`;
     }
     if (options?.idempotencyKey) {
-      headers['Idempotency-Key'] = options.idempotencyKey;
+      headers['Idempotency-Key'] = this.scopeIdempotencyKey(options.idempotencyKey);
     }
 
     const response = await fetch(`${this.apiUrl}/sites/${siteId}/publish`, {
@@ -822,7 +825,7 @@ export class VanishClient {
       headers['Authorization'] = `Bearer ${this.apiKey}`;
     }
     if (options?.idempotencyKey) {
-      headers['Idempotency-Key'] = options.idempotencyKey;
+      headers['Idempotency-Key'] = this.scopeIdempotencyKey(options.idempotencyKey);
     }
 
     const response = await fetch(`${this.apiUrl}/bundles/${bundleId}/publish`, {
@@ -950,6 +953,14 @@ export class VanishClient {
     return headers;
   }
 
+  private scopeIdempotencyKey(key: string): string {
+    if (!this.idempotencyOrg) return key;
+    // The Worker currently stores retry records per user. Keep each team's
+    // retries stable across its keys without sharing a cache with other orgs.
+    const hash = createHash('sha256').update(JSON.stringify([this.idempotencyOrg, key.trim()])).digest('hex');
+    return `org:${hash}`;
+  }
+
   private jsonHeaders(options?: RequestOptions): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -959,7 +970,7 @@ export class VanishClient {
       headers['Authorization'] = `Bearer ${this.apiKey}`;
     }
     if (options?.idempotencyKey) {
-      headers['Idempotency-Key'] = options.idempotencyKey;
+      headers['Idempotency-Key'] = this.scopeIdempotencyKey(options.idempotencyKey);
     }
 
     return headers;

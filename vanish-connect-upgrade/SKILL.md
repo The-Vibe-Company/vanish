@@ -1,6 +1,6 @@
 ---
 name: vanish-connect-upgrade
-description: Use this skill for explicit Vanish account, authentication, status, quota, storage, tier, retention, API key, config, or upgrade questions, or after a publish/upload attempt reports an auth, quota, tier, `--days`, or `--slug` blocker. Use for read-only `whoami` and `status` checks, `VANISH_API_KEY`, `VANISH_API_URL`, config file behavior, anonymous/free/pro limits, invalid auth, and explaining when login or Pro is required. Do not use this skill first for normal upload or site publishing requests; route those to vanish-upload-files or vanish-publish-site.
+description: Use this skill for explicit Vanish account, authentication, status, quota, storage, tier, retention, API key, config, or upgrade questions, or after a publish/upload attempt reports an auth, quota, tier, `--days`, or `--slug` blocker. Use for read-only `whoami` and `status` checks, `VANISH_API_KEY`, `VANISH_API_URL`, config file behavior, anonymous/free/pro limits, invalid auth, and explaining when login or Pro or Unlimited is required. Do not use this skill first for normal upload or site publishing requests; route those to vanish-upload-files or vanish-publish-site.
 ---
 
 # Vanish Connect Upgrade
@@ -51,11 +51,11 @@ If `vanish` is not installed, use `npx vanish-cli <command>`.
 Vanish reads config in this order:
 
 1. CLI flags.
-2. Environment variables: `VANISH_API_KEY`, `VANISH_API_URL`.
+2. Environment variables: `VANISH_API_KEY`, `VANISH_API_URL`, `VANISH_ORG`.
 3. Config file: `~/.config/vanish/config.json`.
 4. Defaults.
 
-The config file can contain `api_key` and `api_url`. Environment variables override the file.
+The config file can contain `api_key`, `api_url`, and `org`. Environment variables override the file.
 
 ## Tier Limits
 
@@ -64,13 +64,14 @@ The config file can contain `api_key` and `api_url`. Environment variables overr
 | Anonymous | 300 MB, 100 files | Images only, 300 MB max | 24h | Ephemeral | 10/hour |
 | Free | 500 files | All except executables, 50 MB max | 48h | 50 MB total | 50/hour |
 | Pro | 5,000 files, custom slugs | All except executables, 1 GB max | 30 days, `--days` up to 365 | 10 GB total | 500/hour |
+| Unlimited | 50,000 files, custom slugs | All except executables, 5 GB max | No default expiry, `--days` up to 36,500 | No cap | 5,000/hour |
 
 ## When To Route Here
 
 - `--update` fails or is needed: login is required.
 - `--channel` is requested: login is required.
-- `--slug` or `--days` is requested: Pro is required.
-- `--password-stdin` on sites or files needs login; `--allow-email` (email allowlist) needs Pro.
+- `--slug` or `--days` is requested: Pro or Unlimited is required.
+- `--password-stdin` on sites or files needs login; `--allow-email` (email allowlist) needs Pro or Unlimited.
 - Anonymous upload fails for non-image files: login is required.
 - Storage quota or file size blocks sharing: check status, then suggest cleanup or upgrade.
 - The API key is missing or invalid: login again or set `VANISH_API_KEY`.

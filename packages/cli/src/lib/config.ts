@@ -1,16 +1,24 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, mkdtempSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, mkdtempSync, linkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { homedir } from 'node:os';
 
 export interface VanishConfig {
   api_key?: string;
   api_url: string;
   org?: string;
+  idempotencyOrg?: string;
+}
+
+interface StoredOrgKey {
+  apiKey: string;
+  prefix: string;
+  apiUrl: string;
 }
 
 interface StoredConfig extends Partial<VanishConfig> {
-  org_keys?: Record<string, string>;
+  org_keys?: Record<string, StoredOrgKey>;
 }
 
 const DEFAULT_API_URL = 'https://vanish.sh';
@@ -52,12 +60,16 @@ function orgKeyId(config: VanishConfig, org: string): string {
 }
 
 export function loadOrgKey(config: VanishConfig, org: string): string | undefined {
-  return readConfig().org_keys?.[orgKeyId(config, org)];
+  return readConfig().org_keys?.[orgKeyId(config, org)]?.apiKey;
 }
 
-export function saveOrgKey(config: VanishConfig, org: string, key: string): void {
+export function storedOrgKeys(): StoredOrgKey[] {
+  return Object.values(readConfig().org_keys ?? {});
+}
+
+export function saveOrgKey(config: VanishConfig, org: string, apiKey: string, prefix: string): void {
   const file = readConfig();
-  const org_keys = { ...file.org_keys, [orgKeyId(config, org)]: key };
+  const org_keys = { ...file.org_keys, [orgKeyId(config, org)]: { apiKey, prefix, apiUrl: config.api_url } };
   writeConfig({ ...file, org_keys });
 }
 
@@ -67,7 +79,8 @@ export function saveConfig(config: Partial<VanishConfig>): void {
     delete file.org_keys;
     delete file.org;
   }
-  writeConfig({ ...file, ...config });
+  const apiUrl = config.api_key ? process.env.VANISH_API_URL || file.api_url : file.api_url;
+  writeConfig({ ...file, api_url: apiUrl, ...config });
 }
 
 function writeConfig(config: StoredConfig): void {
@@ -88,5 +101,53 @@ export function clearConfig(): void {
     writeConfig({});
   } catch {
     // Ignore
+  }
+}
+
+/** Serialize credential creation and logout across CLI processes sharing a config. */
+export async function withOrgConfigLock<T>(action: () => Promise<T>): Promise<T> {
+  const dir = getConfigDir();
+  mkdirSync(dir, { recursive: true });
+  const temporaryDir = mkdtempSync(join(dir, 'org-lock-'));
+  const owner = join(temporaryDir, 'owner');
+  const lock = join(dir, 'org.lock');
+  try {
+    writeFileSync(owner, String(process.pid), { mode: 0o600 });
+    for (let attempt = 0; ; attempt++) {
+      try {
+        linkSync(owner, lock);
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        clearAbandonedLock(lock);
+        if (attempt >= 100) throw new Error('Another Vanish process is updating org credentials. Try again.');
+        await delay(100);
+      }
+    }
+
+    try {
+      return await action();
+    } finally {
+      rmSync(lock, { force: true });
+    }
+  } finally {
+    rmSync(temporaryDir, { recursive: true, force: true });
+  }
+}
+
+function clearAbandonedLock(lock: string): void {
+  try {
+    const { ino } = statSync(lock);
+    const pid = Number(readFileSync(lock, 'utf8'));
+    if (!Number.isSafeInteger(pid) || pid < 1) return;
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH' && statSync(lock).ino === ino) {
+        rmSync(lock, { force: true });
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
 }

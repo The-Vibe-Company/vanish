@@ -391,6 +391,8 @@ recipients, who can accept them via `POST /orgs/invites/accept`.
 updates the dashboard's active org. With a local login, the CLI reuses a
 personal key bound to the selected org. Use `vanish org use personal` to
 switch back. `VANISH_ORG` overrides the saved selection for a single process.
+Run `vanish org use <slug>` once for each team you want to select this way
+with a local login. The CLI revokes its cached org keys on logout.
 
 Give CI and agent sandboxes the service key as a secret `VANISH_API_KEY`.
 The CLI prints the key only when it is created. The key selects its org

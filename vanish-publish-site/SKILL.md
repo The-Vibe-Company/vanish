@@ -75,16 +75,16 @@ vanish site <folder> --root <root-file> --channel <name> --json --no-clipboard
 
 Channels are owner-scoped and require login. They create the first site, then update the same public URL on later runs.
 
-## Pro Options
+## Paid Plan Options
 
 Use only when requested or when preserving a known public URL matters:
 
 ```bash
 vanish site <folder> --root <root-file> --slug <slug> --json --no-clipboard
-vanish site <folder> --root <root-file> --days <1-365> --json --no-clipboard
+vanish site <folder> --root <root-file> --days <days> --json --no-clipboard
 ```
 
-`--slug` and `--days` require Pro. If unavailable, route to `vanish-connect-upgrade`.
+`--slug` and `--days` work on Pro and Unlimited. Pro caps custom retention at 365 days. Unlimited supports up to 36,500 days and defaults to no automatic expiry. If unavailable, route to `vanish-connect-upgrade`.
 
 ## Access Protection
 
@@ -96,7 +96,7 @@ vanish site <folder> --root <root-file> --allow-email ana@acme.com --allow-email
 ```
 
 - Never put a password on the command line; pipe it with `--password-stdin` and tell the user to share it separately from the URL.
-- `--allow-email` is Pro only; visitors get a one-time code by email. It cannot be combined with `--verify`.
+- `--allow-email` is available on Pro and Unlimited; visitors get a one-time code by email. It cannot be combined with `--verify`.
 - Change it later without republishing: `vanish sites access <id-or-slug> --mode link|password|email [--password-stdin] [--allow-email <email>] --json`. Every change signs out previous visitors.
 - Login or tier errors route to `vanish-connect-upgrade`.
 

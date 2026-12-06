@@ -1,13 +1,14 @@
-import { VanishApiError, VanishClient, type MeResult, type OrgInfo } from '../lib/api-client.js';
-import { loadConfig, loadOrgKey, saveConfig, saveOrgKey, setActiveConfig, type VanishConfig } from '../lib/config.js';
+import { VanishApiError, VanishClient, type OrgInfo } from '../lib/api-client.js';
+import { loadConfig, loadOrgKey, saveConfig, saveOrgKey, setActiveConfig, storedOrgKeys, withOrgConfigLock, type VanishConfig } from '../lib/config.js';
 import { CliExit, fail, failWithUnknownError, type JsonErrorOptions } from '../lib/output.js';
 
 export async function orgListCommand(options: JsonErrorOptions): Promise<void> {
   await runOrgCommand(options, async (client, config) => {
     const result = await client.listOrgs();
-    const selected = config.org === 'personal'
+    const preference = process.env.VANISH_API_KEY ? undefined : config.org;
+    const selected = preference === 'personal'
       ? result.orgs.find(org => org.personal)?.slug
-      : config.org;
+      : result.orgs.find(org => org.slug === preference)?.slug;
     const current = selected ?? result.current;
     const orgs = result.orgs.map(org => ({ ...org, current: org.slug === current }));
 
@@ -33,11 +34,16 @@ export async function orgCreateCommand(slug: string, options: JsonErrorOptions &
 
 export async function orgUseCommand(slug: string, options: JsonErrorOptions): Promise<void> {
   await runOrgCommand(options, async (client, config) => {
-    const result = await client.useOrg(slug);
-    if (!process.env.VANISH_API_KEY) {
-      await configForOrg(config, client, result.org.slug);
-    }
-    saveConfig({ org: result.org.slug });
+    const result = await withOrgConfigLock(async () => {
+      if (process.env.VANISH_API_KEY) {
+        assertKeyOrg((await client.me()).org, slug, options);
+      } else {
+        await configForOrg(config, client, slug, true);
+      }
+      const result = await client.useOrg(slug);
+      saveConfig({ org: result.org.slug });
+      return result;
+    });
     if (options.json) printJson(result);
     else console.log(`Selected org ${result.org.slug}.`);
   });
@@ -103,31 +109,44 @@ export async function orgRemoveCommand(user: string, options: JsonErrorOptions):
 }
 
 /** Resolve the bearer before invoking commands that operate on org resources. */
-export async function prepareOrgContext(options: JsonErrorOptions, showOrg: boolean): Promise<void> {
+export async function prepareOrgContext(
+  options: JsonErrorOptions & { idempotencyKey?: string },
+  showOrg: boolean,
+): Promise<void> {
   const config = loadConfig();
-  if (!config.api_key) return;
+  if (!config.api_key) {
+    if (config.org) {
+      fail('Selecting an org requires authentication. Run `vanish login` or set VANISH_API_KEY.', options, 'auth_required');
+    }
+    return;
+  }
 
   try {
     const client = new VanishClient(config);
-    let me: MeResult | undefined;
+    let active = config;
+    let org: OrgInfo | undefined;
     if (process.env.VANISH_API_KEY) {
+      if (showOrg || process.env.VANISH_ORG) {
+        org = (await client.me()).org;
+      }
       if (process.env.VANISH_ORG) {
-        me = await client.me();
-        if (!matchesOrg(me.org, config.org)) {
-          fail('VANISH_API_KEY belongs to a different org than VANISH_ORG.', options, 'org_key_mismatch');
-        }
+        assertKeyOrg(org, config.org, options);
       }
     } else if (config.org) {
-      const scoped = await configForOrg(config, client, config.org);
-      setActiveConfig(scoped.config);
-      me = scoped.me;
+      const scoped = await configForOrg(config, client, config.org, false);
+      active = scoped.config;
+      org = scoped.org;
     }
 
-    if (showOrg && !options.json) {
-      const effective = me ?? await new VanishClient(loadConfig()).me().catch(() => undefined);
-      if (effective?.org && !effective.org.personal) {
-        console.error(`Org: ${effective.org.slug}`);
-      }
+    if (!org && options.idempotencyKey) {
+      org = (await client.me()).org;
+    } else if (!org && showOrg && !options.json) {
+      org = (await client.me().catch(() => undefined))?.org;
+    }
+    setActiveConfig({ ...active, idempotencyOrg: org?.personal === false ? org.slug : undefined });
+
+    if (showOrg && !options.json && org?.personal === false) {
+      console.error(`Org: ${org.slug}`);
     }
   } catch (err) {
     if (err instanceof CliExit) throw err;
@@ -135,9 +154,20 @@ export async function prepareOrgContext(options: JsonErrorOptions, showOrg: bool
   }
 }
 
-async function configForOrg(config: VanishConfig, client: VanishClient, org: string): Promise<{ config: VanishConfig; me?: MeResult }> {
+function assertKeyOrg(org: OrgInfo | undefined, slug: string | undefined, options: JsonErrorOptions): void {
+  if (!matchesOrg(org, slug)) {
+    fail('VANISH_API_KEY belongs to a different org than the requested org.', options, 'org_key_mismatch');
+  }
+}
+
+async function configForOrg(
+  config: VanishConfig,
+  client: VanishClient,
+  org: string,
+  mayCreateKey: boolean,
+): Promise<{ config: VanishConfig; org?: OrgInfo }> {
   const me = await client.me();
-  if (matchesOrg(me.org, org)) return { config, me };
+  if (matchesOrg(me.org, org)) return { config, org: me.org };
 
   if (me.key_kind === 'service') {
     throw new Error('The configured service key belongs to a different org.');
@@ -150,21 +180,45 @@ async function configForOrg(config: VanishConfig, client: VanishClient, org: str
     });
   }
 
-  let key = loadOrgKey(config, target.slug);
-  if (key) {
-    const scopedConfig = { ...config, api_key: key };
-    try {
-      const scopedMe = await new VanishClient(scopedConfig).me();
-      if (matchesOrg(scopedMe.org, target.slug)) return { config: scopedConfig, me: scopedMe };
-    } catch (err) {
-      if (!(err instanceof VanishApiError) || err.status !== 401) throw err;
-    }
+  const scoped = await cachedOrgConfig(config, target);
+  if (scoped) return { config: scoped, org: target };
+
+  if (!mayCreateKey) {
+    throw new VanishApiError(`No local API key for "${target.slug}". Run \`vanish org use ${target.slug}\` first.`, {
+      error: 'Org key required', code: 'org_key_required', status: 401,
+    });
   }
 
-  const created = await client.createKey('Vanish CLI org switch', target.slug, 'personal');
-  key = created.api_key;
-  saveOrgKey(config, target.slug, key);
-  return { config: { ...config, api_key: key } };
+  const key = await client.createKey('Vanish CLI org switch', target.slug, 'personal');
+  saveOrgKey(config, target.slug, key.api_key, key.prefix);
+  return { config: { ...config, api_key: key.api_key }, org: target };
+}
+
+async function cachedOrgConfig(config: VanishConfig, target: OrgInfo): Promise<VanishConfig | undefined> {
+  const key = loadOrgKey(config, target.slug);
+  if (!key) return undefined;
+
+  const scoped = { ...config, api_key: key };
+  try {
+    const me = await new VanishClient(scoped).me();
+    if (matchesOrg(me.org, target.slug)) return scoped;
+  } catch (err) {
+    if (!(err instanceof VanishApiError) || err.status !== 401) throw err;
+  }
+
+  return undefined;
+}
+
+export async function revokeCachedOrgKeys(): Promise<void> {
+  for (const key of storedOrgKeys()) {
+    const client = new VanishClient({ api_key: key.apiKey, api_url: key.apiUrl });
+    try {
+      await client.revokeKey(key.prefix);
+    } catch (err) {
+      if (err instanceof VanishApiError && [401, 404].includes(err.status)) continue;
+      console.error(`Could not revoke org key ${key.prefix}. Revoke it from the Vanish dashboard.`);
+    }
+  }
 }
 
 function matchesOrg(org: OrgInfo | undefined, slug: string | undefined): boolean {
@@ -188,6 +242,7 @@ async function runOrgCommand(
   try {
     await action(new VanishClient(config), config);
   } catch (err) {
+    if (err instanceof CliExit) throw err;
     failWithUnknownError(err, options);
   }
 }

@@ -28,6 +28,7 @@ interface Call {
   path: string;
   key: string | null;
   body?: unknown;
+  idempotencyKey: string | null;
 }
 
 describe('organization CLI', () => {
@@ -57,7 +58,9 @@ describe('organization CLI', () => {
         method: init?.method ?? 'GET',
         path: url.pathname,
         key: new Headers(init?.headers).get('Authorization'),
-        body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+        idempotencyKey: new Headers(init?.headers).get('Idempotency-Key'),
+        body: new Headers(init?.headers).get('Content-Type') === 'application/json'
+          && typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
       };
       calls.push(call);
       return routes(call);
@@ -121,14 +124,14 @@ describe('organization CLI', () => {
   it('persists org use and reads status under the cached bearer until VANISH_ORG overrides it', async () => {
     routes = ({ path, key }) => {
       if (path === '/me/org') return Response.json({ org: team });
-      if (path === '/keys') return Response.json({ api_key: 'vnsh_studio', org: team.slug, kind: 'personal' });
+      if (path === '/keys') return Response.json({ api_key: 'vnsh_studio', prefix: 'vnsh_studio', org: team.slug, kind: 'personal' });
       if (path === '/me') return Response.json(profile(key === 'Bearer vnsh_studio' ? team : personal));
       throw new Error(`Unexpected URL: ${path}`);
     };
 
     expect(await cli('org', 'use', 'studio', '--json')).toBe(0);
-    expect(calls[0]).toMatchObject({ path: '/me/org', method: 'POST', body: { org: 'studio' } });
-    expect(calls.at(-1)?.body).toMatchObject({ org: 'studio', kind: 'personal' });
+    expect(calls.at(-1)).toMatchObject({ path: '/me/org', method: 'POST', body: { org: 'studio' } });
+    expect(calls.find(call => call.path === '/keys')?.body).toMatchObject({ org: 'studio', kind: 'personal' });
     expect(JSON.parse(readFileSync(configPath, 'utf8')).org).toBe('studio');
 
     expect(await cli('status', '--json')).toBe(0);
@@ -200,6 +203,73 @@ describe('organization CLI', () => {
     expect(JSON.parse(readFileSync(configPath, 'utf8')).org).toBeUndefined();
     expect(await cli('org', 'members', 'other')).toBe(1);
     expect(stderr).toHaveBeenCalledWith('Org not found');
+  });
+
+  it('keeps an uncached org read-only until org use provisions its key', async () => {
+    vi.stubEnv('VANISH_ORG', 'studio');
+    routes = () => Response.json(profile());
+    expect(await cli('status', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({ code: 'org_key_required' });
+    expect(calls.map(call => call.path)).toEqual(['/me']);
+  });
+
+  it('fails before an anonymous publish when the selected org has no credentials', async () => {
+    rmSync(configPath);
+    vi.stubEnv('VANISH_ORG', 'studio');
+    expect(await cli('site', directory, '--root', 'index.html', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({ code: 'auth_required' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('keeps the dashboard selection unchanged when key creation fails', async () => {
+    routes = call => call.path === '/me'
+      ? Response.json(profile())
+      : Response.json({ error: 'Maximum 10 active API keys. Revoke one first.' }, { status: 400 });
+    expect(await cli('org', 'use', 'studio', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({ code: 'api_error', status: 400 });
+    expect(calls.map(call => call.path)).toEqual(['/me', '/keys']);
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).org).toBeUndefined();
+  });
+
+  it('lists the bearer org as current with a pinned environment key', async () => {
+    writeFileSync(configPath, JSON.stringify({ api_key: 'vnsh_alice', org: team.slug }));
+    vi.stubEnv('VANISH_API_KEY', 'vnsh_personal');
+    routes = () => Response.json({ orgs: [personal, team], current: personal.slug });
+    expect(await cli('org', 'ls', '--json')).toBe(0);
+    expect(jsonOutput()).toMatchObject({ current: personal.slug });
+  });
+
+  it('revokes the cached org key on logout', async () => {
+    routes = call => {
+      if (call.path === '/me') return Response.json(profile());
+      if (call.path === '/keys') return Response.json({ api_key: 'vnsh_studio', prefix: 'studio-prefix' });
+      if (call.path === '/me/org') return Response.json({ org: team });
+      return Response.json({ ok: true });
+    };
+    expect(await cli('org', 'use', 'studio', '--json')).toBe(0);
+    expect(await cli('logout')).toBe(0);
+    expect(calls.at(-1)).toMatchObject({ method: 'DELETE', path: '/keys/studio-prefix', key: 'Bearer vnsh_studio' });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))).toEqual({});
+  });
+
+  it('scopes an upload retry key to the effective team, independent of its bearer', async () => {
+    const file = join(directory, 'test.txt');
+    writeFileSync(file, 'test');
+    routes = ({ path, key }) => {
+      if (path === '/me') {
+        return Response.json(profile(key === 'Bearer vnsh_other' ? { ...team, slug: 'other' } : team));
+      }
+      return Response.json({ url: apiUrl + '/f/test.txt', id: 'test', filename: 'test.txt', expires: null });
+    };
+
+    for (const key of ['vnsh_team', 'vnsh_second_team_key', 'vnsh_other']) {
+      vi.stubEnv('VANISH_API_KEY', key);
+      expect(await cli('upload', file, '--idempotency-key', 'one-retry', '--json')).toBe(0);
+    }
+    const [first, second, other] = calls.filter(call => call.path === '/upload');
+    expect(first.idempotencyKey).toMatch(/^org:[a-f0-9]{64}$/);
+    expect(second.idempotencyKey).toBe(first.idempotencyKey);
+    expect(other.idempotencyKey).not.toBe(first.idempotencyKey);
   });
 
   it('reports the service key org on resource and status output and rejects mismatches', async () => {

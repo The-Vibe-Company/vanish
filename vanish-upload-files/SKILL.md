@@ -71,7 +71,7 @@ Use custom retention only when the user asks for a longer-lived link or the arti
 vanish upload report.pdf --days 90 --json --no-clipboard
 ```
 
-`--days` requires Pro and supports 1-365 days. If unavailable, route to `vanish-connect-upgrade`.
+`--days` works on Pro (up to 365 days) and Unlimited (up to 36,500 days). Unlimited defaults to no automatic expiry. If unavailable, route to `vanish-connect-upgrade`.
 
 ## Access Protection
 
@@ -82,7 +82,7 @@ printf '%s' "$PASSWORD" | vanish upload report.pdf --password-stdin --json --no-
 vanish upload report.pdf --allow-email ana@acme.com --json --no-clipboard
 ```
 
-Protection is applied atomically with the upload and requires login; `--allow-email` is Pro only. Change it later with `vanish files access <id-or-url> --mode link|password|email`. Protected files cannot be embedded in GitHub or Markdown previews.
+Protection is applied atomically with the upload and requires login; `--allow-email` is available on Pro and Unlimited. Change it later with `vanish files access <id-or-url> --mode link|password|email`. Protected files cannot be embedded in GitHub or Markdown previews.
 
 ## Privacy Gate
 

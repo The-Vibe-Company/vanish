@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { isPaidTier } from './lib/api-client.js';
-import { orgListCommand, orgCreateCommand, orgUseCommand, orgMembersCommand, orgInviteCommand, orgRemoveCommand, prepareOrgContext } from './commands/org.js';
+import { withOrgConfigLock } from './lib/config.js';
+import { orgListCommand, orgCreateCommand, orgUseCommand, orgMembersCommand, orgInviteCommand, orgRemoveCommand, prepareOrgContext, revokeCachedOrgKeys } from './commands/org.js';
 import { Command } from 'commander';
 import { uploadCommand } from './commands/upload.js';
 import { siteCommand } from './commands/site.js';
@@ -286,7 +287,10 @@ program
 program
   .command('logout')
   .description('Remove saved API key')
-  .action(logoutCommand);
+  .action(() => withOrgConfigLock(async () => {
+    await revokeCachedOrgKeys();
+    logoutCommand();
+  }));
 
 program
   .command('upgrade')
