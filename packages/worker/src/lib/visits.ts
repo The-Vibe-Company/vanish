@@ -1,4 +1,5 @@
 import type { Site, Tier } from '../types.js';
+import { isRawPageRequest } from './showcase-params.js';
 
 export const VISIT_RETENTION_DAYS = 400;
 export const DEFAULT_VISIT_DAYS = 30;
@@ -12,7 +13,18 @@ const AUTOMATED_USER_AGENT_FRAGMENTS = [
   'mimecast', 'proofpoint', 'barracuda', 'urlscan', 'safelinks',
   'playwright', 'headlesschrome', 'lighthouse', 'phantomjs',
   'node-fetch', 'axios', 'go-http-client', 'okhttp', 'java/', 'libwww',
+  'embedly', 'iframely', 'vkshare',
 ];
+
+/**
+ * Bots, link previews, mail scanners and scripted clients. Shared by visit
+ * counting and the presentation showcase (which serves them the page itself).
+ */
+export function isAutomatedAgent(userAgent: string | null | undefined): boolean {
+  const ua = userAgent?.trim().toLowerCase() ?? '';
+  return !ua || AUTOMATED_USER_AGENT_FRAGMENTS.some(fragment => ua.includes(fragment));
+}
+
 const SPECULATIVE_PURPOSE = /(?:^|[\s,;])(?:prefetch|prerender)(?=$|[\s,;])/i;
 
 type Device = 'mobile' | 'tablet' | 'desktop' | 'other';
@@ -56,10 +68,10 @@ export function recordSiteVisit(
     destination !== 'document' ||
     (mode !== null && mode !== 'navigate') ||
     headers.get('X-Vanish-Probe') === '1' ||
-    !userAgent || AUTOMATED_USER_AGENT_FRAGMENTS.some(fragment => userAgent.includes(fragment)) ||
+    isAutomatedAgent(userAgent) ||
     SPECULATIVE_PURPOSE.test(headers.get('Purpose') ?? '') ||
     SPECULATIVE_PURPOSE.test(headers.get('Sec-Purpose') ?? '') ||
-    new URL(request.url).searchParams.getAll('vanish-raw').includes('1')
+    isRawPageRequest(new URL(request.url))
   ) {
     return;
   }

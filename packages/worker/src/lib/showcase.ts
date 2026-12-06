@@ -1,21 +1,35 @@
 import type { Context } from 'hono';
-import type { Env, Presentation, SiteSettings } from '../types.js';
-import { getSiteSettings } from './site-settings.js';
+import type { Env, Presentation } from '../types.js';
 import { DESKTOP_MIN_WIDTH, DEVICE_FRAME_CSS, DEVICE_SPECS, deviceFrameMarkup, type FramedDevice } from './device-frames.js';
 import { qrSvg } from './qr.js';
+import { RAW_PARAM, RAW_VALUE, isRawPageRequest, withoutRawParams } from './showcase-params.js';
+import { isAutomatedAgent } from './visits.js';
 
 type AppContext = Context<{ Bindings: Env }>;
 
-/** Query parameter that always bypasses the showcase shell. */
-export const RAW_PARAM = 'vanish-raw';
-
-/** Longer raw URLs drop their query string in the QR code (keeps it scannable and cheap). */
+/** Longer URLs drop their query string in the QR code (keeps it scannable and cheap). */
 const MAX_QR_URL_LENGTH = 512;
+
+/**
+ * The framed page may run its own scripts, forms, popups and downloads, and a
+ * user-clicked `target=_top` link still works, but scripted top navigation
+ * (frame-busting `top.location = ...`) is blocked so it cannot loop the shell.
+ */
+export const SHOWCASE_IFRAME_SANDBOX = [
+  'allow-scripts',
+  'allow-same-origin',
+  'allow-forms',
+  'allow-popups',
+  'allow-popups-to-escape-sandbox',
+  'allow-modals',
+  'allow-downloads',
+  'allow-top-navigation-by-user-activation',
+].join(' ');
 
 type Locale = 'en' | 'fr';
 
 const STRINGS: Record<Locale, Record<
-  'display' | 'mobile' | 'tablet' | 'desktop' | 'full' | 'exitFull' | 'rotate' | 'phone' | 'scan' | 'frameTitle',
+  'display' | 'mobile' | 'tablet' | 'desktop' | 'full' | 'exitFull' | 'rotate' | 'phone' | 'scan' | 'close' | 'frameTitle' | 'openPage',
   string
 >> = {
   en: {
@@ -28,7 +42,9 @@ const STRINGS: Record<Locale, Record<
     rotate: 'Rotate',
     phone: 'Open on my phone',
     scan: 'Scan with your phone camera to open this page.',
+    close: 'Close',
     frameTitle: 'Page preview',
+    openPage: 'Open the page',
   },
   fr: {
     display: 'Affichage',
@@ -40,59 +56,58 @@ const STRINGS: Record<Locale, Record<
     rotate: 'Pivoter',
     phone: 'Ouvrir sur mon téléphone',
     scan: 'Scannez avec l’appareil photo de votre téléphone pour ouvrir cette page.',
+    close: 'Fermer',
     frameTitle: 'Aperçu de la page',
+    openPage: 'Ouvrir la page',
   },
 };
 
 const PHONE_UA = /iPhone|iPod|Android.+Mobile|Mobile.+Firefox|Windows Phone|IEMobile|BlackBerry|BB10|Opera Mini|webOS/i;
 const TABLET_UA = /iPad|Android|Tablet|Silk|Kindle|PlayBook/i;
-// Link unfurlers and crawlers read the page itself (title, Open Graph tags).
-const PREVIEW_BOT_UA = /bot\b|bot\/|crawler|spider|facebookexternalhit|Slack|Discord|WhatsApp|Telegram|LinkedIn|Embedly|Iframely|SkypeUriPreview|MicrosoftPreview|Teams|vkShare|redditbot|Pinterest|Google-InspectionTool|HeadlessChrome\/.*Lighthouse/i;
+const FRAMED = new Set<string>(['mobile', 'tablet', 'desktop']);
 
 /**
- * Presentation hook for `serveSite`. Called once the file is resolved and its
- * response headers are built, before the object body is fetched.
+ * Presentation hook for `serveSite`. Called with the site's already-loaded
+ * presentation once a 200 file is resolved and its headers are built, before
+ * the object body is fetched. It never reads the database.
  *
  * - Non-HTML files and sites without a presentation are untouched.
  * - HTML of a presented site gets `Vary: Sec-Fetch-Dest`, so a page cached from
  *   the iframe load is never reused for a later top-level navigation.
  * - Top-level document navigations get the showcase shell, which frames the very
- *   same URL; iframe loads, `?vanish-raw=1`, and real phones/tablets get the page.
+ *   same URL; iframe loads, `?frame=0`, bots and link previews, and real
+ *   phones/tablets get the page.
  */
 export async function serveShowcase(
   c: AppContext,
-  siteId: string,
+  presentation: Presentation | string | null | undefined,
   headers: Headers,
-  settings?: Pick<SiteSettings, 'presentation'>,
 ): Promise<Response | null> {
-  if (!isHtmlContentType(headers.get('Content-Type'))) {
+  if (!presentation || !FRAMED.has(presentation) || !isHtmlContentType(headers.get('Content-Type'))) {
     return null;
   }
-
-  const presentation = settings ? settings.presentation : await loadPresentation(c.env, siteId);
-  if (presentation === 'none') {
-    return null;
-  }
+  const device = presentation as FramedDevice;
 
   headers.set('Vary', 'Sec-Fetch-Dest');
 
   const request = c.req.raw;
   const url = new URL(request.url);
-  if (url.searchParams.has(RAW_PARAM) || !isDocumentNavigation(request.headers)) {
+  if (isRawPageRequest(url) || !isDocumentNavigation(request.headers)) {
     return null;
   }
-  if (PREVIEW_BOT_UA.test(request.headers.get('User-Agent') || '')) {
+  if (isAutomatedAgent(request.headers.get('User-Agent'))) {
     return null;
   }
-  if (handheldSkipsShell(request.headers, presentation)) {
+  if (handheldSkipsShell(request.headers, device)) {
     return null;
   }
 
   return renderShowcase({
     url,
-    presentation,
+    presentation: device,
     locale: pickLocale(request.headers.get('Accept-Language')),
     baseHeaders: headers,
+    showHost: !isPlatformHost(url.hostname, c.env.BASE_URL),
   });
 }
 
@@ -140,13 +155,16 @@ function isHtmlContentType(contentType: string | null): boolean {
   return type === 'text/html' || type === 'application/xhtml+xml';
 }
 
-async function loadPresentation(env: Env, siteId: string): Promise<Presentation> {
+/** Platform hosts (vanish.sh subdomains, local /s/ URLs) are not shown in the frame's address field. */
+function isPlatformHost(hostname: string, baseUrl: string): boolean {
+  let base: string;
   try {
-    return (await getSiteSettings(env.DB, siteId)).presentation;
+    base = new URL(baseUrl).hostname.toLowerCase();
   } catch {
-    // A database without site_settings (unmigrated self-hosted) serves pages as before.
-    return 'none';
+    return false;
   }
+  const host = hostname.toLowerCase();
+  return host === base || host.endsWith(`.${base}`);
 }
 
 interface ShowcaseInput {
@@ -154,23 +172,29 @@ interface ShowcaseInput {
   presentation: FramedDevice;
   locale: Locale;
   baseHeaders: Headers;
+  /** Show the host in the desktop frame's address field (custom domains only). */
+  showHost?: boolean;
 }
 
-export function renderShowcase({ url, presentation, locale, baseHeaders }: ShowcaseInput): Response {
+export function renderShowcase({ url, presentation, locale, baseHeaders, showHost = false }: ShowcaseInput): Response {
   const t = STRINGS[locale];
   const nonce = randomNonce();
-  const rawUrl = qrTargetUrl(url);
-  const qrCode = safeQrSvg(rawUrl);
-  const address = `${url.host}${url.pathname}${url.search}`;
+  const cleanUrl = withoutRawParams(url);
+  const qrCode = safeQrSvg(qrTargetUrl(cleanUrl));
+  // Relative, so no platform host is printed in the markup.
+  const rawHref = `${cleanUrl.pathname}${cleanUrl.search ? `${cleanUrl.search}&` : '?'}${RAW_PARAM}=${RAW_VALUE}`;
+  const address = `${showHost ? cleanUrl.host : ''}${cleanUrl.pathname}${cleanUrl.search}`;
 
   const config = {
     mode: presentation,
-    raw: RAW_PARAM,
+    rawParam: RAW_PARAM,
+    rawValue: RAW_VALUE,
+    showHost,
     desktopMin: DESKTOP_MIN_WIDTH,
     specs: DEVICE_SPECS,
   };
 
-  const iframe = `<iframe id="vs-frame" title="${escapeHtml(t.frameTitle)}" allow="fullscreen; clipboard-read; clipboard-write; autoplay; encrypted-media; picture-in-picture; web-share" allowfullscreen></iframe>`;
+  const iframe = `<iframe id="vs-frame" title="${escapeHtml(t.frameTitle)}" sandbox="${SHOWCASE_IFRAME_SANDBOX}" allow="fullscreen; clipboard-read; clipboard-write; autoplay; encrypted-media; picture-in-picture; web-share" allowfullscreen></iframe>`;
   const modeButton = (mode: FramedDevice | 'full', label: string) =>
     `<button type="button" class="seg-btn" data-vs-mode="${mode}" aria-pressed="${mode === presentation}" title="${escapeHtml(label)}">${ICONS[mode]}<span class="label">${escapeHtml(label)}</span></button>`;
 
@@ -182,8 +206,8 @@ export function renderShowcase({ url, presentation, locale, baseHeaders }: Showc
 <meta name="robots" content="noindex, nofollow, noarchive">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
-<title>${escapeHtml(url.host)}</title>
-<script nonce="${nonce}">(function(){try{if(window.parent!==window&&window.parent.document.documentElement.hasAttribute('data-vanish-showcase')){var u=new URL(location.href);u.searchParams.set(${JSON.stringify(RAW_PARAM)},'1');location.replace(u.href);}}catch(e){}})();</script>
+<title>${escapeHtml(t.frameTitle)}</title>
+<script nonce="${nonce}">${guardScript()}</script>
 <style nonce="${nonce}">${SHELL_CSS}${DEVICE_FRAME_CSS}</style>
 </head>
 <body>
@@ -193,19 +217,22 @@ export function renderShowcase({ url, presentation, locale, baseHeaders }: Showc
   </div>
   <button type="button" class="tool" id="vs-rotate" aria-pressed="false" title="${escapeHtml(t.rotate)}" aria-label="${escapeHtml(t.rotate)}">${ICONS.rotate}</button>
 ${qrCode ? `  <span class="sep" aria-hidden="true"></span>
-  <button type="button" class="tool tool-qr" id="vs-qr-btn" aria-expanded="false" aria-controls="vs-qr" title="${escapeHtml(t.phone)}">${ICONS.qr}<span class="label">${escapeHtml(t.phone)}</span></button>
+  <button type="button" class="tool tool-qr" id="vs-qr-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="vs-qr" title="${escapeHtml(t.phone)}">${ICONS.qr}<span class="label">${escapeHtml(t.phone)}</span></button>
 ` : ''}</div>
-${qrCode ? `<div class="qr" id="vs-qr" role="dialog" aria-label="${escapeHtml(t.phone)}" tabindex="-1" hidden>
-  <div class="qr-code">${qrCode}</div>
-  <p class="qr-text">${escapeHtml(t.scan)}</p>
-  <p class="qr-url" id="vs-qr-url">${escapeHtml(rawUrl)}</p>
-</div>
+${qrCode ? `<dialog class="qr" id="vs-qr" aria-labelledby="vs-qr-title">
+  <div class="qr-body">
+    <p class="qr-title" id="vs-qr-title">${escapeHtml(t.phone)}</p>
+    <div class="qr-code">${qrCode}</div>
+    <p class="qr-text">${escapeHtml(t.scan)}</p>
+    <button type="button" class="qr-close" id="vs-qr-close">${escapeHtml(t.close)}</button>
+  </div>
+</dialog>
 ` : ''}
 <button type="button" class="exit" id="vs-exit" title="${escapeHtml(t.exitFull)}" aria-label="${escapeHtml(t.exitFull)}">${ICONS.exit}</button>
 <main class="stage">
 ${deviceFrameMarkup(iframe, escapeHtml(address), url.protocol === 'https:')}
 </main>
-<noscript><p class="noscript"><a href="${escapeHtml(rawUrl)}">${escapeHtml(url.toString())}</a></p></noscript>
+<noscript><p class="noscript"><a href="${escapeHtml(rawHref)}">${escapeHtml(t.openPage)}</a></p></noscript>
 <script type="application/json" id="vs-config">${jsonForScript(config)}</script>
 <script nonce="${nonce}">${SHELL_SCRIPT}</script>
 </body>
@@ -224,22 +251,43 @@ ${deviceFrameMarkup(iframe, escapeHtml(address), url.protocol === 'https:')}
   return new Response(html, { status: 200, headers });
 }
 
-/** Raw URL encoded in the QR code; long visitor query strings are dropped. */
-function qrTargetUrl(url: URL): string {
-  const full = new URL(url.toString());
+/**
+ * Runs first in <head>:
+ * - a shell nested in our own shell (browsers without Sec-Fetch) shows the page;
+ * - loop guard: a second scripted navigation to a shell within 3 seconds in this
+ *   tab (e.g. a frame-busting page in a browser that ignores the sandbox) falls
+ *   back to the page itself. User reloads and history moves are not counted.
+ */
+function guardScript(): string {
+  const param = JSON.stringify(RAW_PARAM);
+  const value = JSON.stringify(RAW_VALUE);
+  return `(function(){
+function raw(){var u=new URL(location.href);u.searchParams.set(${param},${value});location.replace(u.href);}
+try{if(window.parent!==window&&window.parent.document.documentElement.hasAttribute('data-vanish-showcase')){raw();return;}}catch(e){}
+try{
+var nav=performance.getEntriesByType&&performance.getEntriesByType('navigation')[0];
+if(nav&&nav.type!=='navigate')return;
+var key='vs-shell-loads',now=Date.now(),loads=JSON.parse(sessionStorage.getItem(key)||'[]').filter(function(t){return typeof t==='number'&&now-t>=0&&now-t<3000;});
+loads.push(now);
+if(loads.length>=2){sessionStorage.removeItem(key);raw();return;}
+sessionStorage.setItem(key,JSON.stringify(loads));
+}catch(e){}
+})();`;
+}
+
+/** Clean URL encoded in the QR code; long visitor query strings are dropped. A phone gets the page anyway. */
+function qrTargetUrl(cleanUrl: URL): string {
+  const full = new URL(cleanUrl.toString());
   full.hash = '';
-  full.searchParams.set(RAW_PARAM, '1');
   if (full.toString().length <= MAX_QR_URL_LENGTH) {
     return full.toString();
   }
-  const bare = new URL(url.origin + url.pathname);
-  bare.searchParams.set(RAW_PARAM, '1');
-  return bare.toString();
+  return new URL(cleanUrl.origin + cleanUrl.pathname).toString();
 }
 
 function safeQrSvg(text: string): string | null {
   try {
-    return qrSvg(text, { title: text });
+    return qrSvg(text);
   } catch {
     // Too long to encode: the shell still renders, without the QR button.
     return null;
@@ -309,21 +357,26 @@ button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .seg-btn,.tool{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 11px;border-radius:8px;color:var(--ink-soft);transition:background-color .15s ease-out,color .15s ease-out}
 .tool{padding:0 9px}
 .seg-btn:hover,.tool:hover{background:var(--hover);color:var(--ink)}
-.seg-btn[aria-pressed=true],.tool[aria-pressed=true],.tool[aria-expanded=true]{background:var(--chip);color:var(--chip-ink)}
+.seg-btn[aria-pressed=true]{background:var(--chip);color:var(--chip-ink)}
+.tool[aria-pressed=true],.tool[aria-expanded=true]{background:var(--hover);color:var(--ink);box-shadow:inset 0 0 0 1.5px var(--ink-soft)}
+#vs-rotate svg{transition:transform .2s ease-out}
+#vs-rotate[aria-pressed=true] svg{transform:rotate(90deg)}
 .seg-btn svg,.tool svg{flex:none}
 .sep{width:1px;height:18px;margin:0 4px;background:var(--bar-edge)}
 #vs-rotate{display:none}
 [data-mode=tablet] #vs-rotate{display:inline-flex}
-.qr{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);width:248px;padding:18px 18px 14px;border-radius:14px;background:var(--bar);box-shadow:0 0 0 1px var(--bar-edge),0 18px 40px -12px rgba(0,0,0,.35);text-align:center;z-index:11}
-.qr[hidden]{display:none}
-.qr:focus{outline:none}
-.qr-code{width:180px;height:180px;margin:0 auto;padding:6px;border-radius:8px;background:#fff;color:#111}
+.qr{width:min(300px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:0;border:0;border-radius:16px;background:var(--bar);color:var(--ink);box-shadow:0 0 0 1px var(--bar-edge),0 24px 60px -16px rgba(0,0,0,.45);overflow:auto}
+.qr::backdrop{background:rgba(12,12,10,.42)}
+.qr-body{display:flex;flex-direction:column;align-items:center;gap:12px;padding:22px 22px 16px;text-align:center}
+.qr-title{margin:0;font-size:15px;font-weight:600;color:var(--ink)}
+.qr-code{width:200px;height:200px;padding:8px;border-radius:10px;background:#fff;color:#111}
 .qr-code svg{display:block;width:100%;height:100%}
-.qr-text{margin:12px 0 6px;color:var(--ink);font-weight:500;line-height:1.4}
-.qr-url{margin:0;color:var(--ink-soft);font:400 11px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.qr-text{margin:0;color:var(--ink-soft);font-weight:400;line-height:1.45}
+.qr-close{align-self:stretch;height:36px;margin-top:4px;border-radius:9px;background:var(--hover);color:var(--ink);font-weight:500}
+.qr-close:hover{background:var(--bar-edge)}
 .exit{display:none;position:fixed;right:16px;bottom:16px;z-index:10;width:36px;height:36px;align-items:center;justify-content:center;border-radius:10px;background:var(--bar);color:var(--ink);box-shadow:0 0 0 1px var(--bar-edge),0 6px 20px -8px rgba(0,0,0,.3);opacity:.55;transition:opacity .15s ease-out}
 .exit:hover,.exit:focus-visible{opacity:1}
-[data-mode=full] .bar,[data-mode=bare] .bar,[data-mode=full] .qr,[data-mode=bare] .qr{display:none}
+[data-mode=full] .bar,[data-mode=bare] .bar{display:none}
 [data-mode=full] .exit{display:inline-flex}
 [data-mode=full] .bezel,[data-mode=bare] .bezel{background:none}
 .noscript{position:fixed;left:0;right:0;top:12px;text-align:center}
@@ -335,7 +388,7 @@ button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 const SHELL_SCRIPT = `(function(){
 var cfg=JSON.parse(document.getElementById('vs-config').textContent);
 var root=document.documentElement,dev=document.getElementById('vs-device'),frame=document.getElementById('vs-frame');
-var addr=document.getElementById('vs-address'),qrBtn=document.getElementById('vs-qr-btn'),qr=document.getElementById('vs-qr');
+var addr=document.getElementById('vs-address'),qrBtn=document.getElementById('vs-qr-btn'),qr=document.getElementById('vs-qr'),qrClose=document.getElementById('vs-qr-close');
 var rotateBtn=document.getElementById('vs-rotate'),exitBtn=document.getElementById('vs-exit');
 var modeBtns=[].slice.call(document.querySelectorAll('[data-vs-mode]'));
 var SIDE=32,TOP=32,BOTTOM=88;
@@ -354,7 +407,7 @@ function layout(){
   if(mode==='tablet'&&rotated)root.setAttribute('data-rotated','');else root.removeAttribute('data-rotated');
   modeBtns.forEach(function(b){b.setAttribute('aria-pressed',String(b.getAttribute('data-vs-mode')===selected));});
   rotateBtn.setAttribute('aria-pressed',String(rotated));
-  if(mode==='full'||mode==='bare'){if(mode==='bare')setQr(false);return;}
+  if(mode==='full'||mode==='bare'){closeQr();return;}
   var availW=Math.max(1,innerWidth-SIDE*2),availH=Math.max(1,innerHeight-TOP-BOTTOM),w,h,s=cfg.specs[mode];
   if(mode==='desktop'){w=availW>=s.width?s.width:cfg.desktopMin;h=Math.round(w*s.height/s.width);}
   else if(mode==='tablet'&&rotated){w=s.height;h=s.width;}
@@ -381,13 +434,13 @@ modeBtns.forEach(function(b){b.addEventListener('click',function(){choose(b.getA
 exitBtn.addEventListener('click',function(){choose(lastDevice);var b=document.querySelector('[data-vs-mode="'+lastDevice+'"]');if(b)b.focus();});
 rotateBtn.addEventListener('click',function(){rotated=!rotated;layout();});
 document.addEventListener('fullscreenchange',function(){if(!document.fullscreenElement&&viaApi){viaApi=false;if(selected==='full'){selected=lastDevice;layout();}}});
-function setQr(open){if(!qr)return;qr.hidden=!open;qrBtn.setAttribute('aria-expanded',String(open));if(!open)return;var r=qrBtn.getBoundingClientRect(),half=qr.offsetWidth/2;qr.style.left=Math.min(innerWidth-12-half,Math.max(12+half,r.left+r.width/2))+'px';qr.focus();}
-if(qr&&qrBtn){
-qrBtn.addEventListener('click',function(){setQr(qr.hidden);});
-document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!qr.hidden){setQr(false);qrBtn.focus();}});
-document.addEventListener('pointerdown',function(e){if(!qr.hidden&&!qr.contains(e.target)&&!qrBtn.contains(e.target))setQr(false);});
-addEventListener('blur',function(){if(document.activeElement===frame&&!qr.hidden)setQr(false);});
-}
+function closeQr(){if(qr&&qr.open)qr.close();}
+if(qr&&qrBtn&&qr.showModal){
+qrBtn.addEventListener('click',function(){qr.showModal();qrBtn.setAttribute('aria-expanded','true');});
+qr.addEventListener('close',function(){qrBtn.setAttribute('aria-expanded','false');qrBtn.focus();});
+qrClose.addEventListener('click',closeQr);
+qr.addEventListener('click',function(e){if(e.target===qr)closeQr();});
+}else if(qrBtn){qrBtn.hidden=true;}
 var pending=0;
 addEventListener('resize',function(){if(!pending)pending=requestAnimationFrame(function(){pending=0;layout();});});
 function here(){return location.pathname+location.search+location.hash;}
@@ -396,12 +449,12 @@ function sync(){
     var w=frame.contentWindow,loc=w.location;
     if(loc.protocol==='about:'||loc.origin!==location.origin)return;
     var u=new URL(loc.href);
-    if(u.searchParams.has(cfg.raw))u.searchParams.delete(cfg.raw);
+    if(u.searchParams.getAll(cfg.rawParam).indexOf(cfg.rawValue)>=0){var kept=new URLSearchParams();u.searchParams.forEach(function(v,k){if(!(k===cfg.rawParam&&v===cfg.rawValue))kept.append(k,v);});u.search=kept.toString();}
     var next=u.pathname+u.search+u.hash;
     if(next!==here())history.replaceState(history.state,'',next);
-    addr.textContent=location.host+next;
+    addr.textContent=(cfg.showHost?location.host:'')+u.pathname+u.search;
     var title=w.document.title;
-    document.title=title||location.host;
+    document.title=title||defaultTitle;
     frame.title=title||defaultTitle;
     var icon=w.document.querySelector('link[rel~="icon"]');
     if(icon&&icon.href){var own=document.querySelector('link[rel~="icon"]')||document.head.appendChild(document.createElement('link'));own.rel='icon';own.href=icon.href;}

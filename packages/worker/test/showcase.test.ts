@@ -82,13 +82,49 @@ describe('presentation showcase', () => {
       expect(page.headers.get('Cache-Control')).toBe('public, max-age=300');
     });
 
+    it('sandboxes the frame against scripted top navigation and ships the reload-loop guard', async () => {
+      const site = await publishDemo({ presentation: 'mobile' });
+      const html = await (await request(`/s/${site.id}/`, { headers: navigation() })).text();
+      const sandbox = html.match(/<iframe id="vs-frame"[^>]* sandbox="([^"]+)"/)?.[1].split(' ') ?? [];
+      expect(sandbox.sort()).toEqual([
+        'allow-downloads', 'allow-forms', 'allow-modals', 'allow-popups', 'allow-popups-to-escape-sandbox',
+        'allow-same-origin', 'allow-scripts', 'allow-top-navigation-by-user-activation',
+      ]);
+      expect(sandbox).not.toContain('allow-top-navigation');
+      // Loop guard runs in <head>, before the frame exists, and falls back to ?frame=0.
+      const head = html.slice(0, html.indexOf('</head>'));
+      expect(head).toContain('sessionStorage');
+      expect(head).toContain('now-t<3000');
+      expect(head).toContain('"frame","0"');
+    });
+
+    it('never reads site settings separately while serving HTML', async () => {
+      const plain = await publishDemo({});
+      const presented = await publishDemo({ presentation: 'tablet' });
+      const statements: string[] = [];
+      const db = env.DB;
+      const tracing = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === 'prepare') return (sql: string) => { statements.push(sql); return target.prepare(sql); };
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      env = { ...env, DB: tracing as D1Database };
+      expect(await (await request(`/s/${plain.id}/`, { headers: navigation() })).text()).toBe(INDEX_HTML);
+      expect(await (await request(`/s/${presented.id}/`, { headers: navigation() })).text()).toContain('data-mode="tablet"');
+      const standalone = statements.filter(sql => /FROM\s+site_settings/.test(sql) && !/FROM\s+sites\b/.test(sql));
+      expect(standalone).toEqual([]);
+      env = { ...env, DB: db };
+    });
+
     it('frames deep links and keeps every non-HTML resource untouched', async () => {
       const site = await publishDemo({ presentation: 'tablet' });
 
       const deep = await request(`/s/${site.id}/about.html?step=2`, { headers: navigation() });
       const deepHtml = await deep.text();
       expect(deepHtml).toContain('data-mode="tablet"');
-      expect(deepHtml).toContain(`localhost:8787/s/${site.id}/about.html?step=2`);
+      expect(deepHtml).toContain(`<span id="vs-address">/s/${site.id}/about.html?step=2</span>`);
 
       const script = await request(`/s/${site.id}/app.js`, { headers: navigation() });
       expect(script.headers.get('Content-Type')).toContain('application/javascript');
@@ -118,11 +154,15 @@ describe('presentation showcase', () => {
       expect(await missing.text()).toBe(ABOUT_HTML);
     });
 
-    it('always returns the real page for ?vanish-raw=1, fetch() and script requests', async () => {
+    it('always returns the real page for ?frame=0 (and legacy ?vanish-raw=1), fetch() and script requests', async () => {
       const site = await publishDemo({ presentation: 'desktop' });
 
-      const raw = await request(`/s/${site.id}/?vanish-raw=1`, { headers: navigation() });
+      const raw = await request(`/s/${site.id}/?frame=0`, { headers: navigation() });
       expect(await raw.text()).toBe(INDEX_HTML);
+      const legacy = await request(`/s/${site.id}/?vanish-raw=1`, { headers: navigation() });
+      expect(await legacy.text()).toBe(INDEX_HTML);
+      // Only frame=0 is a switch: a demo's own ?frame=3 is framed as usual.
+      expect(await (await request(`/s/${site.id}/?frame=3`, { headers: navigation() })).text()).toContain('data-vanish-showcase');
 
       const fetchRequest = await request(`/s/${site.id}/`, { headers: { 'Sec-Fetch-Dest': 'empty', Accept: 'text/html' } });
       expect(await fetchRequest.text()).toBe(INDEX_HTML);
@@ -179,7 +219,9 @@ describe('presentation showcase', () => {
       const html = await (await request(`/s/${site.id}/about.html`, { headers: navigation() })).text();
       const svg = html.match(/<div class="qr-code">(<svg[\s\S]*?<\/svg>)<\/div>/)?.[1];
       expect(svg).toBeDefined();
-      expect(decodeSvgQr(svg!)).toBe(`http://localhost:8787/s/${site.id}/about.html?vanish-raw=1`);
+      // The clean URL: a real phone gets the page itself anyway.
+      expect(decodeSvgQr(svg!)).toBe(`http://localhost:8787/s/${site.id}/about.html`);
+      expect(html).not.toContain('vanish-raw');
     });
 
     it('keeps the QR scannable for long URLs and never fails the navigation', async () => {
@@ -189,13 +231,21 @@ describe('presentation showcase', () => {
       expect(response.status).toBe(200);
       const html = await response.text();
       const svg = html.match(/<div class="qr-code">(<svg[\s\S]*?<\/svg>)<\/div>/)![1];
-      expect(decodeSvgQr(svg)).toBe(`http://localhost:8787/s/${site.id}/about.html?vanish-raw=1`);
+      expect(decodeSvgQr(svg)).toBe(`http://localhost:8787/s/${site.id}/about.html`);
     });
 
     it('serves the page itself to link-preview bots', async () => {
       const site = await publishDemo({ presentation: 'mobile' });
-      for (const ua of ['Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)', 'facebookexternalhit/1.1', 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)']) {
-        const response = await request(`/s/${site.id}/`, { headers: { Accept: 'text/html', 'User-Agent': ua } });
+      for (const ua of [
+        'Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)',
+        'facebookexternalhit/1.1',
+        'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)',
+        'Mozilla/5.0 (Windows NT 10.0; Microsoft Outlook 16.0.17928; ms-office; MSOffice 16)',
+        'Mozilla/5.0 (Windows NT 6.1; WOW64) SkypeUriPreview Preview/0.5 skype-url-preview@microsoft.com',
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36',
+        '',
+      ]) {
+        const response = await request(`/s/${site.id}/`, { headers: navigation({ 'User-Agent': ua }) });
         expect(await response.text()).toBe(INDEX_HTML);
       }
     });
@@ -244,17 +294,73 @@ describe('presentation showcase', () => {
         .run('demo.client.example', 'free-user', 'tender');
 
       const hosted = { ...env, BASE_URL: 'https://vanish.sh', CUSTOM_DOMAIN_FALLBACK_HOST: 'domains.vanish.sh' } as Env;
-      const sub = await fetchWith(hosted, `https://${site.slug}.vanish.sh/`, navigation({ Host: `${site.slug}.vanish.sh` }));
-      expect(await sub.text()).toContain('data-vanish-showcase');
+      const sub = await fetchWith(hosted, `https://${site.slug}.vanish.sh/?step=2&frame=0x`, navigation({ Host: `${site.slug}.vanish.sh` }));
+      const subHtml = await sub.text();
+      expect(subHtml).toContain('data-vanish-showcase');
+      // The jury never reads the product name: no platform host, raw switch or brand in the shell.
+      expect(subHtml.replace(/data-vanish-showcase/g, '')).not.toMatch(/vanish/i);
+      expect(subHtml).toContain('<span id="vs-address">/?step=2&amp;frame=0x</span>');
+      expect(subHtml).toContain('<a href="/?step=2&amp;frame=0x&amp;frame=0">');
+      const subSvg = subHtml.match(/<div class="qr-code">(<svg[\s\S]*?<\/svg>)<\/div>/)![1];
+      expect(decodeSvgQr(subSvg)).toBe(`https://${site.slug}.vanish.sh/?step=2&frame=0x`);
 
       const custom = await fetchWith(hosted, 'https://demo.client.example/about.html', navigation({ Host: 'demo.client.example' }));
       const html = await custom.text();
       expect(html).toContain('data-vanish-showcase');
       const svg = html.match(/<div class="qr-code">(<svg[\s\S]*?<\/svg>)<\/div>/)![1];
-      expect(decodeSvgQr(svg)).toBe('https://demo.client.example/about.html?vanish-raw=1');
+      expect(decodeSvgQr(svg)).toBe('https://demo.client.example/about.html');
+      expect(html).toContain('<span id="vs-address">demo.client.example/about.html</span>');
 
       const customFrame = await fetchWith(hosted, 'https://demo.client.example/about.html', iframeLoad({ Host: 'demo.client.example' }));
       expect(await customFrame.text()).toBe(ABOUT_HTML);
+    });
+  });
+
+  describe('organizations', () => {
+    const ALICE = 'vnsh_alice_org_showcase_key';
+    const BOB = 'vnsh_bob_org_showcase_key';
+    const CAROL = 'vnsh_carol_outsider_showcase_key';
+    const UNLIMITED = 'vnsh_unlimited_org_showcase_key';
+
+    beforeEach(async () => {
+      for (const id of ['alice', 'bob', 'carol', 'dana']) {
+        sqlite.prepare('INSERT INTO users (id, github_username, tier) VALUES (?, ?, ?)').run(id, id, 'free');
+      }
+      sqlite.prepare("INSERT INTO orgs (id, slug, name, plan) VALUES ('org_acme', 'acme', 'Acme', 'pro')").run();
+      sqlite.prepare("INSERT INTO org_members (org_id, user_id, role) VALUES ('org_acme', 'alice', 'owner'), ('org_acme', 'bob', 'member')").run();
+      sqlite.prepare("INSERT INTO orgs (id, slug, name, plan) VALUES ('org_big', 'big', 'Big', 'unlimited')").run();
+      sqlite.prepare("INSERT INTO org_members (org_id, user_id, role) VALUES ('org_big', 'dana', 'owner')").run();
+      const seedKey = async (key: string, userId: string, orgId: string | null) => {
+        sqlite.prepare('INSERT INTO api_keys (key_hash, user_id, org_id, key_prefix) VALUES (?, ?, ?, ?)')
+          .run(await hashApiKey(key), userId, orgId, key.slice(0, 12));
+      };
+      await seedKey(ALICE, 'alice', 'org_acme');
+      await seedKey(BOB, 'bob', 'org_acme');
+      await seedKey(CAROL, 'carol', null);
+      await seedKey(UNLIMITED, 'dana', 'org_big');
+    });
+
+    it('lets any member of the owning org change the presentation, and nobody else', async () => {
+      const site = await publishDemo({ presentation: 'mobile' }, undefined, undefined, ALICE);
+      expect(await (await request(`/s/${site.id}/`, { headers: navigation() })).text()).toContain('data-mode="mobile"');
+
+      const byMember = await api(`/sites/${site.id}/settings`, { method: 'PATCH', key: BOB, body: { presentation: 'desktop' } });
+      expect(byMember.status).toBe(200);
+      expect(await byMember.json()).toMatchObject({ siteId: site.id, settings: { presentation: 'desktop' } });
+      expect(await (await request(`/s/${site.id}/`, { headers: navigation() })).text()).toContain('data-mode="desktop"');
+      expect(await (await api(`/sites/${site.id}`, { key: BOB })).json()).toMatchObject({ settings: { presentation: 'desktop' } });
+
+      const byOutsider = await api(`/sites/${site.id}/settings`, { method: 'PATCH', key: CAROL, body: { presentation: 'none' } });
+      expect(byOutsider.status).toBe(404);
+      expect(await byOutsider.json()).toMatchObject({ code: 'site_not_found' });
+      expect(await (await request(`/s/${site.id}/`, { headers: navigation() })).text()).toContain('data-mode="desktop"');
+    });
+
+    it('allows presentation on the unlimited plan', async () => {
+      const site = await publishDemo({ presentation: 'tablet' }, undefined, undefined, UNLIMITED);
+      expect(await (await request(`/s/${site.id}/`, { headers: navigation() })).text()).toContain('data-mode="tablet"');
+      const patched = await api(`/sites/${site.id}/settings`, { method: 'PATCH', key: UNLIMITED, body: { presentation: 'mobile' } });
+      expect(patched.status).toBe(200);
     });
   });
 
@@ -279,10 +385,10 @@ describe('presentation showcase', () => {
 
     it('encodes QR codes that a real decoder reads back, across versions', () => {
       for (const length of [1, 20, 60, 140, 400, 1200]) {
-        const text = `https://x.example/é?vanish-raw=1#${'a'.repeat(length)}`;
+        const text = `https://x.example/é?frame=0#${'a'.repeat(length)}`;
         expect(decodeSvgQr(qrSvg(text))).toBe(text);
       }
-      expect(encodeQr('https://abc.vanish.sh/?vanish-raw=1').size).toBe(29);
+      expect(encodeQr('https://abc.vanish.sh/').size).toBe(25);
     });
   });
 
@@ -290,6 +396,7 @@ describe('presentation showcase', () => {
     settings: Record<string, unknown>,
     access?: Record<string, unknown>,
     channel?: string,
+    key: string = FREE_KEY,
   ): Promise<{ id: string; slug: string }> {
     const files: Array<[string, string]> = [
       ['index.html', INDEX_HTML],
@@ -299,6 +406,7 @@ describe('presentation showcase', () => {
     ];
     const created = await api('/sites', {
       method: 'POST',
+      key,
       body: {
         rootPath: 'index.html',
         fileCount: files.length,
@@ -312,7 +420,7 @@ describe('presentation showcase', () => {
       const uploaded = await request(`/sites/${draft.id}/files?path=${encodeURIComponent(path)}`, {
         method: 'PUT',
         headers: {
-          Authorization: `Bearer ${FREE_KEY}`,
+          Authorization: `Bearer ${key}`,
           'X-Site-Token': draft.token,
           'Content-Type': 'application/octet-stream',
           'Content-Length': String(Buffer.byteLength(body)),
@@ -323,6 +431,7 @@ describe('presentation showcase', () => {
     }
     const published = await api(`/sites/${draft.id}/publish`, {
       method: 'POST',
+      key,
       headers: { 'X-Site-Token': draft.token },
       body: { settings, ...(access ? { access } : {}) },
     });

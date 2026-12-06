@@ -15,6 +15,8 @@ import {
 } from './site-access.js';
 
 type AppContext = Context<{ Bindings: Env }>;
+/** Published site plus its presentation, read in the same query (no extra round trip). */
+type ServedSite = Site & { presentation?: string | null };
 
 export async function serveSite(
   c: AppContext,
@@ -78,7 +80,7 @@ export async function serveSite(
 
 async function serveFile(
   c: AppContext,
-  site: Site,
+  site: ServedSite,
   file: SiteFile,
   protectedSite: boolean,
   status: 200 | 404,
@@ -92,7 +94,7 @@ async function serveFile(
   if (status === 404) headers.set('Vary', 'Accept');
   if (status === 404 || fallback) headers.set('Cache-Control', 'no-store');
 
-  const showcase = status === 200 ? await serveShowcase(c, site.id, headers) : null;
+  const showcase = status === 200 ? await serveShowcase(c, site.presentation, headers) : null;
   if (showcase) {
     // The shell is the top-level visit; the framed page load is not counted again.
     recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, showcase, site, c.get('user')?.id);
@@ -173,29 +175,31 @@ async function markSiteDeleted(env: Env, id: string): Promise<void> {
   `).bind(id).run();
 }
 
-async function getPublishedSiteByIdentifier(env: Env, identifier: string): Promise<Site | null> {
+async function getPublishedSiteByIdentifier(env: Env, identifier: string): Promise<ServedSite | null> {
   const idMatch = await env.DB.prepare(`
     SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count,
-           expires_at, published_at, created_at, last_activity_at, deleted_at
+           expires_at, published_at, created_at, last_activity_at, deleted_at,
+           (SELECT presentation FROM site_settings WHERE site_id = sites.id) AS presentation
     FROM sites
     WHERE id = ?
       AND deleted_at IS NULL
       AND published_at IS NOT NULL
     LIMIT 1
-  `).bind(identifier).first<Site>();
+  `).bind(identifier).first<ServedSite>();
   if (idMatch) {
     return idMatch;
   }
 
   return env.DB.prepare(`
     SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count,
-           expires_at, published_at, created_at, last_activity_at, deleted_at
+           expires_at, published_at, created_at, last_activity_at, deleted_at,
+           (SELECT presentation FROM site_settings WHERE site_id = sites.id) AS presentation
     FROM sites
     WHERE slug = ?
       AND deleted_at IS NULL
       AND published_at IS NOT NULL
     LIMIT 1
-  `).bind(identifier).first<Site>();
+  `).bind(identifier).first<ServedSite>();
 }
 
 async function logSiteFirstServed(env: Env, site: Site): Promise<void> {
