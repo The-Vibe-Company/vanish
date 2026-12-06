@@ -1,6 +1,5 @@
 import type { CustomDomain, CustomDomainStatus, Env } from '../types.js';
 import { parse as parseDomain } from 'tldts';
-import { personalOrgId } from './orgs.js';
 
 const PROVISIONING_DELETE_GRACE_MS = 10 * 60 * 1000;
 
@@ -260,10 +259,10 @@ export async function syncDomain(env: Env, domain: CustomDomain): Promise<Custom
 }
 
 /**
- * Billing is still per user: a personal downgrade only affects the domains of
- * that user's personal org (never team orgs, never an unlimited org).
+ * Begin the 7-day downgrade grace window for every custom domain belonging to
+ * the downgraded organization (never applied to unlimited orgs).
  */
-export async function beginDomainGrace(env: Env, userId: string): Promise<void> {
+export async function beginDomainGrace(env: Env, orgId: string): Promise<void> {
   try {
     await env.DB.prepare(`
       UPDATE custom_domains
@@ -271,19 +270,19 @@ export async function beginDomainGrace(env: Env, userId: string): Promise<void> 
           updated_at = datetime('now')
       WHERE org_id = ? AND status != 'deleting'
         AND NOT EXISTS (SELECT 1 FROM orgs WHERE orgs.id = custom_domains.org_id AND orgs.plan = 'unlimited')
-    `).bind(personalOrgId(userId)).run();
+    `).bind(orgId).run();
   } catch (error) {
     if (!isMissingCustomDomainsTable(error)) throw error;
   }
 }
 
-export async function resumeDomainsAfterUpgrade(env: Env, userId: string): Promise<void> {
+export async function resumeDomainsAfterUpgrade(env: Env, orgId: string): Promise<void> {
   try {
     const result = await env.DB.prepare(`
       SELECT hostname, user_id, org_id, channel, parent_hostname, managed_dns, provider_hostname_id, status, dns_records, last_error,
              verified_at, grace_expires_at, created_at, updated_at
       FROM custom_domains WHERE org_id = ?
-    `).bind(personalOrgId(userId)).all<CustomDomain>();
+    `).bind(orgId).all<CustomDomain>();
 
     for (const domain of result.results || []) {
       if (domain.status === 'suspended') {

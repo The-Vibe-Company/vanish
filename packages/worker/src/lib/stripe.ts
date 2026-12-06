@@ -36,6 +36,29 @@ export class StripeClient {
   }
 
   /**
+   * Create a Stripe Customer for an organization.
+   */
+  async createCustomer(params: {
+    email?: string;
+    name?: string;
+    metadata: Record<string, string>;
+  }): Promise<{ id: string }> {
+    const body: Record<string, string> = {};
+    if (params.email) {
+      body['email'] = params.email;
+    }
+    if (params.name) {
+      body['name'] = params.name;
+    }
+    for (const [key, value] of Object.entries(params.metadata)) {
+      body[`metadata[${key}]`] = value;
+    }
+
+    const data = await this.request('POST', '/customers', body);
+    return { id: data.id as string };
+  }
+
+  /**
    * Create a Stripe Checkout session for a subscription.
    */
   async createCheckoutSession(params: {

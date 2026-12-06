@@ -210,7 +210,7 @@ describe('custom domains', () => {
       DB: recordingDb(statements, []),
     };
 
-    await beginDomainGrace(env, 'user-1');
+    await beginDomainGrace(env, 'org_acme');
 
     expect(statements).toHaveLength(1);
     expect(statements[0]).toContain("COALESCE(grace_expires_at, datetime('now', '+7 days'))");
@@ -241,7 +241,7 @@ describe('custom domains', () => {
       DB: recordingDb(statements, [activeDomain]),
     };
 
-    await resumeDomainsAfterUpgrade(env, 'user-1');
+    await resumeDomainsAfterUpgrade(env, 'org_acme');
 
     expect(statements.some(sql => sql.includes('SET grace_expires_at = NULL'))).toBe(true);
   });

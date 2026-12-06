@@ -490,6 +490,152 @@ describe('organizations', () => {
       expect((await api(ANA, '/orgs/~ana/members/ana', { method: 'DELETE' })).status).toBe(400);
       expect((await api(ANA, '/keys', { method: 'POST', body: { kind: 'service' } })).status).toBe(400);
     });
+
+    it('scopes Idempotency-Key by (org, user, key) so personal and org keys never replay across orgs', async () => {
+      // Site creation with the same Idempotency-Key in personal org then team org.
+      const personalSite = await api(ANA, '/sites', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': 'deploy-1' },
+        body: { rootPath: 'index.html', fileCount: 1, totalBytes: 4 },
+      });
+      expect(personalSite.status).toBe(201);
+      const personalBody = await json(personalSite);
+
+      const teamSite = await api(ANA_ACME, '/sites', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': 'deploy-1' },
+        body: { rootPath: 'index.html', fileCount: 1, totalBytes: 4 },
+      });
+      expect(teamSite.status).toBe(201);
+      const teamBody = await json(teamSite);
+      expect(teamBody.id).not.toBe(personalBody.id);
+      expect(teamBody.idempotentReplay).toBeUndefined();
+      expect(siteRow(personalBody.id)).toMatchObject({ org_id: 'porg_ana' });
+      expect(siteRow(teamBody.id)).toMatchObject({ org_id: 'org_acme' });
+
+      // Retrying with the same org key DOES replay the org's response.
+      const teamReplay = await api(ANA_ACME, '/sites', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': 'deploy-1' },
+        body: { rootPath: 'index.html', fileCount: 1, totalBytes: 4 },
+      });
+      expect(teamReplay.status).toBe(201);
+      expect(await json(teamReplay)).toMatchObject({ id: teamBody.id, idempotentReplay: true });
+
+      // File uploads with the same Idempotency-Key stay isolated per org.
+      const uploadPersonal = await request('/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ANA}`,
+          'Idempotency-Key': 'upload-1',
+          'X-Filename': 'a.png',
+          'Content-Type': 'image/png',
+          'Content-Length': '3',
+        },
+        body: 'png',
+      });
+      const uploadTeam = await request('/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ANA_ACME}`,
+          'Idempotency-Key': 'upload-1',
+          'X-Filename': 'a.png',
+          'Content-Type': 'image/png',
+          'Content-Length': '3',
+        },
+        body: 'png',
+      });
+      expect(uploadPersonal.status).toBe(201);
+      expect(uploadTeam.status).toBe(201);
+      expect((await json(uploadTeam)).id).not.toBe((await json(uploadPersonal)).id);
+
+      // Bundles with the same Idempotency-Key stay isolated per org.
+      const bundlePersonal = await api(ANA, '/bundles', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': 'bundle-1' },
+        body: { fileCount: 1, totalBytes: 3 },
+      });
+      const bundleTeam = await api(ANA_ACME, '/bundles', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': 'bundle-1' },
+        body: { fileCount: 1, totalBytes: 3 },
+      });
+      expect(bundlePersonal.status).toBe(201);
+      expect(bundleTeam.status).toBe(201);
+      expect((await json(bundleTeam)).id).not.toBe((await json(bundlePersonal)).id);
+    });
+
+    it('enforces the last-owner guard atomically without revoking keys or invites on rejection', async () => {
+      // Create a pending invite issued by Ana, then try to delete the sole owner Ana.
+      const invite = await json(await api(ANA, '/orgs/acme/invites', { method: 'POST', body: {} }));
+      const denied = await api(ANA, '/orgs/acme/members/ana', { method: 'DELETE' });
+      expect(denied.status).toBe(409);
+      expect(await json(denied)).toMatchObject({ code: 'last_owner' });
+
+      // Ana's org key and pending invite must remain intact after the rejected DELETE.
+      expect((await api(ANA_ACME, '/sites')).status).toBe(200);
+      expect((await json(await api(ANA, '/orgs/acme/invites'))).invites.map((i: { id: string }) => i.id))
+        .toEqual([invite.invite.id]);
+
+      // Two owners concurrently leaving: one succeeds and the second hits 409 last_owner.
+      sqlite.prepare("UPDATE org_members SET role = 'owner' WHERE org_id = 'org_acme' AND user_id = 'ben'").run();
+      const [leaveAna, leaveBen] = await Promise.all([
+        api(ANA, '/orgs/acme/members/ana', { method: 'DELETE' }),
+        api(BEN, '/orgs/acme/members/ben', { method: 'DELETE' }),
+      ]);
+      expect([leaveAna.status, leaveBen.status].sort()).toEqual([200, 409]);
+      const remainingOwners = sqlite.prepare(
+        "SELECT COUNT(*) AS n FROM org_members WHERE org_id = 'org_acme' AND role = 'owner'",
+      ).get() as { n: number };
+      expect(remainingOwners.n).toBe(1);
+
+      // Two owners concurrently demoting themselves: one succeeds and the second hits 409 last_owner.
+      sqlite.prepare("INSERT OR REPLACE INTO org_members (org_id, user_id, role) VALUES ('org_acme', 'ana', 'owner'), ('org_acme', 'ben', 'owner')").run();
+      const [demoteAna, demoteBen] = await Promise.all([
+        api(ANA, '/orgs/acme/members/ana', { method: 'PATCH', body: { role: 'member' } }),
+        api(BEN, '/orgs/acme/members/ben', { method: 'PATCH', body: { role: 'member' } }),
+      ]);
+      expect([demoteAna.status, demoteBen.status].sort()).toEqual([200, 409]);
+      const ownersAfterPatch = sqlite.prepare(
+        "SELECT COUNT(*) AS n FROM org_members WHERE org_id = 'org_acme' AND role = 'owner'",
+      ).get() as { n: number };
+      expect(ownersAfterPatch.n).toBe(1);
+    });
+
+    it('runs service keys as the org for channels and never leaks channel names to former members', async () => {
+      // Promote Ben to admin so he can create a service key for acme, plus a personal channel in acme.
+      sqlite.prepare("UPDATE org_members SET role = 'admin' WHERE org_id = 'org_acme' AND user_id = 'ben'").run();
+      const service = await json(await api(BEN, '/keys', { method: 'POST', body: { org: 'acme', kind: 'service', name: 'ci' } }));
+      const legacyInAcme = await publishSite(BEN_ACME, { 'index.html': 'acme-legacy' }, { channel: 'legacy-ch' });
+
+      // Remove Ben from acme; Ben is now a former member.
+      expect((await api(ANA, '/orgs/acme/members/ben', { method: 'DELETE' })).status).toBe(200);
+
+      // 1) Ben uses channel "secret-a" in his personal org; acme's service key (created by Ben) can also use "secret-a" without collision or leak.
+      const benPersonalA = await publishSite(BEN, { 'index.html': 'ben-a' }, { channel: 'secret-a' });
+      const acmeServiceA = await publishSite(service.api_key, { 'index.html': 'acme-a' }, { channel: 'secret-a' });
+      expect((await json(await api(BEN, '/sites/channels/secret-a'))).site.id).toBe(benPersonalA.id);
+      expect((await json(await api(ANA_ACME, '/sites/channels/secret-a'))).site.id).toBe(acmeServiceA.id);
+
+      // 2) Service key publishes "secret-b" in acme; former member Ben can publish "secret-b" in his personal org with no channel_used_in_other_org leak.
+      const acmeServiceB = await publishSite(service.api_key, { 'index.html': 'acme-b' }, { channel: 'secret-b' });
+      const benPersonalB = await publishSite(BEN, { 'index.html': 'ben-b' }, { channel: 'secret-b' });
+      expect((await json(await api(ANA_ACME, '/sites/channels/secret-b'))).site.id).toBe(acmeServiceB.id);
+      expect((await json(await api(BEN, '/sites/channels/secret-b'))).site.id).toBe(benPersonalB.id);
+
+      // 3) Duplicate channel inside acme itself still returns channel_already_exists.
+      const dupInAcme = await api(service.api_key, '/sites', {
+        method: 'POST',
+        body: { rootPath: 'index.html', fileCount: 1, totalBytes: 4, channel: 'secret-b' },
+      });
+      expect(dupInAcme.status).toBe(409);
+      expect(await json(dupInAcme)).toMatchObject({ code: 'channel_already_exists' });
+
+      // 4) Channel Ben created in acme before leaving was transferred to a remaining member, so Ben can reuse the name personally without breaking acme.
+      const benPersonalLegacy = await publishSite(BEN, { 'index.html': 'ben-legacy' }, { channel: 'legacy-ch' });
+      expect((await json(await api(ANA_ACME, '/sites/channels/legacy-ch'))).site.id).toBe(legacyInAcme.id);
+      expect((await json(await api(BEN, '/sites/channels/legacy-ch'))).site.id).toBe(benPersonalLegacy.id);
+    });
   });
 
   it('keeps the anonymous flow unchanged', async () => {

@@ -1,4 +1,4 @@
-import type { Env, User } from '../types.js';
+import type { ApiKeyKind, Env, User } from '../types.js';
 import { getRateLimitIdentifier } from './rate-limit.js';
 
 export interface StructuredErrorOptions {
@@ -44,9 +44,14 @@ export function getIdempotencyOwner(
   user: User | null,
   connectingIp: string | null,
   forwardedFor: string | null,
+  orgId?: string | null,
+  apiKeyKind?: ApiKeyKind | null,
 ): string {
   if (user) {
-    return `user:${user.id}`;
+    if (apiKeyKind === 'service' && orgId) {
+      return `org:${orgId}:service`;
+    }
+    return orgId ? `org:${orgId}:user:${user.id}` : `user:${user.id}`;
   }
 
   return `anonymous:${getRateLimitIdentifier(null, connectingIp, forwardedFor)}`;

@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { verifyWebhookSignature } from '../src/lib/stripe.js';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { StripeClient, verifyWebhookSignature } from '../src/lib/stripe.js';
 
 describe('verifyWebhookSignature', () => {
   const secret = 'whsec_test_secret_key';
@@ -71,5 +71,34 @@ describe('verifyWebhookSignature', () => {
 
     const result3 = await verifyWebhookSignature('{}', 'v1=abc', secret);
     expect(result3).toBe(false);
+  });
+});
+
+describe('StripeClient.createCustomer', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('sends org_id metadata and optional name/email to Stripe customers endpoint', async () => {
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      expect(String(url)).toBe('https://api.stripe.com/v1/customers');
+      expect(init?.method).toBe('POST');
+      const body = String(init?.body || '');
+      expect(body).toContain('email=owner%40acme.test');
+      expect(body).toContain('name=Acme');
+      expect(body).toContain('metadata%5Borg_id%5D=org_acme');
+      return Response.json({ id: 'cus_created_123' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new StripeClient('sk_test_fake');
+    const customer = await client.createCustomer({
+      email: 'owner@acme.test',
+      name: 'Acme',
+      metadata: { org_id: 'org_acme' },
+    });
+
+    expect(customer).toEqual({ id: 'cus_created_123' });
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 });
