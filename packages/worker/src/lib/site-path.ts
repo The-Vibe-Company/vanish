@@ -1,6 +1,7 @@
 export const RESERVED_SITE_SLUGS = new Set([
   'api',
   'auth',
+  'collections',
   'dashboard',
   'f',
   'sites',

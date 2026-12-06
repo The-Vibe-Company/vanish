@@ -18,6 +18,7 @@ import {
 } from '../lib/site-access.js';
 import { deleteSiteObjectsAndMarkDeleted, serveSite } from '../lib/site-serve.js';
 import { decodeSiteUrlPath, findSiteFile, normalizeSiteRootPath } from '../lib/site-routing.js';
+import { hasCollectionSlugConflict } from '../lib/collections.js';
 import {
   buildUpsertSiteSettingsStatement,
   defaultSiteSettings,
@@ -104,7 +105,14 @@ sites.use('*', async (c, next) => {
     return next();
   }
 
-  return serveSite(c, identifier, new URL(c.req.url).pathname);
+  const response = await serveSite(c, identifier, new URL(c.req.url).pathname);
+  if (response.status === 404) {
+    const site = await getSiteByIdentifier(c.env, identifier);
+    if (!site || !site.published_at) {
+      return next();
+    }
+  }
+  return response;
 });
 
 sites.post('/sites', rateLimitMiddleware, async (c) => {
@@ -1122,19 +1130,26 @@ sites.delete('/sites/:id', async (c) => {
   return c.json({ ok: true });
 });
 
-sites.get('/s/:sitePath{.+}', async (c) => {
+sites.get('/s/:sitePath{.+}', async (c, next) => {
   if (!supportsPathSiteUrls(c.env.BASE_URL)) {
     return c.json({ error: 'Not found' }, 404);
   }
 
   const pathname = new URL(c.req.url).pathname;
   const [identifier, ...pathParts] = pathname.slice('/s/'.length).split('/');
-  return serveSite(
+  const response = await serveSite(
     c,
     decodeSiteUrlPath(identifier) ?? identifier,
     pathParts.length > 0 ? '/' + pathParts.join('/') : '/',
     pathname,
   );
+  if (response.status === 404) {
+    const site = await getSiteByIdentifier(c.env, identifier);
+    if (!site || !site.published_at) {
+      return next();
+    }
+  }
+  return response;
 });
 
 function authorizeSiteMutation(
@@ -1405,7 +1420,15 @@ async function getSlugConflict(env: Env, slug: string, currentSiteId?: string): 
   }
 
   const slugMatch = await getSiteBySlug(env, slug);
-  return slugMatch && slugMatch.id !== currentSiteId ? slugMatch : null;
+  if (slugMatch && slugMatch.id !== currentSiteId) {
+    return slugMatch;
+  }
+
+  if (await hasCollectionSlugConflict(env, slug)) {
+    return { id: slug } as Site;
+  }
+
+  return null;
 }
 
 async function getSiteIdentifierConflict(env: Env, identifier: string): Promise<Site | null> {

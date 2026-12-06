@@ -245,6 +245,51 @@ export interface BundleInfo {
   }>;
 }
 
+export type CollectionSiteInput = string | { site: string; label?: string | null };
+
+export interface CollectionMemberInfo {
+  siteId: string;
+  slug: string | null;
+  name: string;
+  url: string;
+  label: string | null;
+  position: number;
+  presentation: 'none' | 'mobile' | 'tablet' | 'desktop';
+  accessMode: AccessMode;
+  expiresAt: string | null;
+  expired: boolean;
+  deleted: boolean;
+}
+
+export interface CollectionInfo {
+  id: string;
+  slug: string;
+  title: string;
+  url: string;
+  createdAt: string;
+  expiresAt: string | null;
+  expired: boolean;
+  siteCount: number;
+  liveSiteCount: number;
+  sites: CollectionMemberInfo[];
+}
+
+export interface CreateCollectionInput {
+  title?: string;
+  slug?: string;
+  sites?: CollectionSiteInput[];
+}
+
+export interface PatchCollectionInput {
+  title?: string;
+  slug?: string;
+  sites?: CollectionSiteInput[];
+  add?: CollectionSiteInput[];
+  remove?: string[];
+  reorder?: string[];
+  labels?: Record<string, string | null>;
+}
+
 interface RequestOptions {
   idempotencyKey?: string;
 }
@@ -842,6 +887,76 @@ export class VanishClient {
     }
 
     return response.json() as Promise<BundleInfo>;
+  }
+
+  async createCollection(input: CreateCollectionInput): Promise<CollectionInfo> {
+    const response = await fetch(`${this.apiUrl}/collections`, {
+      method: 'POST',
+      headers: this.jsonHeaders(),
+      body: JSON.stringify(input),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to create collection');
+    }
+
+    return response.json() as Promise<CollectionInfo>;
+  }
+
+  async listCollections(options: { active?: boolean; limit?: number; offset?: number } = {}): Promise<{ collections: CollectionInfo[]; limit: number; offset: number }> {
+    const params = new URLSearchParams();
+    if (options.active !== undefined) params.set('active', String(options.active));
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    if (options.offset !== undefined) params.set('offset', String(options.offset));
+    const query = params.toString() ? `?${params.toString()}` : '';
+    const response = await fetch(`${this.apiUrl}/collections${query}`, {
+      headers: this.authHeaders(),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to list collections');
+    }
+
+    return response.json() as Promise<{ collections: CollectionInfo[]; limit: number; offset: number }>;
+  }
+
+  async getCollection(id: string): Promise<CollectionInfo> {
+    const response = await fetch(`${this.apiUrl}/collections/${encodeURIComponent(id)}`, {
+      headers: this.authHeaders(),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to get collection');
+    }
+
+    return response.json() as Promise<CollectionInfo>;
+  }
+
+  async patchCollection(id: string, input: PatchCollectionInput): Promise<CollectionInfo> {
+    const response = await fetch(`${this.apiUrl}/collections/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: this.jsonHeaders(),
+      body: JSON.stringify(input),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to update collection');
+    }
+
+    return response.json() as Promise<CollectionInfo>;
+  }
+
+  async deleteCollection(id: string): Promise<{ ok: true; id: string }> {
+    const response = await fetch(`${this.apiUrl}/collections/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: this.authHeaders(),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to delete collection');
+    }
+
+    return response.json() as Promise<{ ok: true; id: string }>;
   }
 
   async me(): Promise<MeResult> {
