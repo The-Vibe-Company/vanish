@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import type { Env, Site, SiteFile } from '../types.js';
 import { isExpired } from './expiry.js';
 import { guessContentType } from './content-type.js';
+import { recordSiteVisit } from './visits.js';
 import { normalizeSitePath } from './site-path.js';
 import { hasProductEvent, logProductEvent, productEventsEnabled } from './events.js';
 import {
@@ -73,7 +74,9 @@ export async function serveSite(
 
   c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));
 
-  return new Response(object.body, { headers });
+  const response = new Response(object.body, { headers });
+  recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, response, site, c.get('user')?.id);
+  return response;
 }
 
 export async function deleteSiteObjectsAndMarkDeleted(env: Env, id: string): Promise<void> {

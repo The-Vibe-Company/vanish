@@ -206,6 +206,30 @@ vanish sites extend quiet-river-42 --days 90 --json
 vanish sites rm quiet-river-42 --json
 ```
 
+### Site visits
+
+```bash
+vanish sites visits pr-42
+vanish sites visits <site-id> --days 14 --json
+```
+
+Owners can see approximate counts of successful top-level HTML requests from
+the CLI or `GET /sites/:id/visits?days=30`. The report counts visits by UTC day
+and device class (mobile, tablet, desktop, other). It defaults to 30 days and
+caps the daily counts at 7 days on Free and 400 days on Pro, including today.
+Days with no visits are omitted from the JSON `byDay` array. The first and last
+timestamps cover the lifetime of the site. The `GET /sites` list includes a
+`visits` summary with a total for the tier's full window and the last visit time.
+Anonymous sites have no visit reporting.
+
+Each qualifying request can count again when someone reloads. Cached opens
+may be missed, device classes are inferred, and obvious bots, embedded frames,
+raw showcase requests, checks with `X-Vanish-Probe: 1`, and requests carrying
+the owner's API key are excluded. Visit statistics store only aggregate counts
+and first/last timestamps, with no cookies, IP addresses, user agents, or
+referrers. Cleanup removes daily aggregates older than 400 days and all visit
+data for deleted sites.
+
 ### Site settings API
 
 Sites support an optional `settings` object that survives site replacements (keyed by site ID) and is returned on site JSON responses (`GET /sites/:id`, `GET /sites`, `PATCH /sites/:id`, `GET /sites/channels/:channel`, `GET /sites/:id/files`, `POST /sites`, `POST /sites/:id/publish`, and `POST /sites/:id/replacements/:draftId/publish`):

@@ -66,7 +66,7 @@ class CleanupDB {
   }
 
   async batch(statements: CleanupStatement[]): Promise<Array<{ meta: { changes: number } }>> {
-    this.claimQueries = statements.map(statement => normalizeSql(statement.sql));
+    this.claimQueries.push(...statements.map(statement => normalizeSql(statement.sql)));
     const results = [];
     for (const statement of statements) {
       results.push(await statement.run());
@@ -130,7 +130,9 @@ class CleanupStatement {
     if (sql.startsWith('DELETE FROM auth_sessions') ||
         sql.startsWith('DELETE FROM idempotency_keys') ||
         sql.startsWith('DELETE FROM rate_limits') ||
-        sql.startsWith('DELETE FROM access_codes')) {
+        sql.startsWith('DELETE FROM access_codes') ||
+        sql.startsWith('DELETE FROM site_visits') ||
+        sql.startsWith('DELETE FROM site_visit_marks')) {
       return { meta: { changes: 0 } };
     }
     throw new Error(`Unhandled cleanup run query: ${sql}`);
