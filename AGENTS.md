@@ -12,8 +12,8 @@ metadata in D1. Routes and the scheduled cleanup handler are wired in
 ```bash
 npm ci
 npm run db:migrate --workspace=@vanish/worker
-npm run dev:worker                    # Wrangler, port 8787
-npm run dev:cli -- --help             # run the TypeScript CLI from this checkout
+npm run dev:worker -- -- --var BASE_URL:http://127.0.0.1:8787
+npm run dev:cli -- -- --help
 npm run typecheck
 npm test
 npm run build
@@ -78,7 +78,7 @@ Use the Vanish skill that matches the requested public handoff:
 - `vanish-upload-files` for single files or bundles.
 - `vanish-connect-upgrade` for account, key, quota and plan questions.
 
-Use the publish skill's privacy gate before uploading. Keep localhost QA,
+Use the matching skill's privacy gate before uploading. Keep localhost QA,
 local-only and private requests local. For agent workflows, use
 `--json --no-clipboard` for machine-readable results, `site --dry-run` to
 check the folder before publishing, and `--idempotency-key` for retry-prone

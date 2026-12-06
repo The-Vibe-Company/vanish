@@ -59,8 +59,8 @@ retention limit. The date is inclusive in UTC. Preflight the built folder
 and pass the privacy gate before publishing.
 
 ```bash
-vanish site ./demo --dry-run --json --no-clipboard
-vanish site ./demo --channel ao-orion --present mobile --until 2027-06-30 --json
+vanish site ./demo --root index.html --dry-run --json --no-clipboard
+vanish site ./demo --root index.html --channel ao-orion --present mobile --until 2027-06-30 --json
 ```
 
 Replace the example channel and date for the tender. Reuse the same channel

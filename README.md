@@ -49,9 +49,10 @@ The skills include a privacy gate. They should ask before publishing suspected s
 
 ## Publishing a product demo
 
-Build the static output into `./demo` with `index.html` at its root. Use an
-organization on Pro or Unlimited for a tender that needs to stay live beyond
-48 hours. Pick a stable channel for the tender, such as `ao-orion`.
+Build the static output into `./demo` with `index.html` at its root. The CLI
+requires `--root` on each publish. Use an organization on Pro or Unlimited
+for a tender that needs to stay live beyond 48 hours. Pick a stable channel
+for the tender, such as `ao-orion`.
 
 ### Set up the CI key
 
@@ -79,8 +80,8 @@ Preflight the folder and inspect any warnings, blocked files, or errors
 before sharing it.
 
 ```bash
-vanish site ./demo --dry-run --json
-vanish site ./demo --channel ao-orion --present mobile --until 2027-06-30 --json
+vanish site ./demo --root index.html --dry-run --json
+vanish site ./demo --root index.html --channel ao-orion --present mobile --until 2027-06-30 --json
 ```
 
 Use link access for a buyer-facing demo and set `--until` past the award
@@ -133,7 +134,7 @@ Share the password separately from the link.
 
 ```bash
 printf '%s' "$REVIEW_PASSWORD" |
-  vanish site ./review --channel ao-orion-review --password-stdin --json
+  vanish site ./review --root index.html --channel ao-orion-review --password-stdin --json
 ```
 
 The site gate returns HTTP 401 with `X-Vanish-Access: required` until the
@@ -148,7 +149,7 @@ two published site IDs into `DEMO_ID` and `ALT_DEMO_ID`. Use the collection
 URL returned by the second command to share both directions together.
 
 ```bash
-vanish site ./alternative --channel ao-orion-alt --present mobile --until 2027-06-30 --json
+vanish site ./alternative --root index.html --channel ao-orion-alt --present mobile --until 2027-06-30 --json
 vanish collection create "Orion directions" "$DEMO_ID" "$ALT_DEMO_ID" --label "Editorial" --label "Minimal" --json
 ```
 
