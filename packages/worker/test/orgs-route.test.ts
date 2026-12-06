@@ -679,7 +679,7 @@ describe('organizations', () => {
   }
 
   async function seedUserTier(id: string, tier: Tier) {
-    sqlite.prepare('UPDATE users SET tier = ? WHERE id = ?').run(tier, id);
+    sqlite.prepare('UPDATE orgs SET plan = ? WHERE id = ?').run(tier, `porg_${id}`);
   }
 
   async function seedKey(

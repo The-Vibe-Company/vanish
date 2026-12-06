@@ -106,7 +106,7 @@ describe('domain routes', () => {
   });
 
   it('rejects custom domains for non-Pro users', async () => {
-    sqlite.prepare(`UPDATE users SET tier = 'free' WHERE id = 'pro-user'`).run();
+    sqlite.prepare(`UPDATE orgs SET plan = 'free' WHERE id = 'porg_pro-user'`).run();
     const response = await call('https://vanish.sh/domains', {
       method: 'POST',
       headers: {

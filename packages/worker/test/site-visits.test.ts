@@ -284,7 +284,7 @@ describe('site visit reporting', () => {
       byDay: [{ day: '2026-11-30' }, { day: '2026-12-06' }],
     });
     expect(await (await report('?days=1')).json()).toMatchObject({ total: 1, daysRequested: 1, daysApplied: 1 });
-    sqlite.prepare("UPDATE users SET tier = 'pro' WHERE id = 'owner'").run();
+    sqlite.prepare("UPDATE orgs SET plan = 'pro' WHERE id = 'porg_owner'").run();
     expect(await (await report()).json()).toMatchObject({ total: 3, daysRequested: 30, daysApplied: 30 });
     expect(await (await report('?days=401')).json()).toMatchObject({ total: 4, daysRequested: 401, daysApplied: 400 });
   });
