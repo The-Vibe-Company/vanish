@@ -1,0 +1,455 @@
+import type {
+  Presentation,
+  SiteRewrite,
+  SiteSettings,
+  SiteSettingsRow,
+} from '../types.js';
+import { PRESENTATIONS } from '../types.js';
+import { normalizeSitePath } from './site-path.js';
+
+export const MAX_SITE_REWRITES = 50;
+const MAX_PATH_LENGTH = 256;
+
+const ALLOWED_SETTINGS_KEYS = new Set([
+  'presentation',
+  'cleanUrls',
+  'spaFallback',
+  'rewrites',
+  'notFoundPath',
+  'keepUntil',
+]);
+
+const ALLOWED_REWRITE_KEYS = new Set(['source', 'destination']);
+const PRESENTATION_SET = new Set<string>(PRESENTATIONS);
+
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_UTC_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/;
+
+export const DEFAULT_SITE_SETTINGS: Readonly<SiteSettings> = Object.freeze({
+  presentation: 'none',
+  cleanUrls: true,
+  spaFallback: false,
+  rewrites: [],
+  notFoundPath: null,
+  keepUntil: null,
+});
+
+export interface SiteSettingsInput {
+  presentation?: Presentation;
+  cleanUrls?: boolean;
+  spaFallback?: boolean;
+  rewrites?: SiteRewrite[];
+  notFoundPath?: string | null;
+  keepUntil?: string | null;
+}
+
+export type SiteSettingsErrorCode =
+  | 'invalid_settings'
+  | 'unknown_settings_key'
+  | 'invalid_presentation'
+  | 'invalid_clean_urls'
+  | 'invalid_spa_fallback'
+  | 'invalid_rewrites'
+  | 'invalid_not_found_path'
+  | 'invalid_keep_until';
+
+export type ValidateSettingsResult =
+  | { ok: true; value: SiteSettingsInput }
+  | { ok: false; code: SiteSettingsErrorCode; error: string };
+
+export function defaultSiteSettings(): SiteSettings {
+  return {
+    presentation: DEFAULT_SITE_SETTINGS.presentation,
+    cleanUrls: DEFAULT_SITE_SETTINGS.cleanUrls,
+    spaFallback: DEFAULT_SITE_SETTINGS.spaFallback,
+    rewrites: [],
+    notFoundPath: DEFAULT_SITE_SETTINGS.notFoundPath,
+    keepUntil: DEFAULT_SITE_SETTINGS.keepUntil,
+  };
+}
+
+export function mergeSiteSettings(base: SiteSettings, patch: SiteSettingsInput): SiteSettings {
+  return {
+    presentation: patch.presentation !== undefined ? patch.presentation : base.presentation,
+    cleanUrls: patch.cleanUrls !== undefined ? patch.cleanUrls : base.cleanUrls,
+    spaFallback: patch.spaFallback !== undefined ? patch.spaFallback : base.spaFallback,
+    rewrites: patch.rewrites !== undefined ? patch.rewrites.map(rule => ({ ...rule })) : base.rewrites.map(rule => ({ ...rule })),
+    notFoundPath: patch.notFoundPath !== undefined ? patch.notFoundPath : base.notFoundPath,
+    keepUntil: patch.keepUntil !== undefined ? patch.keepUntil : base.keepUntil,
+  };
+}
+
+export function hasSettingsPatch(patch: SiteSettingsInput): boolean {
+  return (
+    patch.presentation !== undefined ||
+    patch.cleanUrls !== undefined ||
+    patch.spaFallback !== undefined ||
+    patch.rewrites !== undefined ||
+    patch.notFoundPath !== undefined ||
+    patch.keepUntil !== undefined
+  );
+}
+
+export function validateSettingsInput(input: unknown): ValidateSettingsResult {
+  if (!isPlainObject(input)) {
+    return {
+      ok: false,
+      code: 'invalid_settings',
+      error: 'settings must be a JSON object',
+    };
+  }
+
+  for (const key of Object.keys(input)) {
+    if (!ALLOWED_SETTINGS_KEYS.has(key)) {
+      return {
+        ok: false,
+        code: 'unknown_settings_key',
+        error: `Unknown settings key: "${key}"`,
+      };
+    }
+  }
+
+  const value: SiteSettingsInput = {};
+
+  if (input.presentation !== undefined) {
+    if (typeof input.presentation !== 'string' || !PRESENTATION_SET.has(input.presentation)) {
+      return {
+        ok: false,
+        code: 'invalid_presentation',
+        error: `presentation must be one of: ${PRESENTATIONS.join(', ')}`,
+      };
+    }
+    value.presentation = input.presentation as Presentation;
+  }
+
+  if (input.cleanUrls !== undefined) {
+    if (typeof input.cleanUrls !== 'boolean') {
+      return {
+        ok: false,
+        code: 'invalid_clean_urls',
+        error: 'cleanUrls must be a boolean',
+      };
+    }
+    value.cleanUrls = input.cleanUrls;
+  }
+
+  if (input.spaFallback !== undefined) {
+    if (typeof input.spaFallback !== 'boolean') {
+      return {
+        ok: false,
+        code: 'invalid_spa_fallback',
+        error: 'spaFallback must be a boolean',
+      };
+    }
+    value.spaFallback = input.spaFallback;
+  }
+
+  if (input.rewrites !== undefined) {
+    if (!Array.isArray(input.rewrites)) {
+      return {
+        ok: false,
+        code: 'invalid_rewrites',
+        error: 'rewrites must be an array of { source, destination } objects',
+      };
+    }
+    if (input.rewrites.length > MAX_SITE_REWRITES) {
+      return {
+        ok: false,
+        code: 'invalid_rewrites',
+        error: `rewrites cannot contain more than ${MAX_SITE_REWRITES} rules`,
+      };
+    }
+
+    const rewrites: SiteRewrite[] = [];
+    for (const item of input.rewrites) {
+      if (!isPlainObject(item)) {
+        return {
+          ok: false,
+          code: 'invalid_rewrites',
+          error: 'Each rewrite must be an object with source and destination',
+        };
+      }
+      for (const key of Object.keys(item)) {
+        if (!ALLOWED_REWRITE_KEYS.has(key)) {
+          return {
+            ok: false,
+            code: 'invalid_rewrites',
+            error: `Unknown rewrite key: "${key}"`,
+          };
+        }
+      }
+      if (!isValidRewriteSource(item.source)) {
+        return {
+          ok: false,
+          code: 'invalid_rewrites',
+          error: 'Each rewrite source must be a site-relative path starting with "/"',
+        };
+      }
+      if (!isValidRewriteDestination(item.destination)) {
+        return {
+          ok: false,
+          code: 'invalid_rewrites',
+          error: 'Each rewrite destination must be a site-relative path starting with "/"',
+        };
+      }
+      rewrites.push({ source: item.source, destination: item.destination });
+    }
+    value.rewrites = rewrites;
+  }
+
+  if (input.notFoundPath !== undefined) {
+    if (input.notFoundPath === null) {
+      value.notFoundPath = null;
+    } else if (typeof input.notFoundPath === 'string' && input.notFoundPath.length <= MAX_PATH_LENGTH) {
+      const normalized = normalizeSitePath(input.notFoundPath);
+      if (!normalized || isReservedVanishPath(normalized)) {
+        return {
+          ok: false,
+          code: 'invalid_not_found_path',
+          error: 'notFoundPath must be null or a relative file path inside the site folder',
+        };
+      }
+      value.notFoundPath = normalized;
+    } else {
+      return {
+        ok: false,
+        code: 'invalid_not_found_path',
+        error: 'notFoundPath must be null or a relative file path inside the site folder',
+      };
+    }
+  }
+
+  if (input.keepUntil !== undefined) {
+    if (input.keepUntil === null) {
+      value.keepUntil = null;
+    } else if (typeof input.keepUntil === 'string' && isValidIsoDateOrUtcTimestamp(input.keepUntil)) {
+      value.keepUntil = input.keepUntil;
+    } else {
+      return {
+        ok: false,
+        code: 'invalid_keep_until',
+        error: 'keepUntil must be null or an ISO-8601 date (YYYY-MM-DD) or UTC timestamp',
+      };
+    }
+  }
+
+  return { ok: true, value };
+}
+
+export function rowToSiteSettings(row: SiteSettingsRow | null | undefined): SiteSettings {
+  if (!row) {
+    return defaultSiteSettings();
+  }
+
+  return {
+    presentation: PRESENTATION_SET.has(row.presentation) ? row.presentation : DEFAULT_SITE_SETTINGS.presentation,
+    cleanUrls: row.clean_urls !== 0,
+    spaFallback: row.spa_fallback === 1,
+    rewrites: parseRewritesJson(row.rewrites_json),
+    notFoundPath: row.not_found_path ?? null,
+    keepUntil: row.keep_until ?? null,
+  };
+}
+
+export async function getSiteSettings(db: D1Database, siteId: string): Promise<SiteSettings> {
+  const row = await db.prepare(`
+    SELECT site_id, presentation, clean_urls, spa_fallback, rewrites_json, not_found_path, keep_until, updated_at
+    FROM site_settings
+    WHERE site_id = ?
+  `).bind(siteId).first<SiteSettingsRow>();
+
+  return rowToSiteSettings(row);
+}
+
+export async function getSiteSettingsMap(
+  db: D1Database,
+  siteIds: string[],
+): Promise<Map<string, SiteSettings>> {
+  const map = new Map<string, SiteSettings>();
+  if (siteIds.length === 0) {
+    return map;
+  }
+
+  const uniqueIds = Array.from(new Set(siteIds));
+  for (let offset = 0; offset < uniqueIds.length; offset += 100) {
+    const chunk = uniqueIds.slice(offset, offset + 100);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = await db.prepare(`
+      SELECT site_id, presentation, clean_urls, spa_fallback, rewrites_json, not_found_path, keep_until, updated_at
+      FROM site_settings
+      WHERE site_id IN (${placeholders})
+    `).bind(...chunk).all<SiteSettingsRow>();
+
+    for (const row of rows.results || []) {
+      map.set(row.site_id, rowToSiteSettings(row));
+    }
+  }
+
+  return map;
+}
+
+export function buildUpsertSiteSettingsStatement(
+  db: D1Database,
+  siteId: string,
+  patch: SiteSettingsInput,
+): D1PreparedStatement {
+  const hasPresentation = patch.presentation !== undefined ? 1 : 0;
+  const hasCleanUrls = patch.cleanUrls !== undefined ? 1 : 0;
+  const hasSpaFallback = patch.spaFallback !== undefined ? 1 : 0;
+  const hasRewrites = patch.rewrites !== undefined ? 1 : 0;
+  const hasNotFoundPath = patch.notFoundPath !== undefined ? 1 : 0;
+  const hasKeepUntil = patch.keepUntil !== undefined ? 1 : 0;
+
+  const presentation = patch.presentation ?? DEFAULT_SITE_SETTINGS.presentation;
+  const cleanUrls = (patch.cleanUrls ?? DEFAULT_SITE_SETTINGS.cleanUrls) ? 1 : 0;
+  const spaFallback = (patch.spaFallback ?? DEFAULT_SITE_SETTINGS.spaFallback) ? 1 : 0;
+  const rewritesJson = patch.rewrites && patch.rewrites.length > 0
+    ? JSON.stringify(patch.rewrites)
+    : null;
+  const notFoundPath = patch.notFoundPath ?? null;
+  const keepUntil = patch.keepUntil ?? null;
+
+  return db.prepare(`
+    INSERT INTO site_settings (
+      site_id, presentation, clean_urls, spa_fallback, rewrites_json, not_found_path, keep_until, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    ON CONFLICT(site_id) DO UPDATE SET
+      presentation = CASE WHEN ? = 1 THEN excluded.presentation ELSE site_settings.presentation END,
+      clean_urls = CASE WHEN ? = 1 THEN excluded.clean_urls ELSE site_settings.clean_urls END,
+      spa_fallback = CASE WHEN ? = 1 THEN excluded.spa_fallback ELSE site_settings.spa_fallback END,
+      rewrites_json = CASE WHEN ? = 1 THEN excluded.rewrites_json ELSE site_settings.rewrites_json END,
+      not_found_path = CASE WHEN ? = 1 THEN excluded.not_found_path ELSE site_settings.not_found_path END,
+      keep_until = CASE WHEN ? = 1 THEN excluded.keep_until ELSE site_settings.keep_until END,
+      updated_at = datetime('now')
+  `).bind(
+    siteId,
+    presentation,
+    cleanUrls,
+    spaFallback,
+    rewritesJson,
+    notFoundPath,
+    keepUntil,
+    hasPresentation,
+    hasCleanUrls,
+    hasSpaFallback,
+    hasRewrites,
+    hasNotFoundPath,
+    hasKeepUntil,
+  );
+}
+
+export async function upsertSiteSettings(
+  db: D1Database,
+  siteId: string,
+  patch: SiteSettingsInput,
+): Promise<SiteSettings> {
+  if (!hasSettingsPatch(patch)) {
+    return getSiteSettings(db, siteId);
+  }
+
+  await buildUpsertSiteSettingsStatement(db, siteId, patch).run();
+  return getSiteSettings(db, siteId);
+}
+
+function parseRewritesJson(raw: string | null): SiteRewrite[] {
+  if (!raw) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const rewrites: SiteRewrite[] = [];
+    for (const item of parsed) {
+      if (
+        isPlainObject(item) &&
+        typeof item.source === 'string' &&
+        typeof item.destination === 'string'
+      ) {
+        rewrites.push({ source: item.source, destination: item.destination });
+      }
+    }
+    return rewrites;
+  } catch {
+    return [];
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isReservedVanishPath(relativePath: string): boolean {
+  return relativePath === '.vanish' || relativePath.startsWith('.vanish/');
+}
+
+function isValidRewriteSource(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_PATH_LENGTH) {
+    return false;
+  }
+  if (!value.startsWith('/') || /[\x00-\x1F\x7F\s\\?#]/.test(value) || value.includes('//')) {
+    return false;
+  }
+  if (value === '/.vanish' || value.startsWith('/.vanish/')) {
+    return false;
+  }
+  const segments = value.slice(1).split('/');
+  return !segments.some(segment => segment === '.' || segment === '..');
+}
+
+function isValidRewriteDestination(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_PATH_LENGTH) {
+    return false;
+  }
+  if (!value.startsWith('/') || /[\x00-\x1F\x7F\s\\?#]/.test(value) || value.includes('//')) {
+    return false;
+  }
+  if (value === '/') {
+    return true;
+  }
+  const rel = value.slice(1);
+  const normalized = normalizeSitePath(rel);
+  return normalized !== null && normalized === rel && !isReservedVanishPath(normalized);
+}
+
+function isValidIsoDateOrUtcTimestamp(value: string): boolean {
+  const dateMatch = ISO_DATE_RE.exec(value);
+  if (dateMatch) {
+    const year = Number(dateMatch[1]);
+    const month = Number(dateMatch[2]);
+    const day = Number(dateMatch[3]);
+    const dt = new Date(Date.UTC(year, month - 1, day));
+    return (
+      dt.getUTCFullYear() === year &&
+      dt.getUTCMonth() === month - 1 &&
+      dt.getUTCDate() === day
+    );
+  }
+
+  const dtMatch = ISO_UTC_DATETIME_RE.exec(value);
+  if (dtMatch) {
+    const year = Number(dtMatch[1]);
+    const month = Number(dtMatch[2]);
+    const day = Number(dtMatch[3]);
+    const hour = Number(dtMatch[4]);
+    const minute = Number(dtMatch[5]);
+    const second = Number(dtMatch[6]);
+    const ms = dtMatch[7] ? Number(dtMatch[7].padEnd(3, '0')) : 0;
+    const dt = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
+    return (
+      dt.getUTCFullYear() === year &&
+      dt.getUTCMonth() === month - 1 &&
+      dt.getUTCDate() === day &&
+      dt.getUTCHours() === hour &&
+      dt.getUTCMinutes() === minute &&
+      dt.getUTCSeconds() === second
+    );
+  }
+
+  return false;
+}

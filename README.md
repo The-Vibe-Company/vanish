@@ -206,6 +206,40 @@ vanish sites extend quiet-river-42 --days 90 --json
 vanish sites rm quiet-river-42 --json
 ```
 
+### Site settings API
+
+Sites support an optional `settings` object that survives site replacements (keyed by site ID) and is returned on site JSON responses (`GET /sites/:id`, `GET /sites`, `PATCH /sites/:id`, `GET /sites/channels/:channel`, `GET /sites/:id/files`, `POST /sites`, `POST /sites/:id/publish`, and `POST /sites/:id/replacements/:draftId/publish`):
+
+```json
+{
+  "presentation": "none",
+  "cleanUrls": true,
+  "spaFallback": false,
+  "rewrites": [],
+  "notFoundPath": null,
+  "keepUntil": null
+}
+```
+
+- `presentation`: `"none"` | `"mobile"` | `"tablet"` | `"desktop"` (default `"none"`)
+- `cleanUrls`: boolean (default `true`)
+- `spaFallback`: boolean (default `false`)
+- `rewrites`: array of `{ "source": "/...", "destination": "/..." }` rules (up to 50, default `[]`)
+- `notFoundPath`: relative site file path (e.g. `"404.html"`) or `null` (default `null`)
+- `keepUntil`: ISO-8601 date (`YYYY-MM-DD`) or UTC timestamp, or `null` (default `null`)
+
+`POST /sites`, `POST /sites/:id/publish`, and `POST /sites/:id/replacements/:draftId/publish` accept an optional `settings` object. Authenticated owners can update settings directly with `PATCH /sites/:id/settings`:
+
+```bash
+curl -X PATCH https://vanish.sh/sites/<id-or-slug>/settings \
+  -H "Authorization: Bearer $VANISH_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"presentation":"mobile","spaFallback":true}'
+# {"siteId":"<id>","settings":{"presentation":"mobile","cleanUrls":true,"spaFallback":true,"rewrites":[],"notFoundPath":null,"keepUntil":null}}
+```
+
+Unknown keys or invalid values are rejected with HTTP `400` and a stable error `code` (`unknown_settings_key`, `invalid_settings`, `invalid_presentation`, `invalid_clean_urls`, `invalid_spa_fallback`, `invalid_rewrites`, `invalid_not_found_path`, `invalid_keep_until`). Sites without a settings row return the defaults above.
+
 ## File Uploads
 
 ```bash

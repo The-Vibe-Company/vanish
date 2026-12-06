@@ -75,6 +75,54 @@ export interface SiteFile {
   created_at: string;
 }
 
+export const PRESENTATIONS = ['none', 'mobile', 'tablet', 'desktop'] as const;
+export type Presentation = (typeof PRESENTATIONS)[number];
+
+export interface SiteRewrite {
+  source: string;
+  destination: string;
+}
+
+export interface SiteSettings {
+  presentation: Presentation;
+  cleanUrls: boolean;
+  spaFallback: boolean;
+  rewrites: SiteRewrite[];
+  notFoundPath: string | null;
+  keepUntil: string | null;
+}
+
+export interface SiteSettingsRow {
+  site_id: string;
+  presentation: Presentation;
+  clean_urls: number;
+  spa_fallback: number;
+  rewrites_json: string | null;
+  not_found_path: string | null;
+  keep_until: string | null;
+  updated_at: string;
+}
+
+export interface SiteVersion {
+  id: string;
+  site_id: string;
+  number: number;
+  root_path: string;
+  size_bytes: number;
+  file_count: number;
+  created_at: string;
+  created_by: string | null;
+  label: string | null;
+}
+
+export interface SiteVersionFile {
+  version_id: string;
+  path: string;
+  r2_key: string;
+  size_bytes: number;
+  content_type: string | null;
+}
+
 export type CustomDomainStatus =
   | 'pending_dns'
   | 'pending_tls'
@@ -162,6 +210,9 @@ export const TIER_LIMITS = {
     rateLimit: 10, // per hour
     imageOnly: true,
     customTtl: false,
+    presentation: false,
+    versionsKept: 0,
+    visitStats: false,
   },
   free: {
     maxFileSize: 50 * 1024 * 1024, // 50 MB
@@ -172,6 +223,9 @@ export const TIER_LIMITS = {
     rateLimit: 50,
     imageOnly: false,
     customTtl: false,
+    presentation: true,
+    versionsKept: 3,
+    visitStats: false,
   },
   pro: {
     maxFileSize: 1024 * 1024 * 1024, // 1 GB
@@ -183,6 +237,9 @@ export const TIER_LIMITS = {
     rateLimit: 500,
     imageOnly: false,
     customTtl: true,
+    presentation: true,
+    versionsKept: 20,
+    visitStats: true,
   },
 } as const;
 
