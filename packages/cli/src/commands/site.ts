@@ -8,7 +8,7 @@ import { Spinner, formatBytes } from '../lib/progress.js';
 import { describeAccessMode } from '../lib/access-options.js';
 import { fail, failWithUnknownError } from '../lib/output.js';
 import { isPasswordGate, unlockSiteForVerification } from '../lib/site-access-session.js';
-import { effectiveSiteRouting, resolveSiteConfig, SITE_CONFIG_PATH } from '../lib/site-config.js';
+import { effectiveSiteRouting, isSiteConfigPath, resolveSiteConfig } from '../lib/site-config.js';
 import type { SiteRoutingConfig } from '../lib/site-config.js';
 
 const ANONYMOUS_SITE_MAX_BYTES = 300 * 1024 * 1024;
@@ -81,17 +81,17 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
   }
   let routing: ReturnType<typeof resolveSiteConfig>;
   try {
-    routing = resolveSiteConfig(folderPath, new Set(inspection.files.map(file => file.sitePath)), options);
+    routing = resolveSiteConfig(folderPath, new Set(inspection.files.map(file => file.sitePath)), options, rootPath);
   } catch (err) {
     fail(err instanceof Error ? err.message : 'Invalid site routing configuration', options, 'invalid_site_config');
   }
   if (routing.imported.length) {
     process.stderr.write(`Imported from vercel.json: ${routing.imported.join(', ')}.\n`);
   }
-  inspection.files = inspection.files.filter(file => file.sitePath !== SITE_CONFIG_PATH);
+  inspection.files = inspection.files.filter(file => !isSiteConfigPath(file.sitePath));
   const files = inspection.files;
 
-  if (rootPath === SITE_CONFIG_PATH || (!files.some(file => file.sitePath === rootPath) && !options.dryRun)) {
+  if (isSiteConfigPath(rootPath) || (!files.some(file => file.sitePath === rootPath) && !options.dryRun)) {
     fail(`Error: Root file is not included in site files: ${rootPath}`, options, 'root_not_included');
   }
 

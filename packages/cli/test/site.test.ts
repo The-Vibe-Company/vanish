@@ -196,7 +196,9 @@ describe('siteCommand', () => {
       rewrites: [{ source: '/project/:name', destination: '/index.html' }],
       notFoundPath: 'errors/missing.html',
     });
-    expect(result.files.map((file: { path: string }) => file.path)).not.toContain('vanish.json');
+    const paths = result.files.map((file: { path: string }) => file.path);
+    expect(paths).not.toContain('vanish.json');
+    expect(paths).not.toContain('vercel.json');
   });
 
   it('reports Vercel imports to stderr and sends their routing settings to publish', async () => {
@@ -216,6 +218,36 @@ describe('siteCommand', () => {
       },
     });
     expect(JSON.parse(String(logSpy.mock.calls[0][0])).id).toBe('site123');
+    expect(mocks.client.uploadSiteFile).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['/(.*)', '/:path*', '/(.*)/', '/:path*/', '/*'])('imports the Vercel catch-all %s as SPA fallback', async source => {
+    writeFileSync(join(dir, 'vercel.json'), JSON.stringify({
+      rewrites: [{ source, destination: '/index.html' }],
+    }));
+
+    await siteCommand(dir, { root: 'index.html', json: true });
+
+    expect(mocks.client.publishSite).toHaveBeenCalledWith('site123', 'vnst_token', {
+      access: undefined,
+      settings: { rewrites: [], spaFallback: true },
+    });
+    expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('Imported from vercel.json: SPA fallback'));
+  });
+
+  it('rejects an unsupported Vercel regex before creating a draft', async () => {
+    writeFileSync(join(dir, 'vercel.json'), JSON.stringify({
+      rewrites: [{ source: '/((?!api).*)', destination: '/index.html' }],
+    }));
+
+    await expect(siteCommand(dir, { root: 'index.html', json: true })).rejects.toThrow('exit 1');
+
+    expect(mocks.client.createSite).not.toHaveBeenCalled();
+    expect(mocks.client.uploadSiteFile).not.toHaveBeenCalled();
+    expect(JSON.parse(String(logSpy.mock.calls[0][0]))).toMatchObject({
+      code: 'invalid_site_config',
+      message: expect.stringMatching(/Unsupported rewrite source "\/\(\(\?!api\)\.\*\)".*vanish\.json/),
+    });
   });
 
   it('fails preflight before creating a draft when vanish.json is malformed', async () => {

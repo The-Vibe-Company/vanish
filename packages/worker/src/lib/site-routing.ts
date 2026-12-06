@@ -1,7 +1,7 @@
 import type { Site, SiteFile, SiteRewrite, SiteSettings } from '../types.js';
 import { normalizeSitePath } from './site-path.js';
 
-const ROUTING_CONFIG_PATH = 'vanish.json';
+const ROUTING_CONFIG_PATHS = new Set(['vanish.json', 'vercel.json']);
 const PARAMETER = /^:[A-Za-z_]\w*$/;
 
 export function decodeRoutingPath(pathname: string): { path: string; trailingSlash: boolean } | null {
@@ -12,7 +12,7 @@ export function decodeRoutingPath(pathname: string): { path: string; trailingSla
   const trailingSlash = decoded.endsWith('/');
   const rawPath = decoded.slice(1, trailingSlash ? -1 : undefined);
   const path = normalizeSitePath(rawPath);
-  return path && path === rawPath && path !== ROUTING_CONFIG_PATH ? { path, trailingSlash } : null;
+  return path && path === rawPath && !ROUTING_CONFIG_PATHS.has(path) ? { path, trailingSlash } : null;
 }
 
 export function decodeSiteUrlPath(value: string): string | null {
@@ -25,11 +25,11 @@ export function decodeSiteUrlPath(value: string): string | null {
 
 export function normalizeSiteRootPath(input: string): string | null {
   const path = normalizeSitePath(input);
-  return path === ROUTING_CONFIG_PATH ? null : path;
+  return path && !ROUTING_CONFIG_PATHS.has(path) ? path : null;
 }
 
 export async function findSiteFile(db: D1Database, siteId: string, path: string): Promise<SiteFile | null> {
-  if (path === ROUTING_CONFIG_PATH) return null;
+  if (ROUTING_CONFIG_PATHS.has(path)) return null;
 
   return db.prepare(`
     SELECT site_id, path, content_type, size_bytes, r2_key, created_at
@@ -43,7 +43,7 @@ export async function resolveSiteRoute(
   site: Site,
   request: { path: string; trailingSlash: boolean },
   settings: SiteSettings,
-): Promise<{ file: SiteFile } | { redirect: true } | null> {
+): Promise<{ file: SiteFile; fallback?: true } | { redirect: true } | null> {
   const { path, trailingSlash } = request;
   const pathname = path ? `/${path}${trailingSlash ? '/' : ''}` : '/';
   const rewrite = settings.rewrites.find(rule => matchesRewrite(rule.source, pathname));
@@ -64,7 +64,7 @@ export async function resolveSiteRoute(
 
   if (settings.spaFallback) {
     const file = await findSiteFile(db, site.id, site.root_path);
-    if (file) return { file };
+    if (file) return { file, fallback: true };
   }
 
   return null;
@@ -116,7 +116,8 @@ export async function missingRewriteDestination(
   rewrites: SiteRewrite[],
 ): Promise<string | undefined> {
   const paths = [...new Set(rewrites.map(rule => rewriteDestination(rule, site.root_path)))];
-  if (paths.includes(ROUTING_CONFIG_PATH)) return ROUTING_CONFIG_PATH;
+  const configPath = paths.find(path => ROUTING_CONFIG_PATHS.has(path));
+  if (configPath) return configPath;
 
   // Keep each query below D1's limit of 100 bound parameters.
   for (let offset = 0; offset < paths.length; offset += 99) {

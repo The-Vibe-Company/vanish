@@ -8,7 +8,7 @@ import type {
 } from '../types.js';
 import { PRESENTATIONS, TIER_LIMITS } from '../types.js';
 import { normalizeSitePath } from './site-path.js';
-import { isSupportedRewriteSource, missingRewriteDestination } from './site-routing.js';
+import { findSiteFile, isSupportedRewriteSource, missingRewriteDestination, normalizeSiteRootPath } from './site-routing.js';
 
 export const MAX_SITE_REWRITES = 100;
 const MAX_PATH_LENGTH = 256;
@@ -208,12 +208,21 @@ export function validateSettingsInput(
           };
         }
       }
+      if (typeof item.source === 'string' && item.source.length <= MAX_PATH_LENGTH &&
+        item.source.startsWith('/') && !isSupportedRewriteSource(item.source)) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'invalid_rewrites',
+          error: `Unsupported rewrite source "${item.source}". Use literal paths, :param segments, or a trailing * wildcard.`,
+        };
+      }
       if (!isValidRewriteSource(item.source)) {
         return {
           ok: false,
           status: 400,
           code: 'invalid_rewrites',
-          error: 'Each rewrite source must be a site-relative path starting with "/"',
+          error: 'Each rewrite source must be a site-relative path starting with "/" and contain no query, fragment, or traversal segments',
         };
       }
       if (!isValidRewriteDestination(item.destination)) {
@@ -233,7 +242,7 @@ export function validateSettingsInput(
     if (input.notFoundPath === null) {
       value.notFoundPath = null;
     } else if (typeof input.notFoundPath === 'string' && input.notFoundPath.length <= MAX_PATH_LENGTH) {
-      const normalized = normalizeSitePath(input.notFoundPath);
+      const normalized = normalizeSiteRootPath(input.notFoundPath);
       if (!normalized || isReservedVanishPath(normalized)) {
         return {
           ok: false,
@@ -371,6 +380,11 @@ export async function getSiteSettingsMap(
   return map;
 }
 
+/**
+ * The canonical site_settings writer. All writers, including callers building
+ * a larger D1 batch, must use this helper so an unrelated write preserves the
+ * routing activation marker and plain rewrite arrays are encoded correctly.
+ */
 export function buildUpsertSiteSettingsStatement(
   db: D1Database,
   siteId: string,
@@ -427,7 +441,7 @@ export function buildUpsertSiteSettingsStatement(
 const REWRITES_CHANGED = 'vanish_rewrites_changed';
 
 export function isSiteRewriteConflict(error: unknown): boolean {
-  return error instanceof Error && error.message.includes(REWRITES_CHANGED);
+  return error instanceof Error && error.message.includes('JSON path') && error.message.includes(REWRITES_CHANGED);
 }
 
 export async function prepareSiteRoutingPublish(
@@ -435,22 +449,31 @@ export async function prepareSiteRoutingPublish(
   site: Site,
   settingsSiteId: string,
   patch: SiteSettingsInput,
-): Promise<{ ok: false; missing: string } | { ok: true; statements: D1PreparedStatement[] }> {
+): Promise<{ ok: false; code: 'invalid_rewrites' | 'invalid_not_found_path'; error: string } | { ok: true; statements: D1PreparedStatement[] }> {
   const replacesRewrites = patch.rewrites !== undefined;
-  const snapshot = replacesRewrites ? null : (await getSiteSettingsRow(db, settingsSiteId))?.rewrites_json ?? null;
-  const rewrites = patch.rewrites ?? parseRewritesJson(snapshot);
+  const replacesNotFound = patch.notFoundPath !== undefined;
+  const snapshot = replacesRewrites && replacesNotFound ? null : await getSiteSettingsRow(db, settingsSiteId);
+  const rewrites = patch.rewrites ?? parseRewritesJson(snapshot?.rewrites_json ?? null);
   const missing = await missingRewriteDestination(db, site, rewrites);
-  if (missing !== undefined) return { ok: false, missing };
+  if (missing !== undefined) {
+    return { ok: false, code: 'invalid_rewrites', error: `Rewrite destination not uploaded: ${missing}` };
+  }
+  const notFoundPath = replacesNotFound ? patch.notFoundPath : snapshot?.not_found_path;
+  if (notFoundPath && !(await findSiteFile(db, site.id, notFoundPath))) {
+    return { ok: false, code: 'invalid_not_found_path', error: `Custom 404 file not uploaded: ${notFoundPath}` };
+  }
 
   const statements = [];
-  if (!replacesRewrites) {
+  if (!replacesRewrites || !replacesNotFound) {
     // D1 rolls back the publish batch on a statement error. An invalid JSON
-    // path gives us a recognizable error if inherited rewrites changed after
-    // validation, without writing over the concurrent owner's update.
+    // path gives us a recognizable error if inherited routes changed after
+    // validation, without writing over a concurrent owner's update.
     statements.push(db.prepare(`
-      SELECT CASE WHEN (SELECT rewrites_json FROM site_settings WHERE site_id = ?) IS NOT ?
+      SELECT CASE WHEN ((SELECT rewrites_json FROM site_settings WHERE site_id = ?) IS NOT ? AND ? = 1)
+        OR ((SELECT not_found_path FROM site_settings WHERE site_id = ?) IS NOT ? AND ? = 1)
         THEN json_extract('{}', '${REWRITES_CHANGED}') END
-    `).bind(settingsSiteId, snapshot));
+    `).bind(settingsSiteId, snapshot?.rewrites_json ?? null, Number(!replacesRewrites),
+      settingsSiteId, snapshot?.not_found_path ?? null, Number(!replacesNotFound)));
   }
   statements.push(buildUpsertSiteSettingsStatement(db, settingsSiteId, patch, true));
   return { ok: true, statements };
@@ -519,7 +542,7 @@ function isValidRewriteSource(value: unknown): value is string {
   if (firstLower === '.vanish' || firstLower.startsWith('.vanish*')) {
     return false;
   }
-  return isSupportedRewriteSource(value) && !segments.some(segment => segment === '.' || segment === '..');
+  return !segments.some(segment => segment === '.' || segment === '..');
 }
 
 function isValidRewriteDestination(value: unknown): value is string {

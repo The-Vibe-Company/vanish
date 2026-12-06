@@ -762,7 +762,7 @@ sites.post('/sites/:id/publish', async (c) => {
 
   const routing = await prepareSiteRoutingPublish(c.env.DB, freshSite, site.id, settingsPatch ?? {});
   if (!routing.ok) {
-    return c.json(structuredError('invalid_rewrites', `Rewrite destination not uploaded: ${routing.missing}`, 400), 400);
+    return c.json(structuredError(routing.code, routing.error, 400), 400);
   }
 
   const preparedAccess = await preparePublishedSiteAccess(c.env, site.id, auth.userId ? auth.tier : null, payload.access);
@@ -784,7 +784,7 @@ sites.post('/sites/:id/publish', async (c) => {
     await c.env.DB.batch(publishStatements);
   } catch (error) {
     if (isSiteRewriteConflict(error)) {
-      return c.json(structuredError('site_rewrites_changed', 'Site rewrites changed during publish. Retry publish.', 409, { retryable: true }), 409);
+      return c.json(structuredError('site_rewrites_changed', 'Site routing changed during publish. Retry publish.', 409, { retryable: true }), 409);
     }
     throw error;
   }
@@ -885,7 +885,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
 
   const routing = await prepareSiteRoutingPublish(c.env.DB, freshDraft, target.id, settingsPatch ?? {});
   if (!routing.ok) {
-    return c.json(structuredError('invalid_rewrites', `Rewrite destination not uploaded: ${routing.missing}`, 400), 400);
+    return c.json(structuredError(routing.code, routing.error, 400), 400);
   }
 
   const preparedAccess = await preparePublishedSiteAccess(c.env, target.id, user.tier, payload.access);
@@ -940,7 +940,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     await c.env.DB.batch(replacementStatements);
   } catch (error) {
     if (isSiteRewriteConflict(error)) {
-      return c.json(structuredError('site_rewrites_changed', 'Site rewrites changed during publish. Retry publish.', 409, { retryable: true }), 409);
+      return c.json(structuredError('site_rewrites_changed', 'Site routing changed during publish. Retry publish.', 409, { retryable: true }), 409);
     }
     if (isNamespaceClaimConflict(error)) {
       return c.json({

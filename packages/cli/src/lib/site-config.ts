@@ -2,6 +2,11 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const SITE_CONFIG_PATH = 'vanish.json';
+const VERCEL_CONFIG_PATH = 'vercel.json';
+
+export function isSiteConfigPath(path: string): boolean {
+  return path === SITE_CONFIG_PATH || path === VERCEL_CONFIG_PATH;
+}
 
 export interface SiteRoutingConfig {
   cleanUrls: boolean;
@@ -21,22 +26,31 @@ export function resolveSiteConfig(
   folder: string,
   paths: ReadonlySet<string>,
   flags: { cleanUrls?: boolean; spa?: boolean; notFound?: string },
+  rootPath: string,
 ): { patch: Partial<SiteRoutingConfig>; imported: string[] } {
   const patch: Partial<SiteRoutingConfig> = {};
   const imported: string[] = [];
   const filename = paths.has(SITE_CONFIG_PATH) ? SITE_CONFIG_PATH
-    : paths.has('vercel.json') ? 'vercel.json' : undefined;
+    : paths.has(VERCEL_CONFIG_PATH) ? VERCEL_CONFIG_PATH : undefined;
 
   if (filename) {
     const config = readConfig(folder, filename);
-    const isVercel = filename === 'vercel.json';
+    const isVercel = filename === VERCEL_CONFIG_PATH;
     if (config.cleanUrls !== undefined) {
       patch.cleanUrls = readBoolean(config.cleanUrls, filename, 'cleanUrls');
       if (isVercel) imported.push(`cleanUrls=${patch.cleanUrls}`);
     }
     if (config.rewrites !== undefined) {
       patch.rewrites = readRewrites(config.rewrites, filename);
-      if (isVercel) imported.push(`${patch.rewrites.length} rewrites`);
+      if (isVercel) {
+        if (rootPath === 'index.html' && patch.rewrites.at(-1)?.source === '/*' &&
+          patch.rewrites.at(-1)?.destination === '/index.html') {
+          patch.rewrites.pop();
+          patch.spaFallback = true;
+          imported.push('SPA fallback');
+        }
+        imported.push(`${patch.rewrites.length} rewrites`);
+      }
     }
     if (!isVercel && config.spa !== undefined) {
       patch.spaFallback = readBoolean(config.spa, filename, 'spa');
@@ -92,18 +106,29 @@ function readRewrites(value: unknown, filename: string): SiteRoutingConfig['rewr
       throw new Error(`Each ${filename} rewrite must contain only source and destination`);
     }
 
-    // Vercel names suffix wildcards. Vanish uses an unnamed wildcard for
-    // rewrites to a fixed destination.
-    const source = filename === 'vercel.json' ? rule.source.replace(/\/:[A-Za-z_]\w*\*$/, '/*') : rule.source;
+    const source = filename === VERCEL_CONFIG_PATH ? importVercelSource(rule.source, rule.destination) : rule.source;
     return { source, destination: rule.destination };
   });
+}
+
+function importVercelSource(source: string, destination: string): string {
+  if (destination === '/index.html' && /^\/(?:\(\.\*\)|:[A-Za-z_]\w*\*|\*)\/?$/.test(source)) return '/*';
+
+  // Vercel names suffix wildcards. Vanish uses an unnamed suffix wildcard.
+  const translated = source.replace(/\/:[A-Za-z_]\w*\*$/, '/*');
+  const prefix = translated.endsWith('*') ? translated.slice(0, -1) : translated;
+  if (/[*+?(){}\[\]\\|^$]/.test(prefix) ||
+    prefix.split('/').some(segment => segment.includes(':') && !/^:[A-Za-z_]\w*$/.test(segment))) {
+    throw new Error(`Unsupported rewrite source ${JSON.stringify(source)} in vercel.json. Write a literal path, a :param segment, or a trailing wildcard such as "/docs/*" in vanish.json. For a SPA catch-all, set "spa": true.`);
+  }
+  return translated;
 }
 
 function readNotFound(value: unknown): string {
   const path = typeof value === 'string' ? value.trim().replace(/^(\.\/)+/, '') : '';
   if (path.length > 256 || /[\\\x00-\x1f\x7f]/.test(path) ||
     path.split('/').some(part => !part || part === '.' || part === '..') ||
-    path.toLowerCase().split('/')[0] === '.vanish' || path === SITE_CONFIG_PATH) {
+    path.toLowerCase().split('/')[0] === '.vanish' || isSiteConfigPath(path)) {
     throw new Error('notFound must be a relative file path inside the site folder');
   }
   return path;

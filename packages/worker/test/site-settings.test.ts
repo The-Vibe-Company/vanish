@@ -205,11 +205,12 @@ describe('site settings contract and serveSite extraction', () => {
       // Replace site files without passing settings -> existing settings survive on same site id.
       const replacement = await api(PRO_KEY, `/sites/${draft.id}/replacements`, {
         method: 'POST',
-        body: { rootPath: 'index.html', fileCount: 1, totalBytes: 11 },
+        body: { rootPath: 'index.html', fileCount: 2, totalBytes: 27 },
       });
       expect(replacement.status).toBe(201);
       const repDraft = await replacement.json() as { id: string; token: string };
       await uploadSiteFile(PRO_KEY, repDraft.id, repDraft.token, 'index.html', '<h1>v2</h1>');
+      await uploadSiteFile(PRO_KEY, repDraft.id, repDraft.token, '404.html', '<h1>missing</h1>');
 
       const repPublish = await api(PRO_KEY, `/sites/${draft.id}/replacements/${repDraft.id}/publish`, {
         method: 'POST',
@@ -738,7 +739,7 @@ describe('site settings contract and serveSite extraction', () => {
       const draft = await uploadRoutingFixture({
         'index.html': 'root', 'exact': 'exact', 'routed/index.html': 'shadowed index',
         'docs/index.html': 'directory', 'docs.html': 'shadowed clean URL', 'incident.html': 'incident',
-        '404.html': '<h1>Custom missing</h1>', 'vanish.json': '{"secretExample":"config"}',
+        '404.html': '<h1>Custom missing</h1>', 'vanish.json': '{"secretExample":"config"}', 'vercel.json': '{}',
         'café.html': 'encoded', '日本語.html': 'UTF-8 filename', 'preserve%20.html': 'literal percent',
       }, {
         rewrites: [
@@ -783,6 +784,7 @@ describe('site settings contract and serveSite extraction', () => {
         expect(response.headers.get('Referrer-Policy'), path).toBe('no-referrer');
         expect(response.headers.get('X-Frame-Options'), path).toBeNull();
         expect(response.headers.get('Vary'), path).toBe(status === 404 ? 'Accept' : null);
+        expect(response.headers.get('Cache-Control'), path).toBe(status === 404 ? 'no-store' : 'public, max-age=300');
       }
 
       for (const method of ['GET', 'HEAD']) {
@@ -795,10 +797,16 @@ describe('site settings contract and serveSite extraction', () => {
       expect(head.headers.get('Content-Length')).toBe(String('incident'.length));
       expect(head.headers.get('Content-Type')).toContain('text/html');
 
-      const blocked = ['/vanish.json', '/%76anish.json', '/tablette/%2e%2e%2findex.html', '/docs%5c..%5cindex.html', '/%FF'];
+      const blocked = [
+        '/vanish.json', '/%76anish.json', '/vercel.json', '/%76ercel.json',
+        '/tablette/%2e%2e%2findex.html', '/docs%5c..%5cindex.html', '/%FF',
+        '//evil.com', '/%2F%2Fevil.com', '/%5Cevil.com',
+      ];
       for (const path of blocked) {
         const response = await request(path, undefined, origin);
         expect(response.status, path).toBe(404);
+        expect(response.headers.get('Location'), path).toBeNull();
+        expect(response.headers.get('Cache-Control'), path).toBe('no-store');
         expect(await response.text(), path).toContain('<h1>Page not found</h1>');
       }
     });
@@ -813,9 +821,12 @@ describe('site settings contract and serveSite extraction', () => {
 
       const withSpa = await uploadRoutingFixture(files, { spaFallback: true, notFoundPath: 'errors/missing.html' });
       expect(withSpa.publish.status).toBe(200);
-      expect(await (await request(`/s/${withSpa.id}/incident`)).text()).toBe('incident');
+      const exact = await request(`/s/${withSpa.id}/incident`);
+      expect(await exact.text()).toBe('incident');
+      expect(exact.headers.get('Cache-Control')).toBe('public, max-age=300');
       const fallback = await request(`/s/${withSpa.id}/app/deep/link`);
       expect(fallback.status).toBe(200);
+      expect(fallback.headers.get('Cache-Control')).toBe('no-store');
       expect(await fallback.text()).toBe('root');
     });
 
@@ -848,6 +859,12 @@ describe('site settings contract and serveSite extraction', () => {
       });
       expect(edit.status).toBe(200);
       expect(await (await request(`/s/${draft.id}/go`)).text()).toBe('legacy incident');
+      expect(await (await request(`/s/${draft.id}/docs/`)).text()).toBe('legacy docs');
+
+      const plainRewrites = JSON.parse('[{"source":"/updated","destination":"/incident.html"}]');
+      await upsertSiteSettings(env.DB, draft.id, { rewrites: plainRewrites });
+      await upsertSiteSettings(env.DB, draft.id, { presentation: 'none' });
+      expect(await (await request(`/s/${draft.id}/updated`)).text()).toBe('legacy incident');
       expect(await (await request(`/s/${draft.id}/docs/`)).text()).toBe('legacy docs');
     });
 
@@ -923,6 +940,22 @@ describe('site settings contract and serveSite extraction', () => {
       const response = await createSite(PRO_KEY, { rootPath: './vanish.json', fileCount: 1, totalBytes: 2 });
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ code: 'invalid_root_path' });
+    });
+
+    it('rejects a missing custom 404 and reports unsupported rewrite syntax at publish', async () => {
+      const files = { 'index.html': 'root' };
+      const missing = await uploadRoutingFixture(files, { notFoundPath: 'errors/missing.html' });
+      expect(missing.publish.status).toBe(400);
+      expect(await missing.publish.json()).toMatchObject({ code: 'invalid_not_found_path' });
+      const unsupported = await uploadRoutingFixture(files, { rewrites: [{ source: '/((?!api).*)', destination: '/' }] });
+      expect(unsupported.publish.status).toBe(400);
+      expect(await unsupported.publish.json()).toMatchObject({
+        code: 'invalid_rewrites',
+        error: expect.stringContaining('Unsupported rewrite source "/((?!api).*)"'),
+      });
+      const unknown = await request('/s/unknown-site/');
+      expect(unknown.status).toBe(404);
+      expect(unknown.headers.get('Cache-Control')).toBe('no-store');
     });
 
     it('leaves the live site and concurrent rewrite edit intact if inherited rewrites change before the publish batch', async () => {

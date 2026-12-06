@@ -58,7 +58,7 @@ export async function serveSite(
       return new Response(null, { status: 308, headers });
     }
     if (route) {
-      const response = await serveFile(c, site, route.file, protectedSite, 200);
+      const response = await serveFile(c, site, route.file, protectedSite, 200, route.fallback);
       if (response) return response;
     }
 
@@ -80,6 +80,7 @@ async function serveFile(
   file: SiteFile,
   protectedSite: boolean,
   status: 200 | 404,
+  fallback = false,
 ): Promise<Response | null> {
   const object = await c.env.BUCKET.get(file.r2_key);
   if (!object) return null;
@@ -90,6 +91,7 @@ async function serveFile(
   const filename = file.path.split('/').pop() || 'index';
   headers.set('Content-Disposition', inlineFilename(filename));
   if (status === 404) headers.set('Vary', 'Accept');
+  if (status === 404 || fallback) headers.set('Cache-Control', 'no-store');
   if (status === 200) c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));
 
   return new Response(object.body, { status, headers });
@@ -116,6 +118,7 @@ function acceptsJson(accept: string | undefined): boolean {
 
 function notFound(c: AppContext, protectedSite: boolean, error = 'File not found'): Response {
   const headers = siteHeaders(protectedSite);
+  headers.set('Cache-Control', 'no-store');
   headers.set('Vary', 'Accept');
   if (acceptsJson(c.req.header('Accept'))) {
     headers.set('Content-Type', 'application/json; charset=utf-8');

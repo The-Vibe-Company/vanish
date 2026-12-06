@@ -1061,9 +1061,11 @@ class FakeStatement {
   async run(): Promise<unknown> {
     const sql = normalizeSql(this.sql);
 
-    if (sql.startsWith('SELECT CASE WHEN (SELECT rewrites_json FROM site_settings')) {
-      if ((this.db.siteSettings.get(String(this.args[0]))?.rewrites_json ?? null) !== this.args[1]) {
-        throw new Error('vanish_rewrites_changed');
+    if (sql.startsWith('SELECT CASE WHEN ((SELECT rewrites_json FROM site_settings')) {
+      const settings = this.db.siteSettings.get(String(this.args[0]));
+      if ((this.args[2] && (settings?.rewrites_json ?? null) !== this.args[1]) ||
+        (this.args[5] && (settings?.not_found_path ?? null) !== this.args[4])) {
+        throw new Error("JSON path error near 'vanish_rewrites_changed'");
       }
       return;
     }
