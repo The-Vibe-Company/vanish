@@ -50,17 +50,17 @@ function getDevice(userAgent: string, mobileHint: string | null): Device {
 
 /**
  * The presentation shell's own switch to the page itself (`?frame=0` after the
- * loop guard or a page that hides itself when framed): the shell visit was
- * already counted. It is a scripted, same-origin navigation; a raw link the
- * visitor opens or clicks (Sec-Fetch-User: ?1, or from another site) counts.
- * `frame` is only a switch on sites with a presentation; elsewhere it is the
- * demo's own parameter.
+ * loop guard, a page that hides itself when framed, or the no-script link): the
+ * shell visit was already counted. It is a same-origin navigation. A raw link
+ * opened from elsewhere (typed, bookmarked, from mail or chat) still counts.
+ * Browsers may flag the shell's scripted switch as user-initiated, so only the
+ * initiator's origin is used. `frame` is only a switch on sites with a
+ * presentation; elsewhere it is the demo's own parameter.
  */
 function isShellFallback(request: Request, presentation: string | null | undefined): boolean {
-  if (!presentation || presentation === 'none' || !isRawPageRequest(new URL(request.url))) {
-    return false;
-  }
-  return request.headers.get('Sec-Fetch-Site') === 'same-origin' && request.headers.get('Sec-Fetch-User') !== '?1';
+  return Boolean(presentation && presentation !== 'none')
+    && isRawPageRequest(new URL(request.url))
+    && request.headers.get('Sec-Fetch-Site') === 'same-origin';
 }
 
 export function recordSiteVisit(

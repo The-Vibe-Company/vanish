@@ -160,19 +160,20 @@ describe('site visit reporting', () => {
     expect(await (await request('/s/shown/', withFetch({ 'Sec-Fetch-Dest': 'iframe', 'Sec-Fetch-Site': 'same-origin' }))).text()).toBe(HTML);
     expect(shownVisits()).toBe(1);
 
-    // The shell's own scripted fallback to ?frame=0 (loop guard, page hidden when framed) is not a second visit.
+    // The shell's own switch to ?frame=0 (loop guard, page hidden when framed) is not a second visit,
+    // even when the browser flags the scripted navigation as user-initiated.
     expect(await (await request('/s/shown/?frame=0', withFetch(scripted))).text()).toBe(HTML);
+    expect(await (await request('/s/shown/?frame=0', withFetch({ ...scripted, 'Sec-Fetch-User': '?1' }))).text()).toBe(HTML);
     expect(await (await request('/s/shown/?vanish-raw=1', withFetch(scripted))).text()).toBe(HTML);
     expect(shownVisits()).toBe(1);
 
-    // A raw link opened, clicked, or followed from elsewhere is a real visit.
+    // A raw link opened from elsewhere (typed, bookmarked, from mail or chat) is a real visit.
     await request('/s/shown/?frame=0', withFetch(typed));
-    await request('/s/shown/?frame=0', withFetch({ 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-User': '?1' }));
-    await request('/s/shown/?frame=0', withFetch({ 'Sec-Fetch-Site': 'cross-site' }));
-    expect(shownVisits()).toBe(4);
+    await request('/s/shown/?frame=0', withFetch({ 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-User': '?1' }));
+    expect(shownVisits()).toBe(3);
     // A demo's own ?frame=3 gets the shell, counted once.
     expect(await (await request('/s/shown/?frame=3', withFetch(scripted))).text()).toContain('data-vanish-showcase');
-    expect(shownVisits()).toBe(5);
+    expect(shownVisits()).toBe(4);
   });
 
   it.each([

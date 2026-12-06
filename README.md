@@ -207,7 +207,7 @@ How it is served (same URL, same host, so access cookies and custom domains just
 - A page that hides itself when framed (the classic anti-clickjacking snippet: `body{display:none}` until `self === top`) would leave a blank screen. If the framed page's `<html>` or `<body>` still computes to `display:none` or `visibility:hidden` 1.5 seconds after it loads, the showcase switches to the page itself with `?frame=0` for that visit.
 - The page is looked up before the showcase is sent: only an existing HTML page answered with 200 is framed, so a missing page is a plain 404.
 - A site whose service worker answers navigations cache-first may show without the frame on later visits, because the worker serves the cached page before the request reaches Vanish.
-- Site visits count the showcase page as the visit; the framed page load and the showcase's own scripted switch to `?frame=0` are not counted again. A `?frame=0` link opened by a visitor counts normally. SPA fallback routes are framed too; custom 404 pages never are.
+- Site visits count the showcase page as the visit; the framed page load and the showcase's own switch to `?frame=0` (a same-origin navigation) are not counted again. A `?frame=0` link opened from elsewhere (typed, bookmarked, from mail or chat) counts normally. SPA fallback routes are framed too; custom 404 pages never are.
 - The showcase sends the same `noindex` and `no-referrer` headers as the site, `Cache-Control: private, no-store`, and never `X-Frame-Options`. HTML pages of presented sites add `Vary: Sec-Fetch-Dest`.
 
 ### Custom domains
@@ -363,7 +363,7 @@ may be missed, and device classes are inferred. Visit counts require the
 browser's `Sec-Fetch-Dest: document` header, which excludes iframe embeds.
 Filters also exclude recognized bots, link previews, mail scanners,
 prefetch and prerender requests, requests without a user agent, the
-presentation showcase's own scripted fallback to `?frame=0`, probes marked with `X-Vanish-Probe: 1`, and requests carrying the
+presentation showcase's own same-origin fallback to `?frame=0`, probes marked with `X-Vanish-Probe: 1`, and requests carrying the
 owner's API key. Visit statistics store only aggregate counts and first/last
 timestamps, with no cookies, IP addresses, user agents, or referrers. Cleanup
 removes daily aggregates older than 400 days and all visit data for deleted sites.
