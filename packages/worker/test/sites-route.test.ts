@@ -502,7 +502,7 @@ describe('site routes', () => {
     errorSpy.mockRestore();
   });
 
-  it('rejects replacement updates from non-owners', async () => {
+  it('rejects replacement updates from users outside the owning org', async () => {
     const ownerKey = await addUser('owner', 'free');
     const otherKey = await addUser('other', 'free');
     const draft = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, ownerKey);
@@ -518,7 +518,7 @@ describe('site routes', () => {
       body: JSON.stringify({ rootPath: 'index.html', fileCount: 1, totalBytes: 12 }),
     });
 
-    expect(response.status).toBe(403);
+    expect(response.status).toBe(404);
   });
 
   it('keeps custom slug and retention changes pro-only for updates', async () => {

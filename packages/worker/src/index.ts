@@ -7,6 +7,7 @@ import uploadRoutes from './routes/upload.js';
 import serveRoutes from './routes/serve.js';
 import authRoutes from './routes/auth.js';
 import keysRoutes from './routes/keys.js';
+import orgRoutes from './routes/orgs.js';
 import userRoutes from './routes/user.js';
 import billingRoutes from './routes/billing.js';
 import landingRoutes from './routes/landing.js';
@@ -66,6 +67,7 @@ app.route('/', uploadRoutes);
 app.route('/', serveRoutes);
 app.route('/', authRoutes);
 app.route('/', keysRoutes);
+app.route('/', orgRoutes);
 app.route('/', userRoutes);
 app.route('/', billingRoutes);
 

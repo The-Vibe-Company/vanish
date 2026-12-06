@@ -173,7 +173,7 @@ describe('email allowlists and protected files', () => {
       const site = await publishSite(PRO_KEY, { mode: 'email', emails: ['ana@example.com'] });
       expect(await (await api(PRO_KEY, `/sites/${site.id}/access`)).json())
         .toMatchObject({ mode: 'email', allowedEmails: ['ana@example.com'] });
-      expect((await api(FREE_KEY, `/sites/${site.id}/access`)).status).toBe(403);
+      expect((await api(FREE_KEY, `/sites/${site.id}/access`)).status).toBe(404);
     });
 
     it('reserves email allowlists for Pro and needs Resend configured', async () => {
@@ -283,7 +283,7 @@ describe('email allowlists and protected files', () => {
       expect(open.status).toBe(200);
       expect(open.headers.get('Cache-Control')).toBe('public, max-age=3600');
 
-      expect((await api(PRO_KEY, `/uploads/${file.id}/access`, { method: 'PATCH', body: { mode: 'link' } })).status).toBe(403);
+      expect((await api(PRO_KEY, `/uploads/${file.id}/access`, { method: 'PATCH', body: { mode: 'link' } })).status).toBe(404);
     });
 
     it('shows file access in the uploads list', async () => {

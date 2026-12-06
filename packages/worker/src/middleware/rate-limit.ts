@@ -5,11 +5,10 @@ import { getRateLimitIdentifier } from '../lib/rate-limit.js';
 
 export const rateLimitMiddleware = createMiddleware<{ Bindings: Env }>(async (c, next) => {
   const tier: Tier = c.get('tier');
-  const user = c.get('user');
   const limits = TIER_LIMITS[tier];
 
   const identifier = getRateLimitIdentifier(
-    user,
+    c.get('org'),
     c.req.header('CF-Connecting-IP') || null,
     c.req.header('X-Forwarded-For') || null,
   );

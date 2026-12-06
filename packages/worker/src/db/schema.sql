@@ -9,8 +9,85 @@ CREATE TABLE IF NOT EXISTS users (
   stripe_customer_id TEXT,
   stripe_subscription_id TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  current_org_id TEXT
+);
+
+-- Organizations own sites, files, domains, keys and the plan. Every user has a
+-- personal org with id 'porg_' || users.id.
+CREATE TABLE IF NOT EXISTS orgs (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  plan TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'pro', 'unlimited')),
+  personal INTEGER NOT NULL DEFAULT 0 CHECK (personal IN (0, 1)),
+  stripe_customer_id TEXT,
+  stripe_subscription_id TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS org_members (
+  org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'member')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (org_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_members_user ON org_members(user_id);
+
+-- Invite tokens are stored as SHA-256 hashes only.
+CREATE TABLE IF NOT EXISTS org_invites (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+  email TEXT,
+  github_username TEXT,
+  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'member')),
+  token_hash TEXT NOT NULL UNIQUE,
+  invited_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  expires_at TEXT NOT NULL,
+  accepted_at TEXT,
+  accepted_by TEXT REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_invites_org ON org_invites(org_id);
+
+-- New users (including ones created by the previous worker during deploy)
+-- always get their personal org.
+CREATE TRIGGER IF NOT EXISTS trg_users_personal_org
+AFTER INSERT ON users
+BEGIN
+  INSERT OR IGNORE INTO orgs (id, slug, name, plan, personal, stripe_customer_id, stripe_subscription_id)
+  VALUES (
+    'porg_' || NEW.id,
+    '~' || NEW.id,
+    COALESCE(NEW.github_username, NEW.email, 'Personal'),
+    CASE WHEN NEW.tier IN ('free', 'pro', 'unlimited') THEN NEW.tier ELSE 'free' END,
+    1,
+    NEW.stripe_customer_id,
+    NEW.stripe_subscription_id
+  );
+  INSERT OR IGNORE INTO org_members (org_id, user_id, role)
+  VALUES ('porg_' || NEW.id, NEW.id, 'owner');
+END;
+
+-- Billing still writes users.tier; mirror it onto the personal org.
+CREATE TRIGGER IF NOT EXISTS trg_users_personal_org_plan
+AFTER UPDATE OF tier, stripe_customer_id, stripe_subscription_id ON users
+BEGIN
+  UPDATE orgs
+  SET plan = CASE
+        WHEN plan = 'unlimited' THEN plan
+        WHEN NEW.tier IN ('free', 'pro', 'unlimited') THEN NEW.tier
+        ELSE 'free'
+      END,
+      stripe_customer_id = NEW.stripe_customer_id,
+      stripe_subscription_id = NEW.stripe_subscription_id,
+      updated_at = datetime('now')
+  WHERE id = 'porg_' || NEW.id;
+END;
 
 CREATE TABLE IF NOT EXISTS api_keys (
   key_hash TEXT PRIMARY KEY,
@@ -20,10 +97,13 @@ CREATE TABLE IF NOT EXISTS api_keys (
   source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('web', 'cli', 'manual')),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   last_used_at TEXT,
-  revoked_at TEXT
+  revoked_at TEXT,
+  org_id TEXT,
+  kind TEXT NOT NULL DEFAULT 'personal' CHECK (kind IN ('personal', 'service'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
+CREATE INDEX IF NOT EXISTS idx_api_keys_org ON api_keys(org_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_active_web_user
   ON api_keys(user_id)
   WHERE source = 'web' AND revoked_at IS NULL;
@@ -36,10 +116,12 @@ CREATE TABLE IF NOT EXISTS uploads (
   size_bytes INTEGER NOT NULL,
   expires_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  deleted_at TEXT
+  deleted_at TEXT,
+  org_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_uploads_user ON uploads(user_id);
+CREATE INDEX IF NOT EXISTS idx_uploads_org ON uploads(org_id);
 CREATE INDEX IF NOT EXISTS idx_uploads_expires ON uploads(expires_at) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_uploads_expires_datetime
   ON uploads(datetime(expires_at))
@@ -59,10 +141,12 @@ CREATE TABLE IF NOT EXISTS sites (
   published_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   last_activity_at TEXT NOT NULL DEFAULT (datetime('now')),
-  deleted_at TEXT
+  deleted_at TEXT,
+  org_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_sites_user ON sites(user_id);
+CREATE INDEX IF NOT EXISTS idx_sites_org ON sites(org_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sites_active_slug
   ON sites(slug)
   WHERE slug IS NOT NULL AND deleted_at IS NULL;
@@ -80,18 +164,28 @@ CREATE TABLE IF NOT EXISTS site_channels (
   site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  org_id TEXT,
   PRIMARY KEY (user_id, channel)
 );
 
 CREATE INDEX IF NOT EXISTS idx_site_channels_site ON site_channels(site_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_site_channels_org_channel
+  ON site_channels(org_id, channel)
+  WHERE org_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS domain_reservations (
   hostname TEXT PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
-  user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  org_id TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_domain_reservations_user ON domain_reservations(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_domain_reservations_org
+  ON domain_reservations(org_id)
+  WHERE org_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS custom_domains (
   hostname TEXT PRIMARY KEY,
@@ -107,24 +201,49 @@ CREATE TABLE IF NOT EXISTS custom_domains (
   verified_at TEXT,
   grace_expires_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  org_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_custom_domains_user ON custom_domains(user_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_domains_one_entitled_per_user
-  ON custom_domains(user_id)
-  WHERE status != 'deleting' AND parent_hostname IS NULL;
+CREATE INDEX IF NOT EXISTS idx_custom_domains_org ON custom_domains(org_id, parent_hostname);
 CREATE INDEX IF NOT EXISTS idx_custom_domains_parent ON custom_domains(user_id, parent_hostname);
 CREATE INDEX IF NOT EXISTS idx_custom_domains_status ON custom_domains(status, grace_expires_at);
+-- Domain limits are per org: 1 custom domain and 20 routes, 500 of each on
+-- the unlimited plan.
+CREATE TRIGGER IF NOT EXISTS trg_custom_domains_root_limit
+BEFORE INSERT ON custom_domains
+WHEN NEW.parent_hostname IS NULL
+  AND NEW.status != 'deleting'
+  AND (
+    SELECT COUNT(*) FROM custom_domains
+    WHERE org_id = COALESCE(NEW.org_id, 'porg_' || NEW.user_id)
+      AND parent_hostname IS NULL
+      AND status != 'deleting'
+  ) >= (
+    CASE WHEN EXISTS (
+      SELECT 1 FROM orgs
+      WHERE id = COALESCE(NEW.org_id, 'porg_' || NEW.user_id) AND plan = 'unlimited'
+    ) THEN 500 ELSE 1 END
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'domain_limit_exceeded');
+END;
+
 CREATE TRIGGER IF NOT EXISTS trg_custom_domains_route_limit
 BEFORE INSERT ON custom_domains
 WHEN NEW.parent_hostname IS NOT NULL
   AND (
     SELECT COUNT(*) FROM custom_domains
-    WHERE user_id = NEW.user_id
+    WHERE org_id = COALESCE(NEW.org_id, 'porg_' || NEW.user_id)
       AND parent_hostname IS NOT NULL
       AND status != 'deleting'
-  ) >= 20
+  ) >= (
+    CASE WHEN EXISTS (
+      SELECT 1 FROM orgs
+      WHERE id = COALESCE(NEW.org_id, 'porg_' || NEW.user_id) AND plan = 'unlimited'
+    ) THEN 500 ELSE 20 END
+  )
 BEGIN
   SELECT RAISE(ABORT, 'domain_route_limit_exceeded');
 END;
@@ -182,9 +301,9 @@ BEGIN
   SELECT RAISE(ABORT, 'site_namespace_claim_conflict');
 END;
 
--- Child routes must still have an owned parent when their INSERT commits.
--- managed_dns identifies reserved vanish.sh parents; customer-owned parents
--- are represented by a non-child custom_domains row.
+-- Child routes must still have a parent owned by the same org when their
+-- INSERT commits. managed_dns identifies reserved vanish.sh parents;
+-- customer-owned parents are represented by a non-child custom_domains row.
 CREATE TRIGGER IF NOT EXISTS trg_custom_domains_parent_ownership_insert
 BEFORE INSERT ON custom_domains
 WHEN NEW.parent_hostname IS NOT NULL
@@ -195,7 +314,7 @@ WHEN NEW.parent_hostname IS NOT NULL
         SELECT 1
         FROM domain_reservations
         WHERE hostname = NEW.parent_hostname
-          AND user_id = NEW.user_id
+          AND org_id = COALESCE(NEW.org_id, 'porg_' || NEW.user_id)
       )
     )
     OR
@@ -205,7 +324,7 @@ WHEN NEW.parent_hostname IS NOT NULL
         SELECT 1
         FROM custom_domains
         WHERE hostname = NEW.parent_hostname
-          AND user_id = NEW.user_id
+          AND org_id = COALESCE(NEW.org_id, 'porg_' || NEW.user_id)
           AND parent_hostname IS NULL
           AND status != 'deleting'
       )
@@ -216,7 +335,7 @@ BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_custom_domains_parent_ownership_update
-BEFORE UPDATE OF user_id, parent_hostname, managed_dns ON custom_domains
+BEFORE UPDATE OF user_id, org_id, parent_hostname, managed_dns ON custom_domains
 WHEN NEW.parent_hostname IS NOT NULL
   AND NOT (
     (
@@ -225,7 +344,7 @@ WHEN NEW.parent_hostname IS NOT NULL
         SELECT 1
         FROM domain_reservations
         WHERE hostname = NEW.parent_hostname
-          AND user_id = NEW.user_id
+          AND org_id = COALESCE(NEW.org_id, 'porg_' || NEW.user_id)
       )
     )
     OR
@@ -235,7 +354,7 @@ WHEN NEW.parent_hostname IS NOT NULL
         SELECT 1
         FROM custom_domains
         WHERE hostname = NEW.parent_hostname
-          AND user_id = NEW.user_id
+          AND org_id = COALESCE(NEW.org_id, 'porg_' || NEW.user_id)
           AND parent_hostname IS NULL
           AND status != 'deleting'
       )
@@ -252,7 +371,7 @@ BEFORE DELETE ON domain_reservations
 WHEN EXISTS (
   SELECT 1
   FROM custom_domains
-  WHERE user_id = OLD.user_id
+  WHERE org_id = COALESCE(OLD.org_id, 'porg_' || OLD.user_id)
     AND parent_hostname = OLD.hostname
     AND status != 'deleting'
 )
@@ -268,7 +387,7 @@ WHEN OLD.parent_hostname IS NULL
   AND EXISTS (
     SELECT 1
     FROM custom_domains
-    WHERE user_id = OLD.user_id
+    WHERE org_id = COALESCE(OLD.org_id, 'porg_' || OLD.user_id)
       AND parent_hostname = OLD.hostname
       AND status != 'deleting'
   )
@@ -282,7 +401,7 @@ WHEN OLD.parent_hostname IS NULL
   AND EXISTS (
     SELECT 1
     FROM custom_domains
-    WHERE user_id = OLD.user_id
+    WHERE org_id = COALESCE(OLD.org_id, 'porg_' || OLD.user_id)
       AND parent_hostname = OLD.hostname
       AND status != 'deleting'
   )
@@ -418,11 +537,14 @@ CREATE TABLE IF NOT EXISTS collections (
   slug TEXT,
   title TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  deleted_at TEXT
+  deleted_at TEXT,
+  org_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_collections_user
   ON collections(user_id);
+CREATE INDEX IF NOT EXISTS idx_collections_org
+  ON collections(org_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_active_slug
   ON collections(slug)
   WHERE slug IS NOT NULL AND deleted_at IS NULL;
@@ -456,10 +578,12 @@ CREATE TABLE IF NOT EXISTS bundles (
   expires_at TEXT,
   published_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  deleted_at TEXT
+  deleted_at TEXT,
+  org_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_bundles_user ON bundles(user_id);
+CREATE INDEX IF NOT EXISTS idx_bundles_org ON bundles(org_id);
 CREATE INDEX IF NOT EXISTS idx_bundles_expires ON bundles(expires_at) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_bundles_expires_datetime
   ON bundles(datetime(expires_at))
@@ -529,3 +653,62 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 
 CREATE INDEX IF NOT EXISTS idx_rate_limits_lookup
   ON rate_limits(identifier, action, created_at);
+
+-- Rows written without org_id (previous worker during deploy) belong to the
+-- creator's personal org.
+CREATE TRIGGER IF NOT EXISTS trg_api_keys_default_org
+AFTER INSERT ON api_keys
+WHEN NEW.org_id IS NULL
+BEGIN
+  UPDATE api_keys SET org_id = 'porg_' || NEW.user_id WHERE key_hash = NEW.key_hash;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_uploads_default_org
+AFTER INSERT ON uploads
+WHEN NEW.org_id IS NULL AND NEW.user_id IS NOT NULL
+BEGIN
+  UPDATE uploads SET org_id = 'porg_' || NEW.user_id WHERE id = NEW.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_sites_default_org
+AFTER INSERT ON sites
+WHEN NEW.org_id IS NULL AND NEW.user_id IS NOT NULL
+BEGIN
+  UPDATE sites SET org_id = 'porg_' || NEW.user_id WHERE id = NEW.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_site_channels_default_org
+AFTER INSERT ON site_channels
+WHEN NEW.org_id IS NULL
+BEGIN
+  UPDATE site_channels SET org_id = 'porg_' || NEW.user_id
+  WHERE user_id = NEW.user_id AND channel = NEW.channel;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_custom_domains_default_org
+AFTER INSERT ON custom_domains
+WHEN NEW.org_id IS NULL
+BEGIN
+  UPDATE custom_domains SET org_id = 'porg_' || NEW.user_id WHERE hostname = NEW.hostname;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_domain_reservations_default_org
+AFTER INSERT ON domain_reservations
+WHEN NEW.org_id IS NULL
+BEGIN
+  UPDATE domain_reservations SET org_id = 'porg_' || NEW.user_id WHERE hostname = NEW.hostname;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_bundles_default_org
+AFTER INSERT ON bundles
+WHEN NEW.org_id IS NULL AND NEW.user_id IS NOT NULL
+BEGIN
+  UPDATE bundles SET org_id = 'porg_' || NEW.user_id WHERE id = NEW.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_collections_default_org
+AFTER INSERT ON collections
+WHEN NEW.org_id IS NULL
+BEGIN
+  UPDATE collections SET org_id = 'porg_' || NEW.user_id WHERE id = NEW.id;
+END;

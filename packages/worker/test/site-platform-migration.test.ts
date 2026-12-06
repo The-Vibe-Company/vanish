@@ -9,6 +9,7 @@ const MIGRATION_FILES = [
   '../migrations/0003_handoff_domains_and_access.sql',
   '../migrations/0004_access_email_and_files.sql',
   '../migrations/0005_site_platform.sql',
+  '../migrations/0006_orgs.sql',
 ] as const;
 
 const NEW_TABLES = [
@@ -61,6 +62,11 @@ describe('migration 0005_site_platform', () => {
 
     expect(db.prepare('SELECT id, slug FROM sites WHERE id = ?').get('s1')).toEqual({ id: 's1', slug: 'demo-1' });
     expect(db.prepare('SELECT path FROM site_files WHERE site_id = ?').get('s1')).toEqual({ path: 'index.html' });
+
+    // schema.sql reflects every migration, so apply the later ones before comparing.
+    for (const file of MIGRATION_FILES.slice(6)) {
+      db.exec(readFileSync(new URL(file, import.meta.url), 'utf8'));
+    }
 
     const schemaDb = new DatabaseSync(':memory:');
     try {
@@ -196,5 +202,6 @@ function tableColumns(db: DatabaseSync, table: string): TableColumnInfo[] {
 
 function tableSql(db: DatabaseSync, table: string): string {
   const row = db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table) as { sql: string };
-  return row.sql.replace(/\s+/g, ' ').trim();
+  // ALTER TABLE ADD COLUMN appends ", col" without the original whitespace.
+  return row.sql.replace(/\s+/g, ' ').replace(/\s*,\s*/g, ', ').replace(/\s*\)$/, ')').trim();
 }

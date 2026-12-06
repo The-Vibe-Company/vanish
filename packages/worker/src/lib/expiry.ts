@@ -3,11 +3,12 @@ import { TIER_LIMITS } from '../types.js';
 
 /**
  * Calculate expiry timestamp based on tier.
- * Returns ISO 8601 string. All tiers now have finite retention.
- * @param tier - User tier
- * @param customDays - Optional custom TTL in days (paid tiers only, 1-365)
+ * Returns an ISO 8601 string, or null when the tier has no forced expiry
+ * (unlimited plan without an explicit TTL).
+ * @param tier - Effective plan of the owning org
+ * @param customDays - Optional custom TTL in days (paid tiers only)
  */
-export function calculateExpiry(tier: Tier, customDays?: number): string {
+export function calculateExpiry(tier: Tier, customDays?: number): string | null {
   const limits = TIER_LIMITS[tier];
 
   let expiryHours: number;
@@ -16,6 +17,8 @@ export function calculateExpiry(tier: Tier, customDays?: number): string {
     const maxDays = limits.maxCustomExpiryDays;
     const clampedDays = Math.max(1, Math.min(customDays, maxDays));
     expiryHours = clampedDays * 24;
+  } else if (limits.maxExpiryHours === null) {
+    return null;
   } else {
     expiryHours = limits.maxExpiryHours;
   }

@@ -29,6 +29,7 @@ import {
   type SiteSettingsInput,
 } from '../lib/site-settings.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
+import { channelClaimedInOtherOrg, orgOwnsResource, requestOrgId } from '../lib/orgs.js';
 import {
   getIdempotencyKey,
   getIdempotencyOwner,
@@ -105,6 +106,7 @@ sites.use('*', async (c, next) => {
 sites.post('/sites', rateLimitMiddleware, async (c) => {
   const tier = c.get('tier');
   const user = c.get('user');
+  const orgId = requestOrgId(c);
   const limits = TIER_LIMITS[tier];
   const idempotencyKey = getIdempotencyKey(c.req.raw);
   const idempotencyOwner = getIdempotencyOwner(
@@ -216,7 +218,7 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
       return c.json(structuredError('invalid_channel', 'Invalid channel. Use 1-80 letters, numbers, dots, underscores, or hyphens.', 400), 400);
     }
 
-    const existingChannelSite = await getSiteByChannel(c.env, user.id, channel);
+    const existingChannelSite = orgId ? await getSiteByChannel(c.env, orgId, channel) : null;
     if (existingChannelSite) {
       const existingSettings = await getSiteSettings(c.env.DB, existingChannelSite.id);
       return c.json({
@@ -224,9 +226,16 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
         site: siteToJson(c.env.BASE_URL)({ ...existingChannelSite, settings: existingSettings }),
       }, 409);
     }
+    if (orgId && await channelClaimedInOtherOrg(c.env, user.id, orgId, channel)) {
+      return c.json(structuredError(
+        'channel_used_in_other_org',
+        `You already use channel "${channel}" in another org. Pick another channel name.`,
+        409,
+      ), 409);
+    }
   }
 
-  const quota = await ensureStorageAvailable(c.env, tier, user?.id || null, totalBytes);
+  const quota = await ensureStorageAvailable(c.env, tier, orgId, totalBytes);
   if (!quota.ok) {
     return c.json(quota, 413);
   }
@@ -264,9 +273,9 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
   try {
     const statements: D1PreparedStatement[] = [
       c.env.DB.prepare(`
-        INSERT INTO sites (id, user_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-      `).bind(id, user?.id || null, name, rootPath, slug, uploadToken, plannedFileCount, expiresAt),
+        INSERT INTO sites (id, user_id, org_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+      `).bind(id, user?.id || null, orgId, name, rootPath, slug, uploadToken, plannedFileCount, expiresAt),
     ];
 
     if (settingsPatch && hasSettingsPatch(settingsPatch)) {
@@ -275,9 +284,9 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
 
     if (user && channel) {
       statements.push(c.env.DB.prepare(`
-        INSERT OR REPLACE INTO site_channels (user_id, channel, site_id, updated_at)
-        VALUES (?, ?, ?, datetime('now'))
-      `).bind(user.id, channel, id));
+        INSERT OR REPLACE INTO site_channels (user_id, org_id, channel, site_id, updated_at)
+        VALUES (?, ?, ?, ?, datetime('now'))
+      `).bind(user.id, orgId, channel, id));
     }
 
     if (idempotencyKey) {
@@ -335,8 +344,8 @@ sites.patch('/sites/:id', async (c) => {
   if (!site) {
     return c.json({ error: 'Site not found' }, 404);
   }
-  if (site.user_id !== user.id) {
-    return c.json({ error: 'Not authorized' }, 403);
+  if (!orgOwnsResource(c.get('org'), site)) {
+    return c.json({ error: 'Site not found' }, 404);
   }
   if (isExpired(site.expires_at)) {
     await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
@@ -394,8 +403,8 @@ sites.patch('/sites/:id/settings', async (c) => {
   if (!site) {
     return c.json(structuredError('site_not_found', 'Site not found', 404), 404);
   }
-  if (site.user_id !== user.id) {
-    return c.json(structuredError('forbidden', 'Not authorized', 403), 403);
+  if (!orgOwnsResource(c.get('org'), site)) {
+    return c.json(structuredError('site_not_found', 'Site not found', 404), 404);
   }
   if (isExpired(site.expires_at)) {
     await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
@@ -428,8 +437,8 @@ sites.post('/sites/:id/replacements', async (c) => {
   if (!target) {
     return c.json({ error: 'Site not found' }, 404);
   }
-  if (target.user_id !== user.id) {
-    return c.json({ error: 'Not authorized' }, 403);
+  if (!orgOwnsResource(c.get('org'), target)) {
+    return c.json({ error: 'Site not found' }, 404);
   }
   if (!target.published_at) {
     return c.json({ error: 'Only published sites can be updated' }, 409);
@@ -483,7 +492,7 @@ sites.post('/sites/:id/replacements', async (c) => {
     }, 403);
   }
 
-  const quota = await ensureStorageAvailable(c.env, user.tier, user.id, totalBytes, {
+  const quota = await ensureStorageAvailable(c.env, user.tier, requestOrgId(c), totalBytes, {
     excludeSiteId: target.id,
   });
   if (!quota.ok) {
@@ -496,9 +505,9 @@ sites.post('/sites/:id/replacements', async (c) => {
 
   try {
     const inserted = await c.env.DB.prepare(`
-      INSERT INTO sites (id, user_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-    `).bind(id, user.id, name, rootPath, null, uploadToken, plannedFileCount, target.expires_at).run();
+      INSERT INTO sites (id, user_id, org_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+    `).bind(id, user.id, requestOrgId(c), name, rootPath, null, uploadToken, plannedFileCount, target.expires_at).run();
     if (inserted?.meta && inserted.meta.changes !== 1) {
       return c.json({
         error: 'The replacement draft identifier is reserved as a Vanish namespace',
@@ -615,7 +624,7 @@ sites.put('/sites/:id/files', async (c) => {
 
   const replacementTargetId = getReplacementTargetId(site);
   const nextSiteSize = site.size_bytes - (existingFile?.size_bytes || 0) + size;
-  const quota = await ensureStorageAvailable(c.env, auth.tier, auth.userId, nextSiteSize, {
+  const quota = await ensureStorageAvailable(c.env, auth.tier, auth.orgId, nextSiteSize, {
     excludeSiteIds: [site.id, ...(replacementTargetId ? [replacementTargetId] : [])],
   });
   if (!quota.ok) {
@@ -743,7 +752,7 @@ sites.post('/sites/:id/publish', async (c) => {
     }, 400);
   }
 
-  const quota = await ensureStorageAvailable(c.env, auth.tier, auth.userId, freshSite.size_bytes, {
+  const quota = await ensureStorageAvailable(c.env, auth.tier, auth.orgId, freshSite.size_bytes, {
     excludeSiteId: site.id,
   });
   if (!quota.ok) {
@@ -807,8 +816,8 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
   if (!target) {
     return c.json({ error: 'Site not found' }, 404);
   }
-  if (target.user_id !== user.id) {
-    return c.json({ error: 'Not authorized' }, 403);
+  if (!orgOwnsResource(c.get('org'), target)) {
+    return c.json({ error: 'Site not found' }, 404);
   }
   if (isExpired(target.expires_at)) {
     await deleteSiteObjectsAndMarkDeleted(c.env, target.id);
@@ -816,7 +825,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
   }
 
   const draft = await getSite(c.env, c.req.param('draftId'));
-  if (!draft || draft.user_id !== user.id || getReplacementTargetId(draft) !== target.id) {
+  if (!draft || !orgOwnsResource(c.get('org'), draft) || getReplacementTargetId(draft) !== target.id) {
     return c.json({ error: 'Replacement draft not found' }, 404);
   }
 
@@ -858,7 +867,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     return c.json({ error: patch.error }, patch.status);
   }
 
-  const quota = await ensureStorageAvailable(c.env, user.tier, user.id, freshDraft.size_bytes, {
+  const quota = await ensureStorageAvailable(c.env, user.tier, requestOrgId(c), freshDraft.size_bytes, {
     excludeSiteIds: [target.id, freshDraft.id],
   });
   if (!quota.ok) {
@@ -968,19 +977,19 @@ sites.get('/sites', async (c) => {
   const activeOnly = c.req.query('active') !== 'false';
 
   let query = `
-    SELECT s.id, s.user_id, s.name, s.root_path, s.slug, s.upload_token, s.size_bytes,
+    SELECT s.id, s.user_id, s.org_id, s.name, s.root_path, s.slug, s.upload_token, s.size_bytes,
            s.file_count, s.expected_file_count, s.expires_at, s.published_at, s.created_at,
            s.last_activity_at, s.deleted_at,
            COALESCE((SELECT sa.mode FROM site_access sa WHERE sa.site_id = s.id), 'link') AS access_mode
     FROM sites s
-    WHERE s.user_id = ?
+    WHERE s.org_id = ?
   `;
   if (activeOnly) {
     query += ` AND s.deleted_at IS NULL AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime('now'))`;
   }
   query += ` ORDER BY s.created_at DESC LIMIT ? OFFSET ?`;
 
-  const result = await c.env.DB.prepare(query).bind(user.id, limit, offset).all<Site>();
+  const result = await c.env.DB.prepare(query).bind(requestOrgId(c), limit, offset).all<Site>();
   const rows = result.results || [];
   const settingsMap = await getSiteSettingsMap(c.env.DB, rows.map(site => site.id));
   const listedSites = rows.map(site =>
@@ -1001,7 +1010,8 @@ sites.get('/sites/channels/:channel', async (c) => {
     return c.json(structuredError('invalid_channel', 'Invalid channel', 400), 400);
   }
 
-  const site = await getSiteByChannel(c.env, user.id, channel);
+  const orgId = requestOrgId(c);
+  const site = orgId ? await getSiteByChannel(c.env, orgId, channel) : null;
   if (!site) {
     return c.json(structuredError('channel_not_found', 'Channel not found', 404), 404);
   }
@@ -1020,8 +1030,8 @@ sites.get('/sites/:id/files', async (c) => {
   if (!site) {
     return c.json({ error: 'Site not found' }, 404);
   }
-  if (site.user_id !== user.id) {
-    return c.json({ error: 'Not authorized' }, 403);
+  if (!orgOwnsResource(c.get('org'), site)) {
+    return c.json({ error: 'Site not found' }, 404);
   }
 
   const result = await c.env.DB.prepare(`
@@ -1048,8 +1058,8 @@ sites.get('/sites/:id', async (c) => {
   if (!site) {
     return c.json({ error: 'Site not found' }, 404);
   }
-  if (site.user_id !== user.id) {
-    return c.json({ error: 'Not authorized' }, 403);
+  if (!orgOwnsResource(c.get('org'), site)) {
+    return c.json({ error: 'Site not found' }, 404);
   }
 
   const settings = await getSiteSettings(c.env.DB, site.id);
@@ -1070,15 +1080,17 @@ sites.delete('/sites/:id', async (c) => {
     return c.json({ error: 'Authentication required' }, 401);
   }
 
-  if (site.user_id !== user?.id && !tokenCanDeleteDraft) {
-    return c.json({ error: 'Not authorized' }, 403);
+  if (!orgOwnsResource(c.get('org'), site) && !tokenCanDeleteDraft) {
+    return site.user_id
+      ? c.json({ error: 'Site not found' }, 404)
+      : c.json({ error: 'Not authorized' }, 403);
   }
 
   await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
   if (site.user_id) {
     try {
-      await c.env.DB.prepare('DELETE FROM site_channels WHERE site_id = ? AND user_id = ?')
-        .bind(site.id, site.user_id).run();
+      await c.env.DB.prepare('DELETE FROM site_channels WHERE site_id = ?')
+        .bind(site.id).run();
     } catch {
       // Older self-hosted schemas and tests may not have channels yet.
     }
@@ -1104,17 +1116,18 @@ sites.get('/s/:sitePath{.+}', async (c) => {
 function authorizeSiteMutation(
   c: AppContext,
   site: Site,
-): { ok: true; tier: Tier; userId: string | null } | { ok: false; error: string; status: 401 | 403 } {
+): { ok: true; tier: Tier; userId: string | null; orgId: string | null } | { ok: false; error: string; status: 401 | 404 } {
   const user = c.get('user');
+  const org = c.get('org');
 
   if (site.user_id) {
-    if (!user) {
+    if (!user || !org) {
       return { ok: false, error: 'Authentication required', status: 401 };
     }
-    if (user.id !== site.user_id) {
-      return { ok: false, error: 'Not authorized', status: 403 };
+    if (!orgOwnsResource(org, site)) {
+      return { ok: false, error: 'Site not found', status: 404 };
     }
-    return { ok: true, tier: user.tier, userId: user.id };
+    return { ok: true, tier: c.get('tier'), userId: user.id, orgId: org.id };
   }
 
   const token = c.req.header('X-Site-Token');
@@ -1122,7 +1135,7 @@ function authorizeSiteMutation(
     return { ok: false, error: 'Site token required', status: 401 };
   }
 
-  return { ok: true, tier: 'anonymous', userId: null };
+  return { ok: true, tier: 'anonymous', userId: null, orgId: null };
 }
 
 async function checkSiteMutationRateLimit(
@@ -1132,7 +1145,7 @@ async function checkSiteMutationRateLimit(
   limit: number,
 ): Promise<{ ok: true } | { ok: false; body: { error: string; limit: number; window: string; tier: Tier } }> {
   const identifier = getRateLimitIdentifier(
-    c.get('user'),
+    c.get('org'),
     c.req.header('CF-Connecting-IP') || null,
     c.req.header('X-Forwarded-For') || null,
   );
@@ -1323,24 +1336,24 @@ function normalizeChannel(input: string): string | null {
   return channel;
 }
 
-export async function getSiteByChannel(env: Env, userId: string, channel: string): Promise<Site | null> {
+export async function getSiteByChannel(env: Env, orgId: string, channel: string): Promise<Site | null> {
   return env.DB.prepare(`
-    SELECT s.id, s.user_id, s.name, s.root_path, s.slug, s.upload_token, s.size_bytes,
+    SELECT s.id, s.user_id, s.org_id, s.name, s.root_path, s.slug, s.upload_token, s.size_bytes,
            s.file_count, s.expected_file_count, s.expires_at, s.published_at, s.created_at,
            s.last_activity_at, s.deleted_at
     FROM site_channels sc
     JOIN sites s ON s.id = sc.site_id
-    WHERE sc.user_id = ?
+    WHERE sc.org_id = ?
       AND sc.channel = ?
       AND s.deleted_at IS NULL
       AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime('now'))
     LIMIT 1
-  `).bind(userId, channel).first<Site>();
+  `).bind(orgId, channel).first<Site>();
 }
 
 async function getSiteBySlug(env: Env, slug: string): Promise<Site | null> {
   return env.DB.prepare(`
-    SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count,
+    SELECT id, user_id, org_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count,
            expires_at, published_at, created_at, last_activity_at, deleted_at
     FROM sites
     WHERE slug = ? AND deleted_at IS NULL
@@ -1490,7 +1503,7 @@ function siteToJson(baseUrl: string) {
 
 async function getSite(env: Env, id: string): Promise<Site | null> {
   return env.DB.prepare(`
-    SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count,
+    SELECT id, user_id, org_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count,
            expires_at, published_at, created_at, last_activity_at, deleted_at
     FROM sites
     WHERE id = ? AND deleted_at IS NULL
