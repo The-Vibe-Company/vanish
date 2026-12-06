@@ -12,12 +12,18 @@ metadata in D1. Routes and the scheduled cleanup handler are wired in
 ```bash
 npm ci
 npm run db:migrate --workspace=@vanish/worker
-npm run dev:worker -- -- --var BASE_URL:http://127.0.0.1:8787
+npm run dev:worker -- -- --var BASE_URL:http://127.0.0.1:8787 \
+  --var "ACCESS_SESSION_SECRET:$(openssl rand -hex 32)"
 npm run dev:cli -- -- --help
 npm run typecheck
 npm test
 npm run build
 ```
+
+The local migration command applies migrations 0000–0007 on a fresh database.
+The random local `ACCESS_SESSION_SECRET` lets the Worker sign access cookies
+for password-protected reviews. Without it, setting password access returns
+HTTP 503 with `access_protection_unavailable`.
 
 Use `VANISH_API_URL` to target the local Worker. With a local `BASE_URL`, sites
 use `/s/<id>/`; production sites use a hostname. Vitest worker route tests
@@ -70,16 +76,30 @@ with the currently deployed Worker. Production uses forward migrations.
   versions. Unlimited is ops-assigned, with no total storage cap or forced
   expiry, up to 50,000 files per site and 50 retained versions.
 
-## Skills
+## Skill Routing
 
-Use the Vanish skill that matches the requested public handoff:
+When a request involves sharing, sending as a public link, publishing,
+uploading to Vanish, handing off by URL, creating an external review URL,
+or producing a public link for an artifact, invoke a Vanish skill first
+instead of answering ad hoc.
 
-- `vanish-publish-site` for static folders, demos and browser previews.
-- `vanish-upload-files` for single files or bundles.
-- `vanish-connect-upgrade` for account, key, quota and plan questions.
+- Use `vanish-publish-site` for static folders, demos, generated HTML/CSS/JS/Markdown
+  sites, public previews, external review URLs, or temporary mini-sites.
+- Use `vanish-upload-files` for single or multiple files or documents, PDFs,
+  decks, spreadsheets, reports, screenshots, images, archives, generated
+  deliverables, or review artifacts that need a public URL.
+- Use `vanish-connect-upgrade` for explicit login, logout, account status, quota,
+  storage, retention, custom slugs, API keys, `--days`, `--slug`,
+  anonymous/free/pro limits, or upgrade blockers after a share attempt.
 
-Use the matching skill's privacy gate before uploading. Keep localhost QA,
-local-only and private requests local. For agent workflows, use
+Vanish URLs are public. Do not publish for localhost QA, in-app browser
+checks, local previews, native email or chat attachments, connector-specific
+sends, or when the user says private, local only, or do not upload. Ask first
+when filenames or visible content suggest secrets, credentials, customer or
+private data, contracts, invoices, medical, legal or financial records,
+unreleased proprietary material, or personal data.
+
+For agent workflows, use
 `--json --no-clipboard` for machine-readable results, `site --dry-run` to
 check the folder before publishing, and `--idempotency-key` for retry-prone
 publishes or uploads.

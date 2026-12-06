@@ -49,15 +49,16 @@ The skills include a privacy gate. They should ask before publishing suspected s
 
 ## Publishing a product demo
 
-Use the CLI built from this checkout for this walkthrough. From the
-repository root, with npm dependencies installed, build it and define
-`vanish` for your Bash session. You can then switch to the demo directory.
+This walkthrough requires a `vanish-cli` release that lists `--present` and
+`--until` in `vanish site --help`. Version 0.1.24 is the planned release
+that includes the full workflow. Check your installed CLI first.
 
 ```bash
-npm run build --workspace=vanish-cli
-VANISH_CLI="$PWD/packages/cli/dist/index.js"
-vanish() { node "$VANISH_CLI" "$@"; }
+vanish site --help
 ```
+
+If either flag is missing, run `npm i -g vanish-cli@latest` and check again.
+If the latest release still lacks either flag, wait for a compatible release.
 
 Build the static output into `./demo` with `index.html` at its root. The CLI
 requires `--root` on each publish. Use a team organization on Pro or Unlimited
@@ -90,8 +91,8 @@ Preflight the folder and inspect any warnings, blocked files, or errors
 before sharing it.
 
 ```bash
-vanish site ./demo --root index.html --dry-run --json
-vanish site ./demo --root index.html --channel ao-orion --present mobile --until 2027-06-30 --json
+vanish site ./demo --root index.html --dry-run --json --no-clipboard
+vanish site ./demo --root index.html --channel ao-orion --present mobile --until 2027-06-30 --json --no-clipboard
 ```
 
 Use link access for a buyer-facing demo and set `--until` past the award
@@ -145,13 +146,13 @@ Share the password separately from the link.
 
 ```bash
 printf '%s' "$REVIEW_PASSWORD" |
-  vanish site ./review --root index.html --channel ao-orion-review --password-stdin --json
+  vanish site ./review --root index.html --channel ao-orion-review --password-stdin --json --no-clipboard
 ```
 
 The site gate returns HTTP 401 with `X-Vanish-Access: required` until the
 visitor signs in. File gates under `/f/` use `password-required` or
-`email-required` in the same header. A protected site's health endpoint
-still returns HTTP 200 while it is live.
+`email-required` in the same header. An available protected site's health
+endpoint returns HTTP 200 with `status: "protected"`.
 
 ### Let reviewers choose a direction
 
@@ -160,7 +161,7 @@ two published site IDs into `DEMO_ID` and `ALT_DEMO_ID`. Use the collection
 URL returned by the second command to share both directions together.
 
 ```bash
-vanish site ./alternative --root index.html --channel ao-orion-alt --present mobile --until 2027-06-30 --json
+vanish site ./alternative --root index.html --channel ao-orion-alt --present mobile --until 2027-06-30 --json --no-clipboard
 vanish collection create "Orion directions" "$DEMO_ID" "$ALT_DEMO_ID" --label "Editorial" --label "Minimal" --json
 ```
 
@@ -711,6 +712,21 @@ Config is read in this order:
 2. Environment variables (`VANISH_API_KEY`, `VANISH_API_URL`, `VANISH_ORG`)
 3. Config file (`~/.config/vanish/config.json`)
 4. Defaults
+
+## Development
+
+To test the CLI from source, install the repository's npm dependencies.
+From the repository root, build the CLI and define `vanish` for your Bash
+session. The function still works after switching to a demo directory.
+
+```bash
+npm ci
+npm run build --workspace=vanish-cli
+VANISH_CLI="$PWD/packages/cli/dist/index.js"
+vanish() { node "$VANISH_CLI" "$@"; }
+```
+
+See [AGENTS.md](AGENTS.md#development) for the local Worker setup.
 
 ## Self-Hosting
 

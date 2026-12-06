@@ -7,6 +7,20 @@ description: Use this skill when the user or workflow needs to publish, share, s
 
 Publish static folders through Vanish and return temporary public URLs. Use this as the primary Vanish path for Codex/Claude artifacts: browser demos, generated HTML reports, Markdown mini-sites, and shareable static folders.
 
+## Demo CLI Version
+
+The buyer-facing demo workflow and team service-key setup require a
+`vanish-cli` release that lists `--present` and `--until` in
+`vanish site --help`. Version 0.1.24 is the planned release that includes
+the full workflow.
+
+```bash
+vanish site --help
+```
+
+If either flag is missing, run `npm i -g vanish-cli@latest` and check again.
+If the latest release still lacks either flag, wait for a compatible release.
+
 ## Team / Org Key
 
 For CI or an agent sandbox, have a team org owner or admin use their personal
@@ -56,25 +70,42 @@ vanish site <folder> --root <root-file> --idempotency-key <stable-key> --json --
 
 For a tender demo, use link access with no password. Vanish sends noindex
 automatically. Set `--until` past the award date, within the organization's
-retention limit. The date is inclusive in UTC. Use the CLI built from this
-checkout as shown in the walkthrough below. Preflight the built folder and
+retention limit. The date is inclusive in UTC. Preflight the built folder and
 pass the privacy gate before publishing.
 
 ```bash
 vanish site ./demo --root index.html --dry-run --json --no-clipboard
-vanish site ./demo --root index.html --channel ao-orion --present mobile --until 2027-06-30 --json
+vanish site ./demo --root index.html --channel ao-orion --present mobile --until 2027-06-30 --json --no-clipboard
 ```
 
 Replace the example channel and date for the tender. Reuse the same channel
 and org to update a live site at its existing URL. After expiry or deletion,
 republishing to the channel creates a new generated URL. Check the public link
-in a signed-out browser and use `/.vanish/health` on the demo host to monitor it.
+in a signed-out browser.
 Append `?frame=0` to open the raw page. Preview bots get the real page.
 A page that hides its body until `self === top` can appear blank inside the
 frame. Share a password-protected internal review on a separate channel.
 
-See [Publishing a product demo](../README.md#publishing-a-product-demo) for
-rollback, visits, collections, and custom domain routes.
+To roll back, list retained versions and replace `1` with the wanted version.
+Rollback restores the files at the same URL.
+
+```bash
+vanish sites versions ao-orion --json
+vanish sites rollback ao-orion --to 1 --json
+```
+
+Use the published `url` (with trailing slash) as `DEMO_URL`, its `id` as
+`DEMO_ID`, and the API origin as `VANISH_API_URL` (`https://vanish.sh`
+for the hosted service).
+
+```bash
+vanish sites visits ao-orion --days 14 --json
+curl -fsS "${DEMO_URL}.vanish/health"
+curl -fsS "${VANISH_API_URL}/sites/${DEMO_ID}/health"
+```
+
+Health returns HTTP 200 for `live` and `protected`, HTTP 410 for expired
+or deleted sites, and HTTP 404 for unknown sites or drafts.
 
 ## Root Selection
 
