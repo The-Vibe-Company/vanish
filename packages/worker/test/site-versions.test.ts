@@ -219,7 +219,7 @@ describe('site deploy history and rollback', () => {
         rootPath: 'v1.html',
         slug: 'tender-demo',
         label: 'initial submission',
-        settings: { presentation: 'mobile', cleanUrls: false, spaFallback: true },
+        settings: { presentation: 'mobile', cleanUrls: false, spaFallback: false },
         access: { mode: 'password', password: 'buyer-password-123' },
       },
     );
@@ -339,7 +339,7 @@ describe('site deploy history and rollback', () => {
     expect(siteInfo.settings).toMatchObject({
       presentation: 'mobile',
       cleanUrls: false,
-      spaFallback: true,
+      spaFallback: false,
     });
     expect(siteInfo.versionsBytes).toBe(
       new TextEncoder().encode(v2Html).byteLength + new TextEncoder().encode(v2Js).byteLength,
@@ -959,6 +959,44 @@ describe('site deploy history and rollback', () => {
     expect(bucket.objects.has(sharedWithV5Key)).toBe(true);
     expect(await (await fetchWorker(`/s/${p1.id}/shared-with-v5.txt`)).text()).toBe('shared-payload');
     expect(await (await fetchWorker(`/s/${p1.id}/`)).text()).toBe('<h1>v5</h1>');
+  });
+
+  it('preserves static routing settings (cleanUrls, spaFallback, rewrites) across replacement and rollback', async () => {
+    const { published: p1 } = await publishNewSite(
+      PRO_KEY,
+      {
+        'index.html': '<h1>spa-v1</h1>',
+        'about.html': '<h1>about-v1</h1>',
+      },
+      {
+        slug: 'routed-demo',
+        settings: {
+          cleanUrls: true,
+          spaFallback: true,
+          rewrites: [{ source: '/legacy/*', destination: '/about.html' }],
+        },
+      },
+    );
+
+    await replaceSite(PRO_KEY, 'routed-demo', {
+      'index.html': '<h1>spa-v2</h1>',
+      'about.html': '<h1>about-v2</h1>',
+    });
+
+    // Routing works on v2 (clean URL, rewrite, SPA fallback)
+    expect(await (await fetchWorker('/s/routed-demo/about')).text()).toBe('<h1>about-v2</h1>');
+    expect(await (await fetchWorker('/s/routed-demo/legacy/old')).text()).toBe('<h1>about-v2</h1>');
+    expect(await (await fetchWorker('/s/routed-demo/client/route')).text()).toBe('<h1>spa-v2</h1>');
+
+    // Roll back to v1 -> routing settings stay intact and serve v1 files!
+    const rb = await fetchWorker(`/sites/${p1.id}/versions/1/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    });
+    expect(rb.status).toBe(200);
+    expect(await (await fetchWorker('/s/routed-demo/about')).text()).toBe('<h1>about-v1</h1>');
+    expect(await (await fetchWorker('/s/routed-demo/legacy/old')).text()).toBe('<h1>about-v1</h1>');
+    expect(await (await fetchWorker('/s/routed-demo/client/route')).text()).toBe('<h1>spa-v1</h1>');
   });
 });
 

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/middleware/auth.js';
-import type { Env, Site, SiteAccess, SiteFile, SiteVersion, SiteVersionFile, Tier, User } from '../src/types.js';
+import type { Env, Site, SiteAccess, SiteFile, SiteSettingsRow, SiteVersion, SiteVersionFile, Tier, User } from '../src/types.js';
 
 describe('site routes', () => {
   let env: Env;
@@ -857,6 +857,7 @@ class FakeDB {
   siteVersions = new Map<string, SiteVersion>();
   siteVersionFiles: SiteVersionFile[] = [];
   siteAccess = new Map<string, SiteAccess>();
+  siteSettings = new Map<string, SiteSettingsRow>();
   users = new Map<string, User>();
   apiKeys = new Map<string, User>();
   pendingR2Deletions = new Set<string>();
@@ -923,7 +924,7 @@ class FakeStatement {
     }
 
     if (sql.includes('FROM site_settings')) {
-      return null;
+      return (this.db.siteSettings.get(String(this.args[0])) || null) as T | null;
     }
 
     if (sql.includes('FROM site_version_files svf') && sql.includes('SUM(size_bytes)')) {
@@ -1146,6 +1147,36 @@ class FakeStatement {
 
   async run(): Promise<unknown> {
     const sql = normalizeSql(this.sql);
+
+    if (sql.startsWith('SELECT CASE WHEN ((SELECT rewrites_json FROM site_settings')) {
+      const settings = this.db.siteSettings.get(String(this.args[0]));
+      if ((this.args[2] && (settings?.rewrites_json ?? null) !== this.args[1]) ||
+        (this.args[5] && (settings?.not_found_path ?? null) !== this.args[4])) {
+        throw new Error("JSON path error near 'vanish_rewrites_changed'");
+      }
+      return;
+    }
+
+    if (sql.includes('INSERT INTO site_settings')) {
+      const [id, presentation, clean, spa, rewrites, notFound, keepUntil, hasPresentation, hasClean, hasSpa,
+        hasRewrites, hasNotFound, hasKeepUntil] = this.args as [
+        string, SiteSettingsRow['presentation'], number, number, string | null, string | null, string | null,
+        number, number, number, number, number, number,
+      ];
+      const existing = this.db.siteSettings.get(id);
+      this.db.siteSettings.set(id, {
+        site_id: id,
+        presentation: !existing || hasPresentation ? presentation : existing.presentation,
+        clean_urls: !existing || hasClean ? clean : existing.clean_urls,
+        spa_fallback: !existing || hasSpa ? spa : existing.spa_fallback,
+        rewrites_json: !existing || hasRewrites ? rewrites
+          : rewrites === null ? existing.rewrites_json : ` ${existing.rewrites_json?.trimStart() ?? '[]'}`,
+        not_found_path: !existing || hasNotFound ? notFound : existing.not_found_path,
+        keep_until: !existing || hasKeepUntil ? keepUntil : existing.keep_until,
+        updated_at: new Date().toISOString(),
+      });
+      return;
+    }
 
     if (sql.includes('INSERT INTO rate_limits')) {
       const [identifier, action] = this.args as [string, string];

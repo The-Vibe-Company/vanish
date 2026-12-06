@@ -17,13 +17,16 @@ import {
   prepareAccessPolicy,
 } from '../lib/site-access.js';
 import { deleteSiteObjectsAndMarkDeleted, serveSite } from '../lib/site-serve.js';
+import { decodeSiteUrlPath, findSiteFile, normalizeSiteRootPath } from '../lib/site-routing.js';
 import {
   buildUpsertSiteSettingsStatement,
   defaultSiteSettings,
   getSiteSettings,
   getSiteSettingsMap,
   hasSettingsPatch,
+  isSiteRewriteConflict,
   mergeSiteSettings,
+  prepareSiteRoutingPublish,
   upsertSiteSettings,
   validateSettingsInput,
   type SiteSettingsInput,
@@ -147,7 +150,7 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     return c.json(structuredError('invalid_json', 'Invalid JSON body', 400), 400);
   }
 
-  const rootPath = payload.rootPath ? normalizeSitePath(payload.rootPath) : null;
+  const rootPath = payload.rootPath ? normalizeSiteRootPath(payload.rootPath) : null;
   if (!rootPath) {
     return c.json(structuredError('invalid_root_path', 'rootPath is required and must be a relative file path inside the site folder', 400), 400);
   }
@@ -471,7 +474,7 @@ sites.post('/sites/:id/replacements', async (c) => {
     );
   }
 
-  const rootPath = payload.rootPath ? normalizeSitePath(payload.rootPath) : null;
+  const rootPath = payload.rootPath ? normalizeSiteRootPath(payload.rootPath) : null;
   if (!rootPath) {
     return c.json({ error: 'rootPath is required and must be a relative file path inside the site folder' }, 400);
   }
@@ -750,9 +753,7 @@ sites.post('/sites/:id/publish', async (c) => {
     return c.json({ error: 'Invalid JSON body', code: 'invalid_json' }, 400);
   }
 
-  const root = await c.env.DB.prepare(`
-    SELECT path FROM site_files WHERE site_id = ? AND path = ?
-  `).bind(site.id, site.root_path).first<{ path: string }>();
+  const root = await findSiteFile(c.env.DB, site.id, site.root_path);
 
   if (!root) {
     return c.json({ error: `Root file not uploaded: ${site.root_path}` }, 400);
@@ -789,6 +790,11 @@ sites.post('/sites/:id/publish', async (c) => {
     settingsPatch = validatedSettings.value;
   }
 
+  const routing = await prepareSiteRoutingPublish(c.env.DB, freshSite, site.id, settingsPatch ?? {});
+  if (!routing.ok) {
+    return c.json(structuredError(routing.code, routing.error, 400), 400);
+  }
+
   const preparedAccess = await preparePublishedSiteAccess(c.env, site.id, auth.userId ? auth.tier : null, payload.access);
   if (!preparedAccess.ok) {
     return c.json({ error: preparedAccess.error, code: preparedAccess.code }, preparedAccess.status);
@@ -809,6 +815,7 @@ sites.post('/sites/:id/publish', async (c) => {
       })
     : null;
   const publishStatements = [
+    ...routing.statements,
     c.env.DB.prepare(`
       UPDATE sites
       SET published_at = ?, upload_token = NULL
@@ -817,10 +824,14 @@ sites.post('/sites/:id/publish', async (c) => {
   ];
   if (versionSnapshot) publishStatements.push(...versionSnapshot.statements);
   if (preparedAccess.statement) publishStatements.push(preparedAccess.statement);
-  if (settingsPatch && hasSettingsPatch(settingsPatch)) {
-    publishStatements.push(buildUpsertSiteSettingsStatement(c.env.DB, site.id, settingsPatch));
+  try {
+    await c.env.DB.batch(publishStatements);
+  } catch (error) {
+    if (isSiteRewriteConflict(error)) {
+      return c.json(structuredError('site_rewrites_changed', 'Site routing changed during publish. Retry publish.', 409, { retryable: true }), 409);
+    }
+    throw error;
   }
-  await c.env.DB.batch(publishStatements);
   const accessResponse = await publishedAccessResponse(c.env, preparedAccess.response);
   const settings = await getSiteSettings(c.env.DB, site.id);
   const createdVersion = versionSnapshot
@@ -881,9 +892,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
 
-  const root = await c.env.DB.prepare(`
-    SELECT path FROM site_files WHERE site_id = ? AND path = ?
-  `).bind(draft.id, draft.root_path).first<{ path: string }>();
+  const root = await findSiteFile(c.env.DB, draft.id, draft.root_path);
   if (!root) {
     return c.json({ error: `Root file not uploaded: ${draft.root_path}` }, 400);
   }
@@ -932,6 +941,11 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     settingsPatch = validatedSettings.value;
   }
 
+  const routing = await prepareSiteRoutingPublish(c.env.DB, freshDraft, target.id, settingsPatch ?? {});
+  if (!routing.ok) {
+    return c.json(structuredError(routing.code, routing.error, 400), 400);
+  }
+
   const preparedAccess = await preparePublishedSiteAccess(c.env, target.id, user.tier, payload.access);
   if (!preparedAccess.ok) {
     return c.json({ error: preparedAccess.error, code: preparedAccess.code }, preparedAccess.status);
@@ -955,7 +969,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       })
     : null;
 
-  const replacementStatements: D1PreparedStatement[] = [];
+  const replacementStatements: D1PreparedStatement[] = [...routing.statements];
   if (versionsKept === 0) {
     replacementStatements.push(
       c.env.DB.prepare(`
@@ -1008,12 +1022,12 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     replacementStatements.push(...buildPruneSiteVersionsStatements(c.env.DB, target.id, versionsKept));
   }
   if (preparedAccess.statement) replacementStatements.push(preparedAccess.statement);
-  if (settingsPatch && hasSettingsPatch(settingsPatch)) {
-    replacementStatements.push(buildUpsertSiteSettingsStatement(c.env.DB, target.id, settingsPatch));
-  }
   try {
     await c.env.DB.batch(replacementStatements);
   } catch (error) {
+    if (isSiteRewriteConflict(error)) {
+      return c.json(structuredError('site_rewrites_changed', 'Site routing changed during publish. Retry publish.', 409, { retryable: true }), 409);
+    }
     if (isNamespaceClaimConflict(error)) {
       return c.json({
         error: `Slug "${patch.slug}" is reserved as a Vanish namespace`,
@@ -1200,12 +1214,13 @@ sites.get('/s/:sitePath{.+}', async (c) => {
     return c.json({ error: 'Not found' }, 404);
   }
 
-  const [identifier, ...pathParts] = c.req.param('sitePath').split('/');
+  const pathname = new URL(c.req.url).pathname;
+  const [identifier, ...pathParts] = pathname.slice('/s/'.length).split('/');
   return serveSite(
     c,
-    identifier,
+    decodeSiteUrlPath(identifier) ?? identifier,
     pathParts.length > 0 ? '/' + pathParts.join('/') : '/',
-    new URL(c.req.url).pathname,
+    pathname,
   );
 });
 
@@ -1342,7 +1357,7 @@ async function validateSiteConfigPatch(
 
   let rootPath = site.root_path;
   if (payload.rootPath !== undefined) {
-    const normalizedRootPath = normalizeSitePath(payload.rootPath);
+    const normalizedRootPath = normalizeSiteRootPath(payload.rootPath);
     if (!normalizedRootPath) {
       return { ok: false, error: 'rootPath must be a relative file path inside the site folder', status: 400 };
     }
