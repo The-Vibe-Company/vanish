@@ -47,6 +47,125 @@ Recommended routing for coding agents:
 
 The skills include a privacy gate. They should ask before publishing suspected secrets, credentials, customer data, private documents, source maps, or unreleased proprietary material.
 
+## Publishing a product demo
+
+Build the static output into `./demo` with `index.html` at its root. Use an
+organization on Pro or Unlimited for a tender that needs to stay live beyond
+48 hours. Pick a stable channel for the tender, such as `ao-orion`.
+
+### Set up the CI key
+
+An org owner or admin creates a service key from an authenticated workstation.
+Replace `your-org` with the demo organization's slug.
+
+```bash
+vanish keys create --org your-org --service --name tender-demo-ci --json
+```
+
+Store the returned `api_key` directly in your secret store and expose it to
+CI as `VANISH_API_KEY`. The key already selects the org. In The Vibe Company's
+Armada org, bind the org-scoped vault secret named `VANISH_API_KEY` in the
+launch template's secrets. Use only the environment key in CI and agent
+sandboxes. Never run `vanish login` in a sandbox. Check the org and plan
+before publishing.
+
+```bash
+vanish status --json
+```
+
+### Publish, update, and roll back
+
+Preflight the folder and inspect any warnings, blocked files, or errors
+before sharing it.
+
+```bash
+vanish site ./demo --dry-run --json
+vanish site ./demo --channel ao-orion --present mobile --until 2027-06-30 --json
+```
+
+Use link access for a buyer-facing demo and set `--until` past the award
+date, within the plan's retention limit. The example expires at the end of
+June 30, 2027 UTC. Vanish sends `X-Robots-Tag: noindex, nofollow, noarchive`
+automatically. Anyone with the URL can open a link-access demo.
+
+Save the returned `url` and `id`. Check the buyer's view in a signed-out
+browser. On a desktop browser, mobile presentation can wrap the page in a
+phone frame. Append `?frame=0` to open the raw page. Link preview bots get
+the real page. A classic anti-clickjacking snippet that hides the body until
+`self === top` can leave a blank iframe. Open the raw URL in that case.
+
+After rebuilding `./demo`, rerun the same publish command to update in place.
+Keep the same org and channel. To recover an earlier build, list versions
+and choose the number to restore. The following restores version 1 if it
+is still retained.
+
+```bash
+vanish sites versions ao-orion --json
+vanish sites rollback ao-orion --to 1 --json
+```
+
+Rollback adds a deploy version at the same URL and keeps the current
+presentation, routing, expiry, and access settings.
+
+### Monitor the link
+
+Set `DEMO_URL` to the published `url` (including the trailing slash),
+`DEMO_ID` to its `id`, and `VANISH_API_URL` to the API origin
+(`https://vanish.sh` for the hosted service). The two public health checks
+report availability and remaining days without adding visits.
+
+```bash
+curl -fsS "${DEMO_URL}.vanish/health"
+curl -fsS "${VANISH_API_URL}/sites/${DEMO_ID}/health"
+vanish sites visits ao-orion --days 14 --json
+```
+
+See [Site visits](#site-visits) for which opens count. A new report has
+`total: 0` and an empty `byDay` until a qualifying navigation. Health
+returns HTTP 410 when the demo has expired or been deleted, and HTTP 404
+for an unknown or draft site.
+
+### Share a protected internal review
+
+Build the internal version into `./review`. Publish it to its own channel
+with a password supplied through the secret variable `REVIEW_PASSWORD`.
+Share the password separately from the link.
+
+```bash
+printf '%s' "$REVIEW_PASSWORD" |
+  vanish site ./review --channel ao-orion-review --password-stdin --json
+```
+
+The site gate returns HTTP 401 with `X-Vanish-Access: required` until the
+visitor signs in. File gates under `/f/` use `password-required` or
+`email-required` in the same header. A protected site's health endpoint
+still returns HTTP 200 while it is live.
+
+### Let reviewers choose a direction
+
+Publish another static build to a separate channel in the same org. Put the
+two published site IDs into `DEMO_ID` and `ALT_DEMO_ID`. Use the collection
+URL returned by the second command to share both directions together.
+
+```bash
+vanish site ./alternative --channel ao-orion-alt --present mobile --until 2027-06-30 --json
+vanish collection create "Orion directions" "$DEMO_ID" "$ALT_DEMO_ID" --label "Editorial" --label "Minimal" --json
+```
+
+### Use a custom domain route
+
+If the org already has a verified route under its namespace or a custom
+domain, attach it to the tender channel. This changes what the route serves.
+Use a route reserved for this demo. To provision a new route, see
+[Custom domains](#custom-domains) for the namespace, DNS, and TLS setup.
+
+```bash
+vanish domains attach orion.studio.example.com --channel ao-orion --json
+```
+
+Use the returned URL once the route is active. The hostname follows later
+publishes and rollbacks on the same channel and supports `/.vanish/health`.
+
 ## Mini-Sites
 
 Publish a folder:
@@ -147,7 +266,7 @@ Agent-safe preflight:
 vanish site ./demo --root index.html --dry-run --json --no-clipboard
 ```
 
-Stable owner-scoped channels create the first URL, then update it on later runs:
+Stable organization-scoped channels create the first URL, then update it on later runs:
 
 ```bash
 vanish site ./demo --root index.html --channel pr-42 --verify --json --no-clipboard
@@ -202,6 +321,7 @@ How it is served (same URL, same host, so access cookies and custom domains just
 - The address bar follows in-frame navigation, including hash routes such as `#e=ecran`, so a copied deep link reopens on the same screen.
 - Visitors can switch between mobile, tablet, desktop and full screen, and open a QR code of the page's clean URL ("Open on my phone" / "Ouvrir sur mon téléphone", picked from `Accept-Language`); a phone gets the page itself. The QR code is rendered on the server as inline SVG. The showcase loads no external resources and never shows the product name: the desktop frame's address field shows the host only for custom domains.
 - The framed page runs in a sandboxed iframe that allows scripts, same-origin access, forms, popups, modals, downloads and user-clicked `target="_top"` links, but blocks scripted top navigation, so frame-busting code (`if (top !== self) top.location = ...`) stays inside the frame instead of reloading the showcase. As a second safety net, a second scripted load of the showcase within 3 seconds in the same tab falls back to the page with `?frame=0`.
+- A page that hides its body until `self === top` may stay blank inside the frame. Open the raw page with `?frame=0`.
 - A site whose service worker answers navigations cache-first may show without the frame on later visits, because the worker serves the cached page before the request reaches Vanish.
 - Site visits count the showcase page as the visit; the framed page load is not counted again. SPA fallback routes are framed too; custom 404 pages never are.
 - The showcase sends the same `noindex` and `no-referrer` headers as the site, `Cache-Control: private, no-store`, and never `X-Frame-Options`. HTML pages of presented sites add `Vary: Sec-Fetch-Dest`.

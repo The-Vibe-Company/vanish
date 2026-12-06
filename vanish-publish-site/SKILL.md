@@ -12,7 +12,9 @@ Publish static folders through Vanish and return temporary public URLs. Use this
 For CI or an agent sandbox, have an org owner or admin run
 `vanish keys create --org <slug> --service --name <name>` outside the sandbox
 and inject the returned key as the secret environment variable `VANISH_API_KEY`.
-The key already selects its org. Agents in sandboxes must never run
+In The Vibe Company's Armada org, bind the org-scoped vault secret named
+`VANISH_API_KEY` in the launch template's secrets. The environment key
+already selects its org. Agents in sandboxes must never run
 `vanish login`; if the key is missing, ask for it through the sandbox's secret
 configuration. Use `vanish status --json` to check the active org and plan.
 
@@ -49,6 +51,28 @@ If the agent may retry the same publish after network failure, include a stable 
 vanish site <folder> --root <root-file> --idempotency-key <stable-key> --json --no-clipboard
 ```
 
+## Buyer-Facing Demo
+
+For a tender demo, use link access with no password. Vanish sends noindex
+automatically. Set `--until` past the award date, within the organization's
+retention limit. The date is inclusive in UTC. Preflight the built folder
+and pass the privacy gate before publishing.
+
+```bash
+vanish site ./demo --dry-run --json --no-clipboard
+vanish site ./demo --channel ao-orion --present mobile --until 2027-06-30 --json
+```
+
+Replace the example channel and date for the tender. Reuse the same channel
+and org to update the existing URL. Check the public link in a signed-out
+browser and use `/.vanish/health` on the demo host to monitor it.
+Append `?frame=0` to open the raw page. Preview bots get the real page.
+A page that hides its body until `self === top` can appear blank inside the
+frame. Share a password-protected internal review on a separate channel.
+
+See [Publishing a product demo](../README.md#publishing-a-product-demo) for
+rollback, visits, collections, and custom domain routes.
+
 ## Root Selection
 
 - Prefer `index.html` when present.
@@ -65,7 +89,7 @@ Use this when the user asks to replace or refresh a known Vanish mini-site:
 vanish site <folder> --root <root-file> --update <site-id-or-slug> --json --no-clipboard
 ```
 
-`--update` requires login and ownership. If it fails for auth, route to `vanish-connect-upgrade`.
+`--update` requires authentication in the organization that owns the site. If it fails for auth, route to `vanish-connect-upgrade`.
 
 For durable agent-owned URLs, prefer channels over manually remembering site IDs:
 
@@ -73,7 +97,7 @@ For durable agent-owned URLs, prefer channels over manually remembering site IDs
 vanish site <folder> --root <root-file> --channel <name> --json --no-clipboard
 ```
 
-Channels are owner-scoped and require login. They create the first site, then update the same public URL on later runs.
+Channels are organization-scoped and require authentication. They create the first site, then update the same public URL on later runs.
 
 ## Paid Plan Options
 

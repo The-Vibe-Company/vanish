@@ -1,0 +1,103 @@
+# Vanish repository guide
+
+Vanish publishes static folders and files to shareable URLs. This npm workspaces
+repo contains `packages/cli` (the Node.js `vanish-cli` package, with a Commander
+entry point in `src/index.ts`) and `packages/worker` (a private Cloudflare Worker).
+The CLI calls the Hono API over HTTPS. The Worker stores objects in R2 and
+metadata in D1. Routes and the scheduled cleanup handler are wired in
+`packages/worker/src/index.ts`.
+
+## Development
+
+```bash
+npm ci
+npm run db:migrate --workspace=@vanish/worker
+npm run dev:worker                    # Wrangler, port 8787
+npm run dev:cli -- --help             # run the TypeScript CLI from this checkout
+npm run typecheck
+npm test
+npm run build
+```
+
+Use `VANISH_API_URL` to target the local Worker. With a local `BASE_URL`, sites
+use `/s/<id>/`; production sites use a hostname. Vitest worker route tests
+call `worker.fetch(new Request(...), env, ctx)` with local test bindings.
+See `packages/worker/test/sites-route.test.ts` and
+`packages/worker/test/helpers/sqlite-d1.ts`. Test new behavior through its
+public seam and run `npm run typecheck && npm test` before pushing. Use
+Conventional Commits (Husky and commitlint) and
+`.agents/skills/review-code-dev` to review the diff.
+
+## D1 migrations and deployments
+
+Put each schema change in a new numbered migration under
+`packages/worker/migrations/` and reflect the same change in
+`packages/worker/src/db/schema.sql`, which the worker tests load directly.
+A merge to `main` triggers production migrations before the Worker deploys
+(`.github/workflows/ci.yml`). Keep migrations additive and backward compatible
+with the currently deployed Worker. Production uses forward migrations.
+
+## Site publishing and ownership
+
+- The active organization owns sites, uploads, bundles, channels, domains,
+  collections and API keys. Resources retain their creator ID. Every account
+  has a personal organization. The bearer key determines the active org and
+  effective plan. Use `orgOwnsResource` and `requestOrgId` from
+  `packages/worker/src/lib/orgs.ts` for authorization and org-scoped queries.
+  Storage and authenticated rate limits are shared by org.
+- Owners and admins can create org service keys. Service keys act as org
+  members and survive their creator leaving. Agents and CI authenticate with
+  the secret environment variable `VANISH_API_KEY`. In The Vibe Company's
+  Armada org, bind the org-scoped vault secret `VANISH_API_KEY` in the launch
+  template's secrets. Never run `vanish login` in a sandbox.
+- A channel maps a name to a site within the active org. Publishing to the
+  same channel replaces its contents at the existing URL. The channel table
+  also retains its legacy per-user uniqueness constraint, so a cross-org
+  name collision can require a different name. Active custom domain routes
+  follow their configured channel.
+- Presentation and routing are site settings. Version rollback restores
+  files and the root path at the same URL and preserves settings and access.
+  Collections group published sites from the same org for comparison.
+- Public site health endpoints are `GET /sites/:id/health` and
+  `GET /.vanish/health` on the site host. A site access gate returns HTTP 401
+  with `X-Vanish-Access: required`. File gates under `/f/` use
+  `password-required` or `email-required` in that header.
+- The limits live in `TIER_LIMITS` and `DOMAIN_LIMITS` in
+  `packages/worker/src/types.ts`. Anonymous sites allow 100 files and expire
+  after 24 hours. Free has 50 MB of org storage, 500 files per site, 48-hour
+  expiry and 3 retained versions. Pro has 10 GB, 5,000 files per site,
+  30-day default expiry, up to 365 days of custom retention and 20 retained
+  versions. Unlimited is ops-assigned, with no total storage cap or forced
+  expiry, up to 50,000 files per site and 50 retained versions.
+
+## Skills
+
+Use the Vanish skill that matches the requested public handoff:
+
+- `vanish-publish-site` for static folders, demos and browser previews.
+- `vanish-upload-files` for single files or bundles.
+- `vanish-connect-upgrade` for account, key, quota and plan questions.
+
+Use the publish skill's privacy gate before uploading. Keep localhost QA,
+local-only and private requests local. For agent workflows, use
+`--json --no-clipboard` for machine-readable results, `site --dry-run` to
+check the folder before publishing, and `--idempotency-key` for retry-prone
+publishes or uploads.
+
+## OpenBoard
+
+Board API is https://openboard.thevibecompany.co/api/tvc/main. The default
+task channel is `vanish`.
+
+```text
+ob whoami
+ob tasks claim <id>
+ob read <id>
+ob tasks renew <id>
+ob reply <id> "<update + PR URL>"
+ob tasks complete <id>
+```
+
+Renew the lease about every 10 minutes. Use `OpenBoard #<id>` in PR bodies,
+never `Closes #<id>`. Post progress and the PR URL on the task. The Captain
+merges and completes the task after the merge.
