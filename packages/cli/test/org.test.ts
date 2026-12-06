@@ -172,12 +172,91 @@ describe('organization CLI', () => {
     routes = call => call.method === 'GET'
       ? Response.json({ members: [member] })
       : Response.json({ ok: true, org: 'studio', user_id: member.user_id });
-    expect(await cli('org', 'remove', '@bob', '--json')).toBe(0);
+    expect(await cli('org', 'remove', '@bob', '--yes', '--json')).toBe(0);
     expect(calls[1]).toMatchObject({ method: 'DELETE', path: '/orgs/studio/members/u_bob' });
     expect(jsonOutput()).toMatchObject({ ok: true });
-    expect(await cli('org', 'remove', 'unknown', '--json')).toBe(1);
+    expect(await cli('org', 'remove', 'unknown', '--yes', '--json')).toBe(1);
     expect(jsonOutput()).toMatchObject({ code: 'member_not_found', status: 404 });
     expect(calls.filter(call => call.method === 'DELETE')).toHaveLength(1);
+  });
+
+  it('uses the environment key org for member operations and honors explicit --org', async () => {
+    writeFileSync(configPath, JSON.stringify({ api_key: 'vnsh_alice', org: 'studio' }));
+    vi.stubEnv('VANISH_API_KEY', 'vnsh_env');
+    routes = ({ path, key }) => {
+      expect(key).toBe('Bearer vnsh_env');
+      if (path === '/me') return Response.json(profile());
+      if (path.endsWith('/members')) return Response.json({ members: [member] });
+      return Response.json({ ok: true, invite: { org: personal.slug }, token: 'fixture-invite' });
+    };
+
+    expect(await cli('org', 'members', '--json')).toBe(0);
+    expect(calls.at(-1)?.path).toBe('/orgs/~alice/members');
+    expect(await cli('org', 'invite', 'Bob', '--json')).toBe(0);
+    expect(calls.at(-1)?.path).toBe('/orgs/~alice/invites');
+    expect(await cli('org', 'remove', 'Bob', '--yes', '--json')).toBe(0);
+    expect(calls.at(-1)?.path).toBe('/orgs/~alice/members/u_bob');
+
+    expect(await cli('org', 'members', 'personal', '--org', 'studio', '--json')).toBe(0);
+    expect(await cli('org', 'invite', 'Bob', '--org', 'studio', '--json')).toBe(0);
+    expect(await cli('org', 'remove', 'Bob', '--org', 'studio', '--yes', '--json')).toBe(0);
+    expect(calls.slice(-4).map(call => call.path)).toEqual([
+      '/orgs/studio/members', '/orgs/studio/invites', '/orgs/studio/members', '/orgs/studio/members/u_bob',
+    ]);
+  });
+
+  it('requires confirmation before removing a member or changing their role', async () => {
+    routes = ({ method }) => method === 'PATCH'
+      ? Response.json({ member: { ...member, role: 'admin' } })
+      : Response.json({ members: [member] });
+
+    expect(await cli('org', 'remove', 'Bob', '--org', 'studio', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({ code: 'confirmation_required' });
+    expect(await cli('org', 'role', 'Bob', 'admin', '--org', 'studio', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({ code: 'confirmation_required' });
+    expect(calls.map(call => call.method)).toEqual(['GET', 'GET']);
+
+    expect(await cli('org', 'role', 'Bob', 'admin', '--org', 'studio', '--yes', '--json')).toBe(0);
+    expect(calls.at(-1)).toMatchObject({ method: 'PATCH', path: '/orgs/studio/members/u_bob', body: { role: 'admin' } });
+    expect(jsonOutput()).toEqual({ member: { ...member, role: 'admin' } });
+  });
+
+  it('prints the exact invitation command and lets the recipient accept it', async () => {
+    routes = ({ path }) => path === '/orgs/studio/invites'
+      ? Response.json({ invite: { expires_at: '2026-12-13T10:00:00Z' }, token: 'vnsi_fixture' })
+      : Response.json({ org: { ...team, role: 'member' } });
+    expect(await cli('org', 'invite', 'Bob', '--org', 'studio')).toBe(0);
+    expect(stdout).toHaveBeenCalledExactlyOnceWith('vanish org accept vnsi_fixture');
+
+    vi.stubEnv('VANISH_API_KEY', 'vnsh_bob');
+    expect(await cli('org', 'accept', 'vnsi_fixture', '--json')).toBe(0);
+    expect(calls.at(-1)).toMatchObject({
+      method: 'POST', path: '/orgs/invites/accept', body: { token: 'vnsi_fixture' }, key: 'Bearer vnsh_bob',
+    });
+    expect(jsonOutput()).toMatchObject({ org: { slug: 'studio', role: 'member' } });
+  });
+
+  it('gives the recovery command when the saved org is no longer a membership', async () => {
+    writeFileSync(configPath, JSON.stringify({ api_key: 'vnsh_alice', org: 'studio' }));
+    routes = () => Response.json({ ...profile(), orgs: [personal] });
+    expect(await cli('sites', 'ls', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({
+      code: 'org_not_found', message: expect.stringContaining('vanish org use personal'),
+    });
+    expect(calls.map(call => call.path)).toEqual(['/me']);
+  });
+
+  it('continues a resource listing when optional org lookup for an env key fails', async () => {
+    vi.stubEnv('VANISH_API_KEY', 'vnsh_env');
+    routes = ({ path }) => path === '/me'
+      ? Response.json({ error: 'Unavailable' }, { status: 503 })
+      : Response.json({ sites: [] });
+    expect(await cli('sites', 'ls')).toBe(0);
+    expect(stdout).toHaveBeenCalledWith('No sites found.');
+    expect(calls.map(call => call.path)).toEqual(['/me', '/sites']);
+    calls.length = 0;
+    expect(await cli('sites', 'ls', '--json')).toBe(0);
+    expect(calls.map(call => call.path)).toEqual(['/sites']);
   });
 
   it('creates a service key once and preserves personal key creation', async () => {
@@ -286,6 +365,7 @@ describe('organization CLI', () => {
     expect(await cli('status')).toBe(0);
     expect(stdout).toHaveBeenCalledWith('Org: studio');
     expect(stdout).toHaveBeenCalledWith('Plan: unlimited');
+    expect(stdout).toHaveBeenCalledWith('Tier: unlimited');
     expect(stdout).toHaveBeenCalledWith('Retention: no automatic expiry (set --days for custom retention)');
 
     vi.stubEnv('VANISH_ORG', 'other');

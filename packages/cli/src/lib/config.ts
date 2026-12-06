@@ -44,10 +44,11 @@ export function loadConfig(): VanishConfig {
   if (activeConfig) return activeConfig;
 
   const file = readConfig();
+  const envKey = process.env.VANISH_API_KEY;
   return {
-    api_key: process.env.VANISH_API_KEY || file.api_key,
+    api_key: envKey || file.api_key,
     api_url: process.env.VANISH_API_URL || file.api_url || DEFAULT_API_URL,
-    org: process.env.VANISH_ORG || file.org,
+    org: process.env.VANISH_ORG || (envKey ? undefined : file.org),
   };
 }
 

@@ -1005,6 +1005,14 @@ export class VanishClient {
     return this.orgRequest(`/orgs/${encodeURIComponent(org)}/members/${encodeURIComponent(userId)}`, 'DELETE');
   }
 
+  acceptOrgInvite(token: string): Promise<{ org: OrgInfo }> {
+    return this.orgRequest('/orgs/invites/accept', 'POST', { token });
+  }
+
+  setOrgMemberRole(org: string, userId: string, role: OrgRole): Promise<{ member: OrgMember }> {
+    return this.orgRequest(`/orgs/${encodeURIComponent(org)}/members/${encodeURIComponent(userId)}`, 'PATCH', { role });
+  }
+
   private async orgRequest<T>(path: string, method = 'GET', body?: object): Promise<T> {
     const response = await fetch(`${this.apiUrl}${path}`, {
       method,

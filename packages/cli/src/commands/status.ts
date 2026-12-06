@@ -20,11 +20,10 @@ export async function statusCommand(options: { json?: boolean }): Promise<void> 
       return;
     }
 
+    console.log(`Tier: ${me.tier}`);
     if (me.org) {
       console.log(`Org: ${me.org.personal ? 'Personal' : me.org.slug}`);
       console.log(`Plan: ${me.org.plan}`);
-    } else {
-      console.log(`Tier: ${me.tier}`);
     }
 
     if (me.limits.maxTotalStorage) {

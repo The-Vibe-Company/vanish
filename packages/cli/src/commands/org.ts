@@ -1,14 +1,24 @@
+import { createInterface } from 'node:readline/promises';
 import { VanishApiError, VanishClient, type OrgInfo } from '../lib/api-client.js';
 import { loadConfig, loadOrgKey, saveConfig, saveOrgKey, setActiveConfig, storedOrgKeys, withOrgConfigLock, type VanishConfig } from '../lib/config.js';
 import { CliExit, fail, failWithUnknownError, type JsonErrorOptions } from '../lib/output.js';
 
+interface TargetOptions extends JsonErrorOptions {
+  org?: string;
+}
+
+interface MemberChangeOptions extends TargetOptions {
+  yes?: boolean;
+}
+
 export async function orgListCommand(options: JsonErrorOptions): Promise<void> {
   await runOrgCommand(options, async (client, config) => {
     const result = await client.listOrgs();
-    const preference = process.env.VANISH_API_KEY ? undefined : config.org;
-    const selected = preference === 'personal'
-      ? result.orgs.find(org => org.personal)?.slug
-      : result.orgs.find(org => org.slug === preference)?.slug;
+    const preference = config.org;
+    if (process.env.VANISH_API_KEY && preference) {
+      assertKeyOrg(result.orgs.find(org => org.slug === result.current), preference, options);
+    }
+    const selected = result.orgs.find(org => matchesOrg(org, preference))?.slug;
     const current = selected ?? result.current;
     const orgs = result.orgs.map(org => ({ ...org, current: org.slug === current }));
 
@@ -49,9 +59,9 @@ export async function orgUseCommand(slug: string, options: JsonErrorOptions): Pr
   });
 }
 
-export async function orgMembersCommand(slug: string | undefined, options: JsonErrorOptions): Promise<void> {
+export async function orgMembersCommand(slug: string | undefined, options: TargetOptions): Promise<void> {
   await runOrgCommand(options, async (client, config) => {
-    const org = slug ?? await selectedOrg(client, config);
+    const org = await selectedOrg(client, config, options, slug);
     const result = await client.listOrgMembers(org);
     if (options.json) {
       printJson(result);
@@ -65,7 +75,7 @@ export async function orgMembersCommand(slug: string | undefined, options: JsonE
   });
 }
 
-export async function orgInviteCommand(user: string, options: JsonErrorOptions & { role?: string }): Promise<void> {
+export async function orgInviteCommand(user: string, options: TargetOptions & { role?: string }): Promise<void> {
   const role = options.role ?? 'member';
   if (role !== 'member' && role !== 'admin') {
     fail('Role must be member or admin.', options, 'invalid_role');
@@ -76,36 +86,83 @@ export async function orgInviteCommand(user: string, options: JsonErrorOptions &
   }
 
   await runOrgCommand(options, async (client, config) => {
-    const org = await selectedOrg(client, config);
+    const org = await selectedOrg(client, config, options);
     const identity = recipient.includes('@') ? { email: recipient } : { github_username: recipient };
     const result = await client.inviteOrgMember(org, identity, role);
     if (options.json) {
       printJson(result);
     } else {
-      console.log(result.token);
+      console.log(`vanish org accept ${result.token}`);
       console.error(`Invite for ${recipient} to ${org} expires at ${result.invite.expires_at}. ${result.message}`);
     }
   });
 }
 
-export async function orgRemoveCommand(user: string, options: JsonErrorOptions): Promise<void> {
+export async function orgAcceptCommand(token: string, options: JsonErrorOptions): Promise<void> {
+  await runOrgCommand(options, async client => {
+    const result = await client.acceptOrgInvite(token);
+    if (options.json) printJson(result);
+    else console.log(`Joined org ${result.org.slug} as ${result.org.role}.`);
+  });
+}
+
+export async function orgRemoveCommand(user: string, options: MemberChangeOptions): Promise<void> {
   await runOrgCommand(options, async (client, config) => {
-    const org = await selectedOrg(client, config);
-    const { members } = await client.listOrgMembers(org);
-    const handle = user.replace(/^@/, '').toLowerCase();
-    const member = members.find(item => item.user_id === user)
-      ?? members.find(item => item.username?.toLowerCase() === handle)
-      ?? members.find(item => item.email?.toLowerCase() === handle);
-    if (!member) {
-      throw new VanishApiError(`Member "${user}" not found in ${org}.`, {
-        error: 'Member not found', code: 'member_not_found', status: 404,
-      });
-    }
+    const org = await selectedOrg(client, config, options);
+    const member = await findMember(client, org, user);
+    await confirmMemberChange(`Remove ${member.username ?? member.user_id} from ${org}?`, options);
 
     const result = await client.removeOrgMember(org, member.user_id);
     if (options.json) printJson(result);
     else console.log(`Removed ${user} from ${org}.`);
   });
+}
+
+export async function orgRoleCommand(user: string, role: string, options: MemberChangeOptions): Promise<void> {
+  if (role !== 'owner' && role !== 'admin' && role !== 'member') {
+    fail('Role must be owner, admin, or member.', options, 'invalid_role');
+  }
+  await runOrgCommand(options, async (client, config) => {
+    const org = await selectedOrg(client, config, options);
+    const member = await findMember(client, org, user);
+    await confirmMemberChange(`Change ${member.username ?? member.user_id}'s role in ${org} from ${member.role} to ${role}?`, options);
+
+    const result = await client.setOrgMemberRole(org, member.user_id, role);
+    if (options.json) printJson(result);
+    else console.log(`Set ${user}'s role in ${org} to ${result.member.role}.`);
+  });
+}
+
+async function findMember(client: VanishClient, org: string, user: string) {
+  const { members } = await client.listOrgMembers(org);
+  const handle = user.replace(/^@/, '').toLowerCase();
+  const member = members.find(item => item.user_id === user)
+    ?? members.find(item => item.username?.toLowerCase() === handle)
+    ?? members.find(item => item.email?.toLowerCase() === handle);
+  if (!member) {
+    throw new VanishApiError(`Member "${user}" not found in ${org}.`, {
+      error: 'Member not found', code: 'member_not_found', status: 404,
+    });
+  }
+  return member;
+}
+
+async function confirmMemberChange(prompt: string, options: MemberChangeOptions): Promise<void> {
+  if (options.yes) return;
+  if (!process.stdin.isTTY) {
+    fail('Pass --yes to confirm this membership change in a non-interactive shell.', options, 'confirmation_required');
+  }
+
+  const terminal = createInterface({ input: process.stdin, output: process.stderr });
+  let answer: string;
+  try {
+    answer = await terminal.question(`${prompt} [y/N] `);
+  } finally {
+    terminal.close();
+  }
+  if (!/^y(es)?$/i.test(answer.trim())) {
+    fail('Membership change cancelled.', options, 'cancelled');
+  }
 }
 
 /** Resolve the bearer before invoking commands that operate on org resources. */
@@ -125,22 +182,19 @@ export async function prepareOrgContext(
     const client = new VanishClient(config);
     let active = config;
     let org: OrgInfo | undefined;
-    if (process.env.VANISH_API_KEY) {
-      if (showOrg || process.env.VANISH_ORG) {
+    const preference = config.org;
+    if (preference) {
+      if (process.env.VANISH_API_KEY) {
         org = (await client.me()).org;
+        assertKeyOrg(org, preference, options);
+      } else {
+        const scoped = await configForOrg(config, client, preference, false);
+        active = scoped.config;
+        org = scoped.org;
       }
-      if (process.env.VANISH_ORG) {
-        assertKeyOrg(org, config.org, options);
-      }
-    } else if (config.org) {
-      const scoped = await configForOrg(config, client, config.org, false);
-      active = scoped.config;
-      org = scoped.org;
-    }
-
-    if (!org && options.idempotencyKey) {
+    } else if (options.idempotencyKey) {
       org = (await client.me()).org;
-    } else if (!org && showOrg && !options.json) {
+    } else if (showOrg && !options.json) {
       org = (await client.me().catch(() => undefined))?.org;
     }
     setActiveConfig({ ...active, idempotencyOrg: org?.personal === false ? org.slug : undefined });
@@ -175,7 +229,8 @@ async function configForOrg(
 
   const target = me.orgs?.find(item => matchesOrg(item, org));
   if (!target) {
-    throw new VanishApiError(`Org "${org}" not found among your memberships.`, {
+    const recovery = mayCreateKey ? '' : ' Run \`vanish org use personal\` to switch to your personal org.';
+    throw new VanishApiError(`Org "${org}" not found among your memberships.${recovery}`, {
       error: 'Org not found', code: 'org_not_found', status: 404,
     });
   }
@@ -225,9 +280,21 @@ function matchesOrg(org: OrgInfo | undefined, slug: string | undefined): boolean
   return Boolean(org && (org.slug === slug || (slug === 'personal' && org.personal)));
 }
 
-async function selectedOrg(client: VanishClient, config: VanishConfig): Promise<string> {
-  if (config.org) return config.org;
-  return (await client.me()).org?.slug ?? 'personal';
+async function selectedOrg(
+  client: VanishClient,
+  config: VanishConfig,
+  options: TargetOptions,
+  positionalOrg?: string,
+): Promise<string> {
+  const explicit = options.org ?? positionalOrg;
+  if (explicit) return explicit;
+
+  const preference = config.org;
+  if (preference && !process.env.VANISH_API_KEY) return preference;
+
+  const bound = (await client.me()).org;
+  if (preference) assertKeyOrg(bound, preference, options);
+  return bound?.slug ?? 'personal';
 }
 
 async function runOrgCommand(

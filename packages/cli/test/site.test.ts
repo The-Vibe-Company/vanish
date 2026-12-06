@@ -353,13 +353,16 @@ describe('siteCommand', () => {
     });
   });
 
-  it('publishes a Pro channel and provisions its custom domain', async () => {
+  it.each([
+    ['pro', 365],
+    ['unlimited', 400],
+  ])('publishes a %s channel with a custom slug, retention and domain', async (tier, days) => {
     mocks.loadConfig.mockReturnValue({ api_url: 'https://vanish.test', api_key: 'vnsh_key' });
     mocks.client.me.mockResolvedValue({
       id: 'user1',
       username: 'stan',
       email: null,
-      tier: 'pro',
+      tier,
       created_at: '2026-05-10T00:00:00.000Z',
       stats: { total_uploads: 0, total_sites: 0, total_bytes: 0 },
       limits: {
@@ -377,12 +380,14 @@ describe('siteCommand', () => {
     await siteCommand(dir, {
       root: 'index.html',
       channel: 'client-preview',
+      slug: 'client-project',
+      days,
       domain: 'preview.example.com',
       json: true,
       clipboard: false,
     });
 
-    expect(mocks.client.createSite).toHaveBeenCalledWith(expect.objectContaining({ channel: 'client-preview' }));
+    expect(mocks.client.createSite).toHaveBeenCalledWith(expect.objectContaining({ channel: 'client-preview', slug: 'client-project', days }));
     expect(mocks.client.createDomain).toHaveBeenCalledWith('preview.example.com', 'client-preview');
     expect(mocks.client.createDomain.mock.invocationCallOrder[0])
       .toBeLessThan(mocks.client.publishSite.mock.invocationCallOrder[0]);

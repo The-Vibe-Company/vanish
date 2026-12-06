@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { isPaidTier } from './lib/api-client.js';
 import { withOrgConfigLock } from './lib/config.js';
-import { orgListCommand, orgCreateCommand, orgUseCommand, orgMembersCommand, orgInviteCommand, orgRemoveCommand, prepareOrgContext, revokeCachedOrgKeys } from './commands/org.js';
+import { orgListCommand, orgCreateCommand, orgUseCommand, orgMembersCommand, orgInviteCommand, orgAcceptCommand, orgRemoveCommand, orgRoleCommand, prepareOrgContext, revokeCachedOrgKeys } from './commands/org.js';
 import { Command } from 'commander';
 import { uploadCommand } from './commands/upload.js';
 import { siteCommand } from './commands/site.js';
@@ -254,21 +254,40 @@ org.command('use')
 org.command('members')
   .description('List organization members')
   .argument('[slug]', 'Organization slug (defaults to the active org)')
+  .option('--org <slug>', 'Target organization')
   .option('--json', 'Output as JSON')
   .action(orgMembersCommand);
 
 org.command('invite')
   .description('Invite someone to the active organization')
   .argument('<email-or-github-username>')
+  .option('--org <slug>', 'Target organization')
   .option('--role <role>', 'member or admin', 'member')
   .option('--json', 'Output as JSON')
   .action(orgInviteCommand);
 
+org.command('accept')
+  .description('Accept an organization invitation')
+  .argument('<token>')
+  .option('--json', 'Output as JSON')
+  .action(orgAcceptCommand);
+
 org.command('remove')
   .description('Remove a member from the active organization')
   .argument('<user>', 'User ID, GitHub username, or visible email')
+  .option('--org <slug>', 'Target organization')
+  .option('--yes', 'Confirm removal without prompting')
   .option('--json', 'Output as JSON')
   .action(orgRemoveCommand);
+
+org.command('role')
+  .description('Change an organization member’s role')
+  .argument('<user>', 'User ID, GitHub username, or visible email')
+  .argument('<role>', 'owner, admin, or member')
+  .option('--org <slug>', 'Target organization')
+  .option('--yes', 'Confirm the role change without prompting')
+  .option('--json', 'Output as JSON')
+  .action(orgRoleCommand);
 
 const keys = program
   .command('keys')
