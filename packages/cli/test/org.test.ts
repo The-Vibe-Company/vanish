@@ -1,0 +1,226 @@
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const apiUrl = 'https://vanish.test';
+const personal = { slug: '~alice', name: 'Alice', plan: 'free', personal: true, role: 'owner' };
+const team = { slug: 'studio', name: 'Studio', plan: 'unlimited', personal: false, role: 'owner' };
+const member = { user_id: 'u_bob', username: 'Bob', email: 'bob@example.com', role: 'member' };
+const profile = (org = personal) => ({
+  org,
+  orgs: [personal, team],
+  tier: org.plan,
+  key_kind: 'personal',
+  stats: { total_uploads: 2, total_bytes: 128 },
+  limits: {
+    maxTotalStorage: org.personal ? 1024 : null,
+    maxExpiryHours: org.personal ? 48 : null,
+    maxSiteSize: 1024,
+    maxFileSize: 1024,
+    customTtl: !org.personal,
+    rateLimit: org.personal ? 50 : 5000,
+  },
+});
+
+interface Call {
+  method: string;
+  path: string;
+  key: string | null;
+  body?: unknown;
+}
+
+describe('organization CLI', () => {
+  let directory: string;
+  let configPath: string;
+  let calls: Call[];
+  let routes: (call: Call) => Response;
+  let stdout: ReturnType<typeof vi.spyOn>;
+  let stderr: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), 'vanish-org-test-'));
+    vi.stubEnv('HOME', directory);
+    vi.stubEnv('VANISH_API_URL', apiUrl);
+    vi.stubEnv('VANISH_API_KEY', undefined);
+    vi.stubEnv('VANISH_ORG', undefined);
+    configPath = join(directory, '.config', 'vanish', 'config.json');
+    mkdirSync(join(directory, '.config', 'vanish'), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({ api_key: 'vnsh_alice' }));
+    calls = [];
+    routes = ({ path }) => { throw new Error(`Unexpected URL: ${path}`); };
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.hostname === 'registry.npmjs.org') return Response.json({ version: '0.0.0' });
+      expect(url.origin).toBe(apiUrl);
+      const call = {
+        method: init?.method ?? 'GET',
+        path: url.pathname,
+        key: new Headers(init?.headers).get('Authorization'),
+        body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      };
+      calls.push(call);
+      return routes(call);
+    }));
+    stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  async function cli(...args: string[]): Promise<number> {
+    const argv = process.argv;
+    const previousCode = process.exitCode;
+    process.argv = ['node', 'vanish', ...args];
+    process.exitCode = undefined;
+    stdout.mockClear();
+    stderr.mockClear();
+    vi.resetModules();
+    try {
+      await import('../src/index.js');
+      return Number(process.exitCode ?? 0);
+    } finally {
+      process.argv = argv;
+      process.exitCode = previousCode;
+    }
+  }
+
+  function jsonOutput() {
+    expect(stdout).toHaveBeenCalledTimes(1);
+    return JSON.parse(String(stdout.mock.calls[0][0]));
+  }
+
+  it('lists organizations and marks the selected one, including an empty response', async () => {
+    routes = () => Response.json({ orgs: [personal, team], current: personal.slug });
+    writeFileSync(configPath, JSON.stringify({ api_key: 'vnsh_alice', org: personal.slug }));
+    vi.stubEnv('VANISH_ORG', team.slug);
+    expect(await cli('org', 'ls', '--json')).toBe(0);
+    expect(calls[0]).toMatchObject({ path: '/orgs', key: 'Bearer vnsh_alice' });
+    expect(jsonOutput()).toEqual({
+      current: team.slug,
+      orgs: [{ ...personal, current: false }, { ...team, current: true }],
+    });
+
+    routes = () => Response.json({ orgs: [], current: null });
+    expect(await cli('org', 'ls')).toBe(0);
+    expect(stdout).toHaveBeenCalledWith('No organizations found.');
+  });
+
+  it('creates a named org', async () => {
+    routes = () => Response.json({ org: team }, { status: 201 });
+    expect(await cli('org', 'create', 'studio', '--name', 'Studio', '--json')).toBe(0);
+    expect(calls[0]).toMatchObject({ method: 'POST', path: '/orgs', body: { slug: 'studio', name: 'Studio' } });
+    expect(jsonOutput()).toEqual({ org: team });
+  });
+
+  it('persists org use and reads status under the cached bearer until VANISH_ORG overrides it', async () => {
+    routes = ({ path, key }) => {
+      if (path === '/me/org') return Response.json({ org: team });
+      if (path === '/keys') return Response.json({ api_key: 'vnsh_studio', org: team.slug, kind: 'personal' });
+      if (path === '/me') return Response.json(profile(key === 'Bearer vnsh_studio' ? team : personal));
+      throw new Error(`Unexpected URL: ${path}`);
+    };
+
+    expect(await cli('org', 'use', 'studio', '--json')).toBe(0);
+    expect(calls[0]).toMatchObject({ path: '/me/org', method: 'POST', body: { org: 'studio' } });
+    expect(calls.at(-1)?.body).toMatchObject({ org: 'studio', kind: 'personal' });
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).org).toBe('studio');
+
+    expect(await cli('status', '--json')).toBe(0);
+    expect(jsonOutput()).toMatchObject({ org: team, stats: { total_bytes: 128 } });
+    expect(calls.filter(call => call.path === '/keys')).toHaveLength(1);
+
+    vi.stubEnv('VANISH_ORG', 'personal');
+    expect(await cli('status', '--json')).toBe(0);
+    expect(jsonOutput()).toMatchObject({ org: personal });
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).org).toBe('studio');
+  });
+
+  it('lists members for a configured or explicit org and handles empty results', async () => {
+    vi.stubEnv('VANISH_ORG', 'studio');
+    routes = call => Response.json({ members: call.path.includes('studio') ? [member] : [] });
+    expect(await cli('org', 'members', '--json')).toBe(0);
+    expect(calls[0].path).toBe('/orgs/studio/members');
+    expect(jsonOutput()).toEqual({ members: [member] });
+
+    expect(await cli('org', 'members', 'personal')).toBe(0);
+    expect(calls[1].path).toBe('/orgs/personal/members');
+    expect(stdout).toHaveBeenCalledWith('No members found in personal.');
+  });
+
+  it.each([
+    ['@Bob', 'member', { github_username: 'Bob', role: 'member' }],
+    ['bob@example.com', 'admin', { email: 'bob@example.com', role: 'admin' }],
+  ])('invites %s as %s', async (recipient, role, body) => {
+    vi.stubEnv('VANISH_ORG', 'studio');
+    routes = () => Response.json({ invite: { org: 'studio', role }, token: 'fixture-invite' });
+    expect(await cli('org', 'invite', recipient, '--role', role, '--json')).toBe(0);
+    expect(calls[0]).toMatchObject({ method: 'POST', path: '/orgs/studio/invites', body });
+    expect(jsonOutput()).toMatchObject({ token: 'fixture-invite' });
+  });
+
+  it('resolves a GitHub handle before removing a member, and never deletes an unknown user', async () => {
+    vi.stubEnv('VANISH_ORG', 'studio');
+    routes = call => call.method === 'GET'
+      ? Response.json({ members: [member] })
+      : Response.json({ ok: true, org: 'studio', user_id: member.user_id });
+    expect(await cli('org', 'remove', '@bob', '--json')).toBe(0);
+    expect(calls[1]).toMatchObject({ method: 'DELETE', path: '/orgs/studio/members/u_bob' });
+    expect(jsonOutput()).toMatchObject({ ok: true });
+    expect(await cli('org', 'remove', 'unknown', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({ code: 'member_not_found', status: 404 });
+    expect(calls.filter(call => call.method === 'DELETE')).toHaveLength(1);
+  });
+
+  it('creates a service key once and preserves personal key creation', async () => {
+    routes = () => Response.json({ api_key: 'fixture-key', message: 'Save this key' });
+    expect(await cli('keys', 'create', '--org', 'studio', '--service', '--name', 'CI')).toBe(0);
+    expect(calls[0]).toMatchObject({ path: '/keys', body: { org: 'studio', kind: 'service', name: 'CI' } });
+    expect(stdout).toHaveBeenCalledExactlyOnceWith('fixture-key');
+    expect(stderr).toHaveBeenCalledExactlyOnceWith('Save this key');
+
+    expect(await cli('keys', 'create', '--name', 'Personal', '--json')).toBe(0);
+    expect(calls[1].body).toEqual({ name: 'Personal' });
+    expect(jsonOutput()).toMatchObject({ api_key: 'fixture-key' });
+
+    expect(await cli('keys', 'create', '--service', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({ code: 'missing_service_key_options' });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('keeps structured non-member errors in JSON and preserves the selection', async () => {
+    routes = () => Response.json({ error: 'Org not found', code: 'org_not_found' }, { status: 404 });
+    expect(await cli('org', 'use', 'other', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({ code: 'org_not_found', status: 404, message: 'Org not found' });
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).org).toBeUndefined();
+    expect(await cli('org', 'members', 'other')).toBe(1);
+    expect(stderr).toHaveBeenCalledWith('Org not found');
+  });
+
+  it('reports the service key org on resource and status output and rejects mismatches', async () => {
+    vi.stubEnv('VANISH_API_KEY', 'vnsh_service');
+    routes = call => {
+      expect(call.key).toBe('Bearer vnsh_service');
+      return call.path === '/me'
+        ? Response.json({ ...profile(team), orgs: [], key_kind: 'service' })
+        : Response.json({ sites: [] });
+    };
+    expect(await cli('sites', 'ls')).toBe(0);
+    expect(stderr).toHaveBeenCalledWith('Org: studio');
+    expect(stdout).toHaveBeenCalledWith('No sites found.');
+    expect(await cli('status')).toBe(0);
+    expect(stdout).toHaveBeenCalledWith('Org: studio');
+    expect(stdout).toHaveBeenCalledWith('Plan: unlimited');
+    expect(stdout).toHaveBeenCalledWith('Retention: no automatic expiry (set --days for custom retention)');
+
+    vi.stubEnv('VANISH_ORG', 'other');
+    expect(await cli('sites', 'ls', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({ code: 'org_key_mismatch' });
+    expect(calls.filter(call => call.path === '/sites')).toHaveLength(1);
+  });
+});

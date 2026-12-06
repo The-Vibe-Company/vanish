@@ -84,12 +84,51 @@ export interface ApiError {
   usedBytes?: number;
 }
 
+export type OrgRole = 'owner' | 'admin' | 'member';
+
+export interface OrgInfo {
+  slug: string;
+  name: string;
+  plan: 'free' | 'pro' | 'unlimited';
+  personal: boolean;
+  role?: OrgRole;
+  current?: boolean;
+}
+
+export interface OrgMember {
+  user_id: string;
+  username: string | null;
+  email?: string | null;
+  role: OrgRole;
+  joined_at: string;
+}
+
+export interface OrgInvite {
+  invite: {
+    id: string;
+    org: string;
+    role: OrgRole;
+    email: string | null;
+    github_username: string | null;
+    expires_at: string;
+  };
+  token: string;
+  message: string;
+}
+
+export function isPaidTier(tier: string): boolean {
+  return tier === 'pro' || tier === 'unlimited';
+}
+
 export interface MeResult {
-  id: string;
+  id: string | null;
   username: string | null;
   email: string | null;
   tier: string;
-  created_at: string;
+  created_at: string | null;
+  org?: OrgInfo;
+  orgs?: OrgInfo[];
+  key_kind?: 'personal' | 'service';
   stats: {
     total_uploads: number;
     total_sites?: number;
@@ -108,7 +147,7 @@ export interface MeResult {
     maxSiteSize?: number;
     maxSiteFiles?: number;
     maxTotalStorage: number | null;
-    maxExpiryHours: number;
+    maxExpiryHours: number | null;
     imageOnly: boolean;
     customTtl: boolean;
     rateLimit: number;
@@ -201,6 +240,8 @@ export interface CreateKeyResult {
   prefix: string;
   name: string;
   message: string;
+  kind?: 'personal' | 'service';
+  org?: string;
 }
 
 export interface CreateBundleResult {
@@ -705,11 +746,11 @@ export class VanishClient {
     return data.keys;
   }
 
-  async createKey(name?: string): Promise<CreateKeyResult> {
+  async createKey(name?: string, org?: string, kind?: 'personal' | 'service'): Promise<CreateKeyResult> {
     const response = await fetch(`${this.apiUrl}/keys`, {
       method: 'POST',
       headers: this.jsonHeaders(),
-      body: JSON.stringify(name ? { name } : {}),
+      body: JSON.stringify({ name, org, kind }),
     });
 
     if (!response.ok) {
@@ -854,11 +895,46 @@ export class VanishClient {
     });
 
     if (!response.ok) {
-      const error = await response.json() as ApiError;
-      throw new Error(error.error || `Failed to fetch user info (status ${response.status})`);
+      await throwApiError(response, 'Failed to fetch user info');
     }
 
     return response.json() as Promise<MeResult>;
+  }
+
+  listOrgs(): Promise<{ orgs: OrgInfo[]; current: string | null }> {
+    return this.orgRequest('/orgs');
+  }
+
+  createOrg(slug: string, name?: string): Promise<{ org: OrgInfo }> {
+    return this.orgRequest('/orgs', 'POST', { slug, name });
+  }
+
+  useOrg(org: string): Promise<{ org: OrgInfo; note: string }> {
+    return this.orgRequest('/me/org', 'POST', { org });
+  }
+
+  listOrgMembers(org: string): Promise<{ members: OrgMember[] }> {
+    return this.orgRequest(`/orgs/${encodeURIComponent(org)}/members`);
+  }
+
+  inviteOrgMember(org: string, identity: { email: string } | { github_username: string }, role: Exclude<OrgRole, 'owner'>): Promise<OrgInvite> {
+    return this.orgRequest(`/orgs/${encodeURIComponent(org)}/invites`, 'POST', { ...identity, role });
+  }
+
+  removeOrgMember(org: string, userId: string): Promise<{ ok: true; org: string; user_id: string }> {
+    return this.orgRequest(`/orgs/${encodeURIComponent(org)}/members/${encodeURIComponent(userId)}`, 'DELETE');
+  }
+
+  private async orgRequest<T>(path: string, method = 'GET', body?: object): Promise<T> {
+    const response = await fetch(`${this.apiUrl}${path}`, {
+      method,
+      headers: body ? this.jsonHeaders() : this.authHeaders(),
+      body: body && JSON.stringify(body),
+    });
+    if (!response.ok) {
+      await throwApiError(response, 'Organization request failed');
+    }
+    return response.json() as Promise<T>;
   }
 
   async health(): Promise<{ status: string; version: string }> {

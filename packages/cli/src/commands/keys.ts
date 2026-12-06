@@ -31,11 +31,14 @@ export async function keysListCommand(options: JsonOptions): Promise<void> {
   }
 }
 
-export async function keysCreateCommand(options: JsonOptions & { name?: string }): Promise<void> {
+export async function keysCreateCommand(options: JsonOptions & { name?: string; org?: string; service?: boolean }): Promise<void> {
+  if (options.service && (!options.org?.trim() || !options.name?.trim())) {
+    fail('--service requires --org and --name.', options, 'missing_service_key_options');
+  }
   const client = authedClient(options);
 
   try {
-    const key = await client.createKey(options.name);
+    const key = await client.createKey(options.name, options.org, options.service ? 'service' : undefined);
     if (options.json) {
       console.log(JSON.stringify(key, null, 2));
       return;

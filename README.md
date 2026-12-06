@@ -371,6 +371,33 @@ resource as "created by".
 | `admin` | Yes | Yes (cannot touch owners) |
 | `member` | Yes | No |
 
+### Organization CLI
+
+```bash
+vanish org ls
+vanish org create acme --name Acme
+vanish org use acme
+vanish org members          # or pass a slug explicitly
+vanish org invite ana --role member
+vanish org remove ana       # also accepts a user ID
+vanish keys create --org acme --service --name agent-ci
+vanish status
+```
+
+These commands support `--json`. Share invite tokens privately with their
+recipients, who can accept them via `POST /orgs/invites/accept`.
+
+`vanish org use` saves the selection in `~/.config/vanish/config.json` and
+updates the dashboard's active org. With a local login, the CLI reuses a
+personal key bound to the selected org. Use `vanish org use personal` to
+switch back. `VANISH_ORG` overrides the saved selection for a single process.
+
+Give CI and agent sandboxes the service key as a secret `VANISH_API_KEY`.
+The CLI prints the key only when it is created. The key selects its org
+without a login or config file. If you also set `VANISH_ORG`, it must match
+the supplied key for resource commands. Text output identifies the team org
+on site and file commands. JSON output keeps its existing shape.
+
 API (Bearer key):
 
 ```bash
@@ -424,7 +451,7 @@ unlimited.
 Config is read in this order:
 
 1. CLI flags
-2. Environment variables (`VANISH_API_KEY`, `VANISH_API_URL`)
+2. Environment variables (`VANISH_API_KEY`, `VANISH_API_URL`, `VANISH_ORG`)
 3. Config file (`~/.config/vanish/config.json`)
 4. Defaults
 

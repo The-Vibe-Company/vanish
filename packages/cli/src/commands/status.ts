@@ -1,13 +1,13 @@
 import { loadConfig } from '../lib/config.js';
 import { VanishClient } from '../lib/api-client.js';
+import { fail, failWithUnknownError } from '../lib/output.js';
 import { formatBytes } from '../lib/progress.js';
 
 export async function statusCommand(options: { json?: boolean }): Promise<void> {
   const config = loadConfig();
 
   if (!config.api_key) {
-    console.error('Not logged in. Use `vanish login` first.');
-    process.exit(1);
+    fail('Authentication required. Run `vanish login` or set VANISH_API_KEY.', options, 'auth_required');
   }
 
   const client = new VanishClient(config);
@@ -20,7 +20,12 @@ export async function statusCommand(options: { json?: boolean }): Promise<void> 
       return;
     }
 
-    console.log(`Tier: ${me.tier}`);
+    if (me.org) {
+      console.log(`Org: ${me.org.personal ? 'Personal' : me.org.slug}`);
+      console.log(`Plan: ${me.org.plan}`);
+    } else {
+      console.log(`Tier: ${me.tier}`);
+    }
 
     if (me.limits.maxTotalStorage) {
       const usedBytes = me.stats.total_bytes;
@@ -45,11 +50,13 @@ export async function statusCommand(options: { json?: boolean }): Promise<void> 
       console.log(`Max site files: ${me.limits.maxSiteFiles}`);
     }
 
-    const retentionDays = Math.round(me.limits.maxExpiryHours / 24);
-    const retentionStr = me.limits.customTtl
-      ? `${retentionDays} days (configurable up to 365 days with --days)`
-      : `${retentionDays} ${retentionDays === 1 ? 'day' : 'days'}`;
-    console.log(`Retention: ${retentionStr}`);
+    if (me.limits.maxExpiryHours === null) {
+      console.log('Retention: no automatic expiry (set --days for custom retention)');
+    } else {
+      const days = Math.round(me.limits.maxExpiryHours / 24);
+      const custom = me.limits.customTtl ? ' (configurable with --days)' : '';
+      console.log(`Retention: ${days} ${days === 1 ? 'day' : 'days'}${custom}`);
+    }
 
     if (me.limits.imageOnly) {
       console.log(`File types: images only`);
@@ -59,7 +66,6 @@ export async function statusCommand(options: { json?: boolean }): Promise<void> 
 
     console.log(`Rate limit: ${me.limits.rateLimit}/hour`);
   } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
-    process.exit(1);
+    failWithUnknownError(err, options, 'Failed to get status');
   }
 }

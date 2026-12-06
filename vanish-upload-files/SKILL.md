@@ -7,6 +7,15 @@ description: Use this skill when the user or workflow needs to share by public l
 
 Upload files through Vanish and return temporary public URLs. Use this for documents, screenshots, generated reports, decks, spreadsheets, images, and any single-file artifact that needs to be shared outside the workspace. Use `vanish-publish-site` instead when the deliverable is a static folder or browser preview.
 
+## Team / Org Key
+
+For CI or an agent sandbox, have an org owner or admin run
+`vanish keys create --org <slug> --service --name <name>` outside the sandbox
+and inject the returned key as the secret environment variable `VANISH_API_KEY`.
+The key already selects its org. Agents in sandboxes must never run
+`vanish login`; if the key is missing, ask for it through the sandbox's secret
+configuration. Use `vanish status --json` to check the active org and plan.
+
 ## Workflow
 
 1. Confirm each target exists and is a file.

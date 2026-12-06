@@ -7,6 +7,15 @@ description: Use this skill when the user or workflow needs to publish, share, s
 
 Publish static folders through Vanish and return temporary public URLs. Use this as the primary Vanish path for Codex/Claude artifacts: browser demos, generated HTML reports, Markdown mini-sites, and shareable static folders.
 
+## Team / Org Key
+
+For CI or an agent sandbox, have an org owner or admin run
+`vanish keys create --org <slug> --service --name <name>` outside the sandbox
+and inject the returned key as the secret environment variable `VANISH_API_KEY`.
+The key already selects its org. Agents in sandboxes must never run
+`vanish login`; if the key is missing, ask for it through the sandbox's secret
+configuration. Use `vanish status --json` to check the active org and plan.
+
 ## Workflow
 
 1. Confirm the target is a directory and identify the root file served at `/`.

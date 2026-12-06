@@ -44,7 +44,8 @@ vi.mock('../src/lib/clipboard.js', () => ({
   copyToClipboard: mocks.copyToClipboard,
 }));
 
-vi.mock('../src/lib/api-client.js', () => ({
+vi.mock('../src/lib/api-client.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/lib/api-client.js')>(),
   VanishClient: vi.fn(function () {
     return mocks.client;
   }),

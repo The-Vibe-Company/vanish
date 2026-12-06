@@ -7,6 +7,15 @@ description: Use this skill for explicit Vanish account, authentication, status,
 
 Manage Vanish authentication, account status, storage limits, and Pro upgrade paths. Use this when publishing or uploading fails because of login, quota, retention, file type, slug, or tier constraints.
 
+## Team / Org Key
+
+For CI or an agent sandbox, have an org owner or admin run
+`vanish keys create --org <slug> --service --name <name>` outside the sandbox
+and inject the returned key as the secret environment variable `VANISH_API_KEY`.
+The key already selects its org. Agents in sandboxes must never run
+`vanish login`; if the key is missing, ask for it through the sandbox's secret
+configuration. Use `vanish status --json` to check the active org and plan.
+
 ## Account Commands
 
 ```bash
