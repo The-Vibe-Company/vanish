@@ -132,6 +132,16 @@ export interface SiteInfo {
   deleted: boolean;
   access_mode?: AccessMode;
   settings?: Partial<SiteRoutingConfig>;
+  visits?: { total: number; lastVisitAt: string | null };
+}
+
+export interface SiteVisits {
+  total: number;
+  daysRequested: number;
+  daysApplied: number;
+  firstVisitAt: string | null;
+  lastVisitAt: string | null;
+  byDay: Array<{ day: string; mobile: number; tablet: number; desktop: number; other: number }>;
 }
 
 export interface SiteFileInfo {
@@ -473,6 +483,18 @@ export class VanishClient {
     }
 
     return response.json() as Promise<SiteInfo>;
+  }
+
+  async getSiteVisits(site: string, days: number): Promise<SiteVisits> {
+    const response = await fetch(`${this.apiUrl}/sites/${encodeURIComponent(site)}/visits?days=${days}`, {
+      headers: this.authHeaders(),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to get site visits');
+    }
+
+    return response.json() as Promise<SiteVisits>;
   }
 
   async getSiteFiles(siteIdOrSlug: string): Promise<{ site: SiteInfo; files: SiteFileInfo[] }> {

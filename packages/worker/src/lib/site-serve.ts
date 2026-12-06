@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import type { Env, Site, SiteFile } from '../types.js';
 import { isExpired } from './expiry.js';
 import { guessContentType } from './content-type.js';
+import { recordSiteVisit } from './visits.js';
 import { getActiveSiteRouting } from './site-settings.js';
 import { decodeRoutingPath, findSiteFile, resolveSiteRoute } from './site-routing.js';
 import { hasProductEvent, logProductEvent, productEventsEnabled } from './events.js';
@@ -92,9 +93,12 @@ async function serveFile(
   headers.set('Content-Disposition', inlineFilename(filename));
   if (status === 404) headers.set('Vary', 'Accept');
   if (status === 404 || fallback) headers.set('Cache-Control', 'no-store');
-  if (status === 200) c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));
-
-  return new Response(object.body, { status, headers });
+  const response = new Response(object.body, { status, headers });
+  if (status === 200) {
+    c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));
+    recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, response, site, c.get('user')?.id);
+  }
+  return response;
 }
 
 function siteHeaders(protectedSite: boolean): Headers {

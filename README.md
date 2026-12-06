@@ -233,16 +233,48 @@ Put an optional `vanish.json` at the root of the folder you publish:
 }
 ```
 
-`vanish.json` is excluded from the published site. Rewrite sources support up
+`vanish.json` and `vercel.json` are excluded from the published site. Rewrite sources support up
 to one trailing `*` and named single-segment parameters such as `:name`.
 Destinations are fixed paths to uploaded files. Use `/` for the configured root.
-Publishing returns HTTP 400 if a rewrite destination is missing.
+Publishing returns HTTP 400 if a rewrite destination or the configured error page is missing.
 
 When there is no `vanish.json`, the CLI imports `rewrites` and `cleanUrls` from
-`vercel.json` and reports the imported settings on stderr. The flags `--spa`,
+`vercel.json` and reports the imported settings on stderr. A final catch-all to
+`/index.html` enables SPA fallback when `index.html` is the configured root.
+Use the supported path syntax in `vanish.json` for other regex-style rules.
+The flags `--spa`,
 `--no-clean-urls`, and `--not-found <path>` override the corresponding config
 values. Use `vanish site ./demo --root index.html --dry-run --json` to see the
 effective configuration in the `routing` field.
+
+### Site visits
+
+```bash
+vanish sites visits pr-42
+vanish sites visits <site-id> --days 14 --json
+```
+
+Owners can see approximate counts of successful top-level HTML requests from
+the CLI or `GET /sites/:id/visits?days=30`. The report counts visits by UTC day
+and device class (mobile, tablet, desktop, other). It defaults to 30 days and
+caps the daily counts at 7 days on Free and 400 days on Pro, including today.
+The JSON response includes `daysRequested` and `daysApplied`. The CLI text
+output shows the applied window when the plan caps the request.
+The CLI resolves a site ID before checking for a channel with the same name.
+Days with no visits are omitted from the JSON `byDay` array. The first and last
+timestamps cover the lifetime of the site. The `GET /sites` list includes a
+`visits` summary with a total for the tier's full window and the last visit time.
+Anonymous sites have no visit reporting.
+
+Each qualifying request can count again when someone reloads. Cached opens
+may be missed, and device classes are inferred. Visit counts require the
+browser's `Sec-Fetch-Dest: document` header, which excludes iframe embeds.
+Filters also exclude recognized bots, link previews, mail scanners,
+prefetch and prerender requests, requests without a user agent, raw showcase
+requests, probes marked with `X-Vanish-Probe: 1`, and requests carrying the
+owner's API key. Visit statistics store only aggregate counts and first/last
+timestamps, with no cookies, IP addresses, user agents, or referrers. Cleanup
+removes daily aggregates older than 400 days and all visit data for deleted sites.
 
 ### Site settings API
 

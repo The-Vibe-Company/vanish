@@ -958,6 +958,29 @@ describe('site settings contract and serveSite extraction', () => {
       expect(unknown.headers.get('Cache-Control')).toBe('no-store');
     });
 
+    it('counts successful top-level HTML visits while excluding routed 404s', async () => {
+      const files = { 'index.html': '<h1>root</h1>', '404.html': '<h1>missing</h1>', 'asset.js': 'void 0' };
+      const standard = await uploadRoutingFixture(files);
+      const spa = await uploadRoutingFixture(files, { spaFallback: true });
+      expect(standard.publish.status).toBe(200);
+      expect(spa.publish.status).toBe(200);
+      const headers = {
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0) Chrome/133.0',
+      };
+      expect((await request(`/s/${standard.id}/`, { headers })).status).toBe(200);
+      expect((await request(`/s/${standard.id}/missing`, { headers })).status).toBe(404);
+      expect((await request(`/s/${standard.id}/asset.js`, { headers })).status).toBe(200);
+      expect((await request(`/s/${standard.id}/`, { method: 'HEAD', headers })).status).toBe(200);
+      expect((await request(`/s/${spa.id}/client/route`, { headers })).status).toBe(200);
+      for (const { id } of [standard, spa]) {
+        const visits = await api(PRO_KEY, `/sites/${id}/visits`);
+        expect(visits.status).toBe(200);
+        expect(await visits.json()).toMatchObject({ total: 1 });
+      }
+    });
+
     it('leaves the live site and concurrent rewrite edit intact if inherited rewrites change before the publish batch', async () => {
       const live = await uploadRoutingFixture({ 'index.html': 'old root', 'old.html': 'old page' });
       expect(live.publish.status).toBe(200);
