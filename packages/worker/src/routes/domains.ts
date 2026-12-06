@@ -232,9 +232,11 @@ domains.post('/domains/reservation', async (c) => {
     }
     const targetName = availability.reason === 'site'
       ? 'a site'
-      : availability.reason === 'collection' || availability.reason === 'tombstone'
+      : availability.reason === 'collection'
         ? 'a collection'
-        : 'another reservation';
+        : availability.reason === 'tombstone'
+          ? 'a recently deleted resource'
+          : 'another reservation';
     return c.json({
       error: `The namespace "${availability.slug}" is already used by ${targetName}`,
       code: 'namespace_already_exists',

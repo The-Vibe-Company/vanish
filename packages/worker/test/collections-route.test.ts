@@ -7,7 +7,11 @@ import {
   buildGuardedCollectionInsertStatements,
   maxCollectionsForTier,
 } from '../src/lib/collections.js';
-import { isSlugClaimConflictError } from '../src/lib/slug-namespace.js';
+import {
+  checkSlugAvailability,
+  isSlugClaimConflictError,
+  type SlugTombstoneChecker,
+} from '../src/lib/slug-namespace.js';
 import type { Env, Tier } from '../src/types.js';
 import { createSqliteD1 } from './helpers/sqlite-d1.js';
 
@@ -1386,5 +1390,50 @@ describe('collections routes and host gallery', () => {
     });
     expect(served.status).toBe(200);
     expect(await served.text()).toBe('<h1>Legacy OK</h1>');
+  });
+
+  it('supports pluggable tombstone checkers (PR #93 site slug tombstone extension point) in checkSlugAvailability', async () => {
+    const ownerKey = 'vnsh_pro_tomb_owner_123456789012345678901234567';
+    await seedUser('user-tomb-owner', 'pro', ownerKey);
+
+    // Seed a recently deleted site owned by org_owner (simulating PR #93 retired site slug)
+    sqlite.prepare(`
+      INSERT INTO sites (id, user_id, org_id, name, root_path, slug, size_bytes, file_count, expected_file_count, published_at, deleted_at)
+      VALUES ('retiredsite1', 'user-tomb-owner', 'org_owner', 'Retired', 'index.html', 'retired-demo', 10, 1, 1, datetime('now', '-10 days'), datetime('now', '-5 days'))
+    `).run();
+
+    // Pluggable checker matching PR #93 `isSiteSlugTombstoned(env, slug, ownerId)` signature
+    const siteSlugTombstoneChecker: SlugTombstoneChecker = async (checkEnv, slug, actorOrgId) => {
+      const row = await checkEnv.DB.prepare(`
+        SELECT EXISTS (
+          SELECT 1 FROM sites AS retired
+          WHERE (retired.slug = ?1 OR retired.id = ?1)
+            AND datetime(retired.deleted_at) > datetime('now', '-400 days')
+            AND (retired.org_id IS NULL OR retired.org_id IS NOT ?2)
+        ) AS reserved
+      `).bind(slug, actorOrgId).first<{ reserved: number }>();
+      return row?.reserved === 1;
+    };
+
+    // Another org is blocked with reason: 'tombstone'
+    const otherOrgResult = await checkSlugAvailability(env, 'retired-demo', {
+      actorOrgId: 'org_other',
+      tombstoneCheckers: [siteSlugTombstoneChecker],
+    });
+    expect(otherOrgResult).toEqual({ available: false, slug: 'retired-demo', reason: 'tombstone' });
+
+    // Unauthenticated / null actorOrgId is also blocked
+    const anonResult = await checkSlugAvailability(env, 'retired-demo', {
+      actorOrgId: null,
+      tombstoneCheckers: [siteSlugTombstoneChecker],
+    });
+    expect(anonResult).toEqual({ available: false, slug: 'retired-demo', reason: 'tombstone' });
+
+    // Owning org may reclaim its own retired slug
+    const sameOrgResult = await checkSlugAvailability(env, 'retired-demo', {
+      actorOrgId: 'org_owner',
+      tombstoneCheckers: [siteSlugTombstoneChecker],
+    });
+    expect(sameOrgResult).toEqual({ available: true, slug: 'retired-demo' });
   });
 });

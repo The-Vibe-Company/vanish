@@ -19,6 +19,10 @@ export function isSlugClaimConflictError(error: unknown): boolean {
  * `PATCH /sites/:id`, and replacement publish). Aborts the ENTIRE batch via a
  * recognizable SQLite error before any site/file/version/settings write runs
  * if a competing collection (or 30-day different-org tombstone) owns the slug/id.
+ *
+ * When PR #93 (`lib/site-slug.ts`) lands on `main`, its SQL predicate
+ * `siteSlugTombstoneExists` can also be OR'd into this guard alongside
+ * `EXTERNAL_TOMBSTONE_CHECKERS`.
  */
 export function buildAssertSlugAvailableForSiteStatement(
   db: D1Database,
@@ -50,6 +54,10 @@ export function buildAssertSlugAvailableForSiteStatement(
  * (`POST /collections`, `PATCH /collections/:id`). Aborts the ENTIRE batch before
  * any row is written if a site, reservation, active collection, or 30-day
  * different-org tombstone owns the slug/id.
+ *
+ * When PR #93 (`lib/site-slug.ts`) lands on `main`, its SQL predicate
+ * `siteSlugTombstoneExists` can also be OR'd into this guard so a retired site
+ * slug cannot be claimed by a collection even under a concurrent race.
  */
 export function buildAssertSlugAvailableForCollectionStatement(
   db: D1Database,
@@ -99,14 +107,34 @@ export type SlugConflictReason =
   | 'reservation'
   | 'tombstone';
 
+export type SlugTombstoneChecker = (
+  env: Env,
+  slug: string,
+  actorOrgId: string | null,
+) => Promise<boolean>;
+
+/**
+ * Extension point for external slug tombstones (e.g. PR #93 `lib/site-slug.ts`
+ * `isSiteSlugTombstoned`, which holds retired site slugs for 400 days across orgs).
+ *
+ * One function (`isSlugTombstoned`), one call site (`checkSlugAvailability`):
+ * once `lib/site-slug.ts` is on `main`, import `isSiteSlugTombstoned` and add it
+ * to `EXTERNAL_TOMBSTONE_CHECKERS` below so retired site slugs cannot be claimed
+ * by collections, sites, or domain reservations belonging to another org.
+ */
+const EXTERNAL_TOMBSTONE_CHECKERS: readonly SlugTombstoneChecker[] = [
+  // PR #93 (`lib/site-slug.ts`): isSiteSlugTombstoned,
+];
+
 export interface CheckSlugOptions {
   /** Exclude a specific site ID (when updating that site's own slug). */
   excludeSiteId?: string;
   /** Exclude a specific collection ID (when updating that collection's own slug). */
   excludeCollectionId?: string;
   /**
-   * Acting org ID. Within the 30-day tombstone window after a collection is
-   * deleted/expired, members of the same org may reclaim the slug while other orgs are blocked.
+   * Acting org ID. Within a tombstone window (e.g. 30-day deleted-collection
+   * tombstone or PR #93's 400-day retired-site tombstone), members of the owning
+   * org may reclaim the slug while other orgs are blocked.
    */
   actorOrgId?: string | null;
   /**
@@ -114,6 +142,53 @@ export interface CheckSlugOptions {
    * vanish.sh reservation, allow the caller's own org reservation row.
    */
   allowOwnedReservationOrgId?: string;
+  /**
+   * Optional additional tombstone checkers appended to `EXTERNAL_TOMBSTONE_CHECKERS`
+   * (primarily for plugging in or testing external tombstone rules).
+   */
+  tombstoneCheckers?: readonly SlugTombstoneChecker[];
+}
+
+/**
+ * Unified tombstone check called from `checkSlugAvailability()` (single call site).
+ * Enforces 30-day deleted-collection tombstones plus any checkers registered in
+ * `EXTERNAL_TOMBSTONE_CHECKERS` (the plug-in point for PR #93 site slug tombstones).
+ */
+export async function isSlugTombstoned(
+  env: Env,
+  slug: string,
+  options: Pick<CheckSlugOptions, 'actorOrgId' | 'excludeCollectionId' | 'tombstoneCheckers'> = {},
+): Promise<boolean> {
+  const actorOrgId = options.actorOrgId ?? null;
+
+  try {
+    const tombstone = await env.DB.prepare(`
+      SELECT id FROM collections
+      WHERE slug = ?
+        AND deleted_at IS NOT NULL
+        AND datetime(deleted_at) > datetime('now', '-30 days')
+        AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
+      LIMIT 1
+    `).bind(slug, actorOrgId, actorOrgId).first<{ id: string }>();
+    if (tombstone && tombstone.id !== options.excludeCollectionId) {
+      return true;
+    }
+  } catch (error) {
+    if (!isMissingTableError(error, 'collections')) {
+      throw error;
+    }
+  }
+
+  const checkers = options.tombstoneCheckers?.length
+    ? [...EXTERNAL_TOMBSTONE_CHECKERS, ...options.tombstoneCheckers]
+    : EXTERNAL_TOMBSTONE_CHECKERS;
+  for (const checkTombstone of checkers) {
+    if (await checkTombstone(env, slug, actorOrgId)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export type SlugAvailability =
@@ -142,18 +217,20 @@ export function validateSlugLabel(
  * Every claim path (site custom/random slug, site random ID, domain reservation,
  * custom-domain child/parent validation, collection slug/ID) checks through here
  * against reserved names, `domain_reservations`, `sites`, active `collections`,
- * and 30-day deleted-collection tombstones (scoped by org).
+ * and tombstones via `isSlugTombstoned()` (30-day deleted-collection tombstones
+ * plus the plug-in point for PR #93's 400-day site slug tombstones).
  *
  * Residual race note:
  * Because `sites`, `collections`, and `domain_reservations` are separate tables
  * and this change does not add a D1 migration with cross-table triggers for
- * `collections`, callers also re-check availability inside an atomic
- * `INSERT ... SELECT ... WHERE NOT EXISTS` (or guarded `UPDATE`) statement in
- * `DB.batch(...)` and verify affected rows (`meta.changes === 1`). That shrinks
- * the race to a single statement; a follow-up migration should add `BEFORE INSERT`
- * / `BEFORE UPDATE` triggers on `collections`, `sites`, and `domain_reservations`
- * (mirroring `trg_sites_namespace_claim_*`) to enforce cross-table exclusivity at
- * the SQLite engine level. Host resolution is deterministic: a published site
+ * `collections`, callers also run a first-statement transaction-abort guard
+ * (`buildAssertSlugAvailableForSiteStatement` /
+ * `buildAssertSlugAvailableForCollectionStatement`) inside `DB.batch(...)` so a
+ * mid-flight collision aborts the whole batch before any write commits. A
+ * follow-up migration should add `BEFORE INSERT` / `BEFORE UPDATE` triggers on
+ * `collections`, `sites`, and `domain_reservations` (mirroring
+ * `trg_sites_namespace_claim_*`) to enforce cross-table exclusivity at the
+ * SQLite engine level. Host resolution is deterministic: a published site
  * always wins over a collection.
  */
 export async function checkSlugAvailability(
@@ -195,7 +272,7 @@ export async function checkSlugAvailability(
     return { available: false, slug, reason: 'site' };
   }
 
-  // 3. Active collections (id or slug) and 30-day deleted tombstones for different orgs
+  // 3. Active collections (id or slug)
   try {
     const activeCollection = await env.DB.prepare(`
       SELECT id FROM collections
@@ -206,23 +283,15 @@ export async function checkSlugAvailability(
     if (activeCollection && activeCollection.id !== options.excludeCollectionId) {
       return { available: false, slug, reason: 'collection' };
     }
-
-    const actorOrgId = options.actorOrgId ?? null;
-    const tombstone = await env.DB.prepare(`
-      SELECT id FROM collections
-      WHERE slug = ?
-        AND deleted_at IS NOT NULL
-        AND datetime(deleted_at) > datetime('now', '-30 days')
-        AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
-      LIMIT 1
-    `).bind(slug, actorOrgId, actorOrgId).first<{ id: string }>();
-    if (tombstone && tombstone.id !== options.excludeCollectionId) {
-      return { available: false, slug, reason: 'tombstone' };
-    }
   } catch (error) {
     if (!isMissingTableError(error, 'collections')) {
       throw error;
     }
+  }
+
+  // 4. Tombstones (single call site: 30-day collection tombstones + pluggable site tombstones)
+  if (await isSlugTombstoned(env, slug, options)) {
+    return { available: false, slug, reason: 'tombstone' };
   }
 
   return { available: true, slug };
