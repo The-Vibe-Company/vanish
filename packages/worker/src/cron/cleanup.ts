@@ -1,5 +1,6 @@
 import type { Env } from '../types.js';
 import { cleanSiteVisits } from '../lib/visits.js';
+import { sendSiteExpiryWarnings } from './site-expiry-warnings.js';
 import { maintainCustomDomains } from '../lib/custom-domains.js';
 import {
   DEFAULT_MAX_R2_DELETE_BATCHES,
@@ -16,7 +17,7 @@ const MAX_EXPIRED_SITES_PER_RUN = 100;
  * Cron handler: deletes expired files from R2 and marks them deleted in D1.
  * Runs every hour via Cloudflare Cron Triggers.
  */
-export async function handleCleanup(env: Env): Promise<void> {
+export async function handleCleanup(env: Env, now = Date.now()): Promise<void> {
   let totalDeleted = 0;
   let totalSitesDeleted = 0;
   let totalDraftsDeleted = 0;
@@ -239,8 +240,8 @@ export async function handleCleanup(env: Env): Promise<void> {
 
   try {
     await env.DB.prepare(`
-      DELETE FROM idempotency_keys WHERE datetime(expires_at) < datetime('now')
-    `).run();
+      DELETE FROM idempotency_keys WHERE datetime(expires_at) < datetime(?)
+    `).bind(new Date(now).toISOString()).run();
   } catch (err) {
     if (!isMissingTableError(err, 'idempotency_keys')) {
       throw err;
@@ -291,6 +292,12 @@ export async function handleCleanup(env: Env): Promise<void> {
     `${totalCollectionsDeleted} expired collections deleted, ${totalCollectionsPurged} collection tombstones purged, ` +
     `${totalPendingObjectsDeleted} pending objects deleted`
   );
+
+  try {
+    await sendSiteExpiryWarnings(env, now);
+  } catch (error) {
+    console.error('Site expiry warning job failed:', error);
+  }
 }
 
 async function queueAndDeleteSiteFiles(env: Env, siteId: string): Promise<void> {

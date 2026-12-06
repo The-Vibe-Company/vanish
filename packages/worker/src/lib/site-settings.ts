@@ -72,7 +72,7 @@ export type ValidateSettingsResult =
 
 export function maxRetentionHoursForTier(tier: Tier): number {
   const limits = TIER_LIMITS[tier];
-  return limits.customTtl ? limits.maxCustomExpiryDays * 24 : limits.maxExpiryHours;
+  return limits.maxExpiryHours === null ? Infinity : limits.customTtl ? limits.maxCustomExpiryDays * 24 : limits.maxExpiryHours;
 }
 
 export function defaultSiteSettings(): SiteSettings {
@@ -266,6 +266,8 @@ export function validateSettingsInput(
   if (input.keepUntil !== undefined) {
     if (input.keepUntil === null) {
       value.keepUntil = null;
+    } else if (input.keepUntil === 'never' && options?.tier === 'unlimited') {
+      value.keepUntil = 'never';
     } else if (typeof input.keepUntil === 'string') {
       const parsedMs = parseIsoDateOrUtcTimestampMs(input.keepUntil);
       if (parsedMs === null) {
@@ -304,6 +306,9 @@ export function validateSettingsInput(
     if (keepUntilMs !== null) {
       const nowMs = (options.now ?? new Date()).getTime();
       const maxRetentionMs = maxRetentionHoursForTier(tier) * 60 * 60 * 1000;
+      if (keepUntilMs <= nowMs) {
+        return { ok: false, status: 400, code: 'invalid_keep_until', error: 'keepUntil must be in the future' };
+      }
       if (keepUntilMs > nowMs + maxRetentionMs) {
         const maxLabel = limits.customTtl
           ? `${limits.maxCustomExpiryDays} days`
@@ -389,7 +394,7 @@ export function buildUpsertSiteSettingsStatement(
   db: D1Database,
   siteId: string,
   patch: SiteSettingsInput,
-  enableRouting = false,
+  options?: { requirePreviousChange?: boolean; enableRouting?: boolean },
 ): D1PreparedStatement {
   const hasPresentation = patch.presentation !== undefined ? 1 : 0;
   const hasCleanUrls = patch.cleanUrls !== undefined ? 1 : 0;
@@ -401,7 +406,7 @@ export function buildUpsertSiteSettingsStatement(
   const presentation = patch.presentation ?? DEFAULT_SITE_SETTINGS.presentation;
   const cleanUrls = (patch.cleanUrls ?? DEFAULT_SITE_SETTINGS.cleanUrls) ? 1 : 0;
   const spaFallback = (patch.spaFallback ?? DEFAULT_SITE_SETTINGS.spaFallback) ? 1 : 0;
-  const activateRouting = enableRouting || hasCleanUrls || hasSpaFallback || hasRewrites || hasNotFoundPath;
+  const activateRouting = options?.enableRouting || hasCleanUrls || hasSpaFallback || hasRewrites || hasNotFoundPath;
   const rewritesJson = activateRouting ? ROUTING_PREFIX + JSON.stringify(patch.rewrites ?? []) : null;
   const notFoundPath = patch.notFoundPath ?? null;
   const keepUntil = patch.keepUntil ?? null;
@@ -409,7 +414,9 @@ export function buildUpsertSiteSettingsStatement(
   return db.prepare(`
     INSERT INTO site_settings (
       site_id, presentation, clean_urls, spa_fallback, rewrites_json, not_found_path, keep_until, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    )
+    SELECT ?, ?, ?, ?, ?, ?, ?, datetime('now')
+    WHERE ${options?.requirePreviousChange ? 'changes() = 1' : '1'}
     ON CONFLICT(site_id) DO UPDATE SET
       presentation = CASE WHEN ? = 1 THEN excluded.presentation ELSE site_settings.presentation END,
       clean_urls = CASE WHEN ? = 1 THEN excluded.clean_urls ELSE site_settings.clean_urls END,
@@ -475,7 +482,7 @@ export async function prepareSiteRoutingPublish(
     `).bind(settingsSiteId, snapshot?.rewrites_json ?? null, Number(!replacesRewrites),
       settingsSiteId, snapshot?.not_found_path ?? null, Number(!replacesNotFound)));
   }
-  statements.push(buildUpsertSiteSettingsStatement(db, settingsSiteId, patch, true));
+  statements.push(buildUpsertSiteSettingsStatement(db, settingsSiteId, patch, { enableRouting: true }));
   return { ok: true, statements };
 }
 
@@ -566,7 +573,7 @@ function parseIsoDateOrUtcTimestampMs(value: string): number | null {
     const year = Number(dateMatch[1]);
     const month = Number(dateMatch[2]);
     const day = Number(dateMatch[3]);
-    const dt = new Date(Date.UTC(year, month - 1, day));
+    const dt = new Date(Date.UTC(year, month - 1, day, 23, 59, 59, 999));
     if (
       dt.getUTCFullYear() === year &&
       dt.getUTCMonth() === month - 1 &&

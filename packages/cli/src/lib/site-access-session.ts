@@ -25,5 +25,10 @@ export async function unlockSiteForVerification(
 /** True for any Vanish access gate (password or email), which must never count as content. */
 export function isPasswordGate(response: Response): boolean {
   const gate = response.headers.get('x-vanish-access');
-  return gate === 'password-required' || gate === 'email-required';
+  return gate === 'required' || gate === 'password-required' || gate === 'email-required';
+}
+
+export function isEmailGate(response: Response): boolean {
+  return response.headers.get('x-vanish-access') === 'email-required' ||
+    response.headers.get('x-vanish-access-mode') === 'email';
 }

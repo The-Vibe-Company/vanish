@@ -4,7 +4,7 @@ import { loadConfig } from '../lib/config.js';
 import { VanishClient } from '../lib/api-client.js';
 import { formatBytes } from '../lib/progress.js';
 import { fail, failWithUnknownError } from '../lib/output.js';
-import { isPasswordGate, unlockSiteForVerification } from '../lib/site-access-session.js';
+import { isEmailGate, isPasswordGate, unlockSiteForVerification } from '../lib/site-access-session.js';
 import { describeAccessMode, parseFileTarget } from '../lib/access-options.js';
 import type { AccessInput } from '../lib/api-client.js';
 
@@ -72,24 +72,37 @@ function accessInputFromOptions(options: AccessCommandOptions): AccessInput {
   return { mode: 'link' };
 }
 
-export async function sitesListCommand(options: JsonOptions & { active?: boolean }): Promise<void> {
+export async function sitesListCommand(options: JsonOptions & { active?: boolean; expiring?: string }): Promise<void> {
+  const expiring = options.expiring === undefined ? undefined : Number(options.expiring);
+  if (expiring !== undefined && (!/^\d+$/.test(options.expiring!) || !Number.isSafeInteger(expiring) || expiring < 1)) {
+    fail('Error: --expiring must be a positive integer', options, 'invalid_expiring');
+  }
   const client = authedClient(options);
 
   try {
-    const result = await client.listSites({ active: options.active !== false });
+    const query = { active: options.active !== false, expiring };
+    const result = await client.listSites(query);
+    const sites = [...result.sites];
+    if (expiring !== undefined) {
+      let page = result;
+      while (page.sites.length === page.limit) {
+        page = await client.listSites({ ...query, offset: page.offset + page.limit });
+        sites.push(...page.sites);
+      }
+    }
     if (options.json) {
-      console.log(JSON.stringify(result.sites, null, 2));
+      console.log(JSON.stringify(sites, null, 2));
       return;
     }
 
-    if (result.sites.length === 0) {
+    if (sites.length === 0) {
       console.log('No sites found.');
       return;
     }
 
     console.log(`${'ID'.padEnd(14)} ${'ROOT'.padEnd(24)} ${'SIZE'.padEnd(10)} ${'EXPIRES'.padEnd(22)} URL`);
     console.log('-'.repeat(100));
-    for (const site of result.sites) {
+    for (const site of sites) {
       const expires = site.expires_at
         ? new Date(site.expires_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
         : 'never';
@@ -141,14 +154,17 @@ export async function siteRmCommand(id: string, options: JsonOptions): Promise<v
   }
 }
 
-export async function siteExtendCommand(id: string, options: JsonOptions & { days?: number }): Promise<void> {
-  if (!options.days) {
-    fail('Error: --days is required', options, 'missing_days');
+export async function siteExtendCommand(id: string, options: JsonOptions & { days?: number; until?: string }): Promise<void> {
+  if (options.until === undefined && !options.days) {
+    fail('Error: Supply --days or --until', options, 'missing_retention');
+  }
+  if (options.until !== undefined && options.days !== undefined) {
+    fail('Error: Use either --days or --until for site retention.', options, 'conflicting_retention');
   }
 
   const client = authedClient(options);
   try {
-    const site = await client.patchSite(id, { days: options.days });
+    const site = await client.patchSite(id, { days: options.days, until: options.until });
     if (options.json) {
       console.log(JSON.stringify(site, null, 2));
     } else {
@@ -226,7 +242,7 @@ async function verifySite(
       name: 'root',
       ok: root.ok && !passwordGate,
       message: passwordGate
-        ? (root.headers.get('x-vanish-access') === 'email-required'
+        ? (isEmailGate(root)
           ? 'Restricted to allowed emails; it cannot be verified from the CLI'
           : 'Password required; rerun with --password-stdin')
         : `Root responded ${root.status}`,

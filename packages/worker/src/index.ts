@@ -99,6 +99,6 @@ export default {
 
   // Cron trigger handler
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(handleCleanup(env));
+    ctx.waitUntil(handleCleanup(env, event.scheduledTime));
   },
 };

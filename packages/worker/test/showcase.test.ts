@@ -255,7 +255,8 @@ describe('presentation showcase', () => {
       const site = await publishDemo({ presentation: 'mobile' }, { mode: 'password', password: 'jury-password' });
 
       const gate = await request(`/s/${site.id}/`, { headers: navigation() });
-      expect(gate.headers.get('X-Vanish-Access')).toBe('password-required');
+      expect(gate.status).toBe(401);
+      expect(gate.headers.get('X-Vanish-Access')).toBe('required');
       expect(await gate.text()).not.toContain('data-vanish-showcase');
 
       const unlocked = await request('/.vanish/access', {
@@ -276,7 +277,8 @@ describe('presentation showcase', () => {
       expect(page.headers.get('Cache-Control')).toBe('private, no-store');
 
       const anonymousFrame = await request(`/s/${site.id}/`, { headers: iframeLoad() });
-      expect(anonymousFrame.headers.get('X-Vanish-Access')).toBe('password-required');
+      expect(anonymousFrame.status).toBe(401);
+      expect(anonymousFrame.headers.get('X-Vanish-Access')).toBe('required');
       expect(await anonymousFrame.text()).not.toBe(INDEX_HTML);
     });
 

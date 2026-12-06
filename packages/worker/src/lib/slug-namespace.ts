@@ -1,102 +1,103 @@
 import type { Env } from '../types.js';
 import { PERSONAL_ORG_PREFIX, resourceOrgId } from './orgs.js';
 import { RESERVED_CHILD_LABELS, RESERVED_SITE_SLUGS } from './site-path.js';
+import { isSlugTombstonedFor, siteSlugTombstoneExists } from './site-slug.js';
 
 export const COLLECTION_SLUG_TOMBSTONE_DAYS = 30;
 const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const SLUG_CLAIM_CONFLICT = 'vanish_slug_claim_conflict';
 
-/**
- * Recognizes the intentional batch-abort error raised by
- * `buildAssertSlugAvailableForSiteStatement` / `buildAssertSlugAvailableForCollectionStatement`.
- */
+const SLUG_TOMBSTONE_CONFLICT = `${SLUG_CLAIM_CONFLICT}_tombstone`;
+
 export function isSlugClaimConflictError(error: unknown): boolean {
   return error instanceof Error && error.message.includes(SLUG_CLAIM_CONFLICT);
 }
 
-/**
- * First-statement transaction guard for `DB.batch` site writes (`POST /sites`,
- * `PATCH /sites/:id`, and replacement publish). Aborts the ENTIRE batch via a
- * recognizable SQLite error before any site/file/version/settings write runs
- * if a competing collection (or 30-day different-org tombstone) owns the slug/id.
- *
- * When PR #93 (`lib/site-slug.ts`) lands on `main`, its SQL predicate
- * `siteSlugTombstoneExists` can also be OR'd into this guard alongside
- * `EXTERNAL_TOMBSTONE_CHECKERS`.
- */
-export function buildAssertSlugAvailableForSiteStatement(
-  db: D1Database,
-  input: { id?: string | null; slug?: string | null; actorOrgId?: string | null },
-): D1PreparedStatement {
-  const id = input.id ?? null;
-  const slug = input.slug ?? null;
-  const actorOrgId = input.actorOrgId ?? null;
-  return db.prepare(`
-    SELECT CASE WHEN EXISTS (
-      SELECT 1 FROM collections
-      WHERE (deleted_at IS NULL AND (
-        (? IS NOT NULL AND (id = ? OR slug = ?))
-        OR (? IS NOT NULL AND (id = ? OR slug = ?))
-      ))
-      OR (
-        ? IS NOT NULL
-        AND slug = ?
-        AND deleted_at IS NOT NULL
-        AND datetime(deleted_at) > datetime('now', '-30 days')
-        AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
-      )
-    ) THEN json_extract('{}', '${SLUG_CLAIM_CONFLICT}') END
-  `).bind(id, id, id, slug, slug, slug, slug, slug, actorOrgId, actorOrgId);
+export function isSlugTombstoneConflictError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes(SLUG_TOMBSTONE_CONFLICT);
 }
 
-/**
- * First-statement transaction guard for `DB.batch` collection writes
- * (`POST /collections`, `PATCH /collections/:id`). Aborts the ENTIRE batch before
- * any row is written if a site, reservation, active collection, or 30-day
- * different-org tombstone owns the slug/id.
- *
- * When PR #93 (`lib/site-slug.ts`) lands on `main`, its SQL predicate
- * `siteSlugTombstoneExists` can also be OR'd into this guard so a retired site
- * slug cannot be claimed by a collection even under a concurrent race.
- */
+export function slugTombstoneError(slug: string) {
+  return { error: `Slug "${slug}" is reserved for its previous owner`, code: 'slug_tombstoned' };
+}
+
+interface SlugClaim {
+  id?: string | null;
+  slug?: string | null;
+  actorOrgId?: string | null;
+  actorUserId?: string | null;
+}
+
+function collectionTombstoneExists(slug: string, org: string, excludeId = 'NULL'): string {
+  return `EXISTS (
+    SELECT 1 FROM collections
+    WHERE slug = ${slug} AND id IS NOT ${excludeId} AND deleted_at IS NOT NULL
+      AND datetime(deleted_at) > datetime('now', '-${COLLECTION_SLUG_TOMBSTONE_DAYS} days')
+      AND (${org} IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ${org})
+  )`;
+}
+
+function retiredSlugConflict(excludeCollectionId = 'NULL'): string {
+  return [
+    siteSlugTombstoneExists('?1', '?3', '?4'),
+    siteSlugTombstoneExists('?2', '?3', '?4'),
+    collectionTombstoneExists('?1', '?3', excludeCollectionId),
+    collectionTombstoneExists('?2', '?3', excludeCollectionId),
+  ].join(' OR ');
+}
+
+// SQLite CASE evaluates only the chosen branch. The identifiable JSON path error
+// aborts the entire D1 batch before any files, snapshots or settings can change.
+export function buildAssertSlugAvailableForSiteStatement(
+  db: D1Database,
+  input: SlugClaim & { excludeSiteId?: string },
+): D1PreparedStatement {
+  return db.prepare(`
+    SELECT CASE
+      WHEN ${retiredSlugConflict()} THEN json_extract('{}', '${SLUG_TOMBSTONE_CONFLICT}')
+      WHEN EXISTS (
+        SELECT 1 FROM collections
+        WHERE deleted_at IS NULL AND (id IN (?1, ?2) OR slug IN (?1, ?2))
+      ) OR EXISTS (
+        SELECT 1 FROM sites
+        WHERE deleted_at IS NULL AND id IS NOT ?5 AND (id IN (?1, ?2) OR slug IN (?1, ?2))
+      ) THEN json_extract('{}', '${SLUG_CLAIM_CONFLICT}')
+    END
+  `).bind(input.id ?? null, input.slug ?? null, input.actorOrgId ?? null, input.actorUserId ?? null, input.excludeSiteId ?? null);
+}
+
 export function buildAssertSlugAvailableForCollectionStatement(
   db: D1Database,
-  input: { id?: string | null; slug: string; excludeCollectionId?: string | null; actorOrgId?: string | null },
+  input: SlugClaim & { slug: string; excludeCollectionId?: string | null },
 ): D1PreparedStatement {
-  const id = input.id ?? null;
-  const slug = input.slug;
-  const excludeId = input.excludeCollectionId ?? null;
-  const actorOrgId = input.actorOrgId ?? null;
+  return buildAssertSlugAvailableForCollectionOrReservation(db, input);
+}
+
+export function buildAssertSlugAvailableForReservationStatement(
+  db: D1Database,
+  input: SlugClaim & { slug: string },
+): D1PreparedStatement {
+  return buildAssertSlugAvailableForCollectionOrReservation(db, input);
+}
+
+function buildAssertSlugAvailableForCollectionOrReservation(
+  db: D1Database,
+  input: SlugClaim & { slug: string; excludeCollectionId?: string | null },
+): D1PreparedStatement {
   return db.prepare(`
-    SELECT CASE WHEN EXISTS (
-      SELECT 1 FROM sites
-      WHERE deleted_at IS NULL
-        AND ((? IS NOT NULL AND (id = ? OR slug = ?)) OR id = ? OR slug = ?)
-    )
-    OR EXISTS (
-      SELECT 1 FROM domain_reservations
-      WHERE (? IS NOT NULL AND slug = ?) OR slug = ?
-    )
-    OR EXISTS (
-      SELECT 1 FROM collections
-      WHERE (? IS NULL OR id != ?)
-        AND (
-          (deleted_at IS NULL AND ((? IS NOT NULL AND (id = ? OR slug = ?)) OR id = ? OR slug = ?))
-          OR (
-            slug = ?
-            AND deleted_at IS NOT NULL
-            AND datetime(deleted_at) > datetime('now', '-30 days')
-            AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
-          )
-        )
-    ) THEN json_extract('{}', '${SLUG_CLAIM_CONFLICT}') END
-  `).bind(
-    id, id, id, slug, slug,
-    id, id, slug,
-    excludeId, excludeId,
-    id, id, id, slug, slug,
-    slug, actorOrgId, actorOrgId,
-  );
+    SELECT CASE
+      WHEN ${retiredSlugConflict('?5')} THEN json_extract('{}', '${SLUG_TOMBSTONE_CONFLICT}')
+      WHEN EXISTS (
+        SELECT 1 FROM sites
+        WHERE deleted_at IS NULL AND (id IN (?1, ?2) OR slug IN (?1, ?2))
+      ) OR EXISTS (
+        SELECT 1 FROM domain_reservations WHERE slug IN (?1, ?2)
+      ) OR EXISTS (
+        SELECT 1 FROM collections
+        WHERE deleted_at IS NULL AND id IS NOT ?5 AND (id IN (?1, ?2) OR slug IN (?1, ?2))
+      ) THEN json_extract('{}', '${SLUG_CLAIM_CONFLICT}')
+    END
+  `).bind(input.id ?? null, input.slug, input.actorOrgId ?? null, input.actorUserId ?? null, input.excludeCollectionId ?? null);
 }
 
 export type SlugConflictReason =
@@ -111,19 +112,11 @@ export type SlugTombstoneChecker = (
   env: Env,
   slug: string,
   actorOrgId: string | null,
+  actorUserId?: string | null,
 ) => Promise<boolean>;
 
-/**
- * Extension point for external slug tombstones (e.g. PR #93 `lib/site-slug.ts`
- * `isSiteSlugTombstoned`, which holds retired site slugs for 400 days across orgs).
- *
- * One function (`isSlugTombstoned`), one call site (`checkSlugAvailability`):
- * once `lib/site-slug.ts` is on `main`, import `isSiteSlugTombstoned` and add it
- * to `EXTERNAL_TOMBSTONE_CHECKERS` below so retired site slugs cannot be claimed
- * by collections, sites, or domain reservations belonging to another org.
- */
 const EXTERNAL_TOMBSTONE_CHECKERS: readonly SlugTombstoneChecker[] = [
-  // PR #93 (`lib/site-slug.ts`): isSiteSlugTombstoned,
+  (env, slug, actorOrgId, actorUserId) => isSlugTombstonedFor(env.DB, slug, actorOrgId, actorUserId),
 ];
 
 export interface CheckSlugOptions {
@@ -133,10 +126,12 @@ export interface CheckSlugOptions {
   excludeCollectionId?: string;
   /**
    * Acting org ID. Within a tombstone window (e.g. 30-day deleted-collection
-   * tombstone or PR #93's 400-day retired-site tombstone), members of the owning
+   * tombstone or 400-day retired-site tombstone), members of the owning
    * org may reclaim the slug while other orgs are blocked.
    */
   actorOrgId?: string | null;
+  /** Personal credential acting for an org, for a personal-to-team site move. */
+  actorUserId?: string | null;
   /**
    * When validating a parent namespace for a child route below an owned
    * vanish.sh reservation, allow the caller's own org reservation row.
@@ -152,27 +147,19 @@ export interface CheckSlugOptions {
 /**
  * Unified tombstone check called from `checkSlugAvailability()` (single call site).
  * Enforces 30-day deleted-collection tombstones plus any checkers registered in
- * `EXTERNAL_TOMBSTONE_CHECKERS` (the plug-in point for PR #93 site slug tombstones).
+ * `EXTERNAL_TOMBSTONE_CHECKERS` (including 400-day retired site slugs).
  */
 export async function isSlugTombstoned(
   env: Env,
   slug: string,
-  options: Pick<CheckSlugOptions, 'actorOrgId' | 'excludeCollectionId' | 'tombstoneCheckers'> = {},
+  options: Pick<CheckSlugOptions, 'actorOrgId' | 'actorUserId' | 'excludeCollectionId' | 'tombstoneCheckers'> = {},
 ): Promise<boolean> {
   const actorOrgId = options.actorOrgId ?? null;
 
   try {
-    const tombstone = await env.DB.prepare(`
-      SELECT id FROM collections
-      WHERE slug = ?
-        AND deleted_at IS NOT NULL
-        AND datetime(deleted_at) > datetime('now', '-30 days')
-        AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
-      LIMIT 1
-    `).bind(slug, actorOrgId, actorOrgId).first<{ id: string }>();
-    if (tombstone && tombstone.id !== options.excludeCollectionId) {
-      return true;
-    }
+    const tombstone = await env.DB.prepare(`SELECT ${collectionTombstoneExists('?1', '?2', '?3')} AS reserved`)
+      .bind(slug, actorOrgId, options.excludeCollectionId ?? null).first<{ reserved: number }>();
+    if (tombstone?.reserved === 1) return true;
   } catch (error) {
     if (!isMissingTableError(error, 'collections')) {
       throw error;
@@ -183,7 +170,7 @@ export async function isSlugTombstoned(
     ? [...EXTERNAL_TOMBSTONE_CHECKERS, ...options.tombstoneCheckers]
     : EXTERNAL_TOMBSTONE_CHECKERS;
   for (const checkTombstone of checkers) {
-    if (await checkTombstone(env, slug, actorOrgId)) {
+    if (await checkTombstone(env, slug, actorOrgId, options.actorUserId)) {
       return true;
     }
   }
@@ -237,7 +224,7 @@ export function validateChildDomainLabel(
  * custom-domain child/parent validation, collection slug/ID) checks through here
  * against reserved names, `domain_reservations`, `sites`, active `collections`,
  * and tombstones via `isSlugTombstoned()` (30-day deleted-collection tombstones
- * plus the plug-in point for PR #93's 400-day site slug tombstones).
+ * plus 400-day site slug tombstones).
  *
  * Residual race note:
  * Because `sites`, `collections`, and `domain_reservations` are separate tables

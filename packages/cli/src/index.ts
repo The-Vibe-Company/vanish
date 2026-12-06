@@ -79,6 +79,7 @@ program
   .option('--allow-email <email>', 'Only let these emails open the site, via a one-time code (Pro, repeatable)', collectEmail)
   .option('--days <days>', 'Custom retention in days (paid plans)', parseInt)
   .option('--label <label>', 'Optional label for this published version')
+  .option('--until <date>', 'Keep through a UTC date (YYYY-MM-DD), or use never on Unlimited')
   .option('--spa', 'Serve the root file for unresolved routes')
   .option('--no-clean-urls', 'Disable extensionless HTML routes')
   .option('--not-found <path>', 'File to serve for missing routes')
@@ -99,7 +100,8 @@ sites
   .description('List your mini-sites')
   .option('--json', 'Output as JSON')
   .option('--all', 'Include expired and deleted sites')
-  .action((options) => sitesListCommand({ json: options.json, active: !options.all }));
+  .option('--expiring <days>', 'Only list published sites expiring within this many days')
+  .action((options) => sitesListCommand({ json: options.json, active: !options.all, expiring: options.expiring }));
 
 sites
   .command('info')
@@ -127,7 +129,8 @@ sites
   .command('extend')
   .description('Extend a paid-plan mini-site expiry')
   .argument('<site>', 'site ID or slug')
-  .requiredOption('--days <days>', 'Custom retention in days (paid plans)', parseInt)
+  .option('--days <days>', 'Custom retention in days (paid plans)', parseInt)
+  .option('--until <date>', 'Keep through a UTC date (YYYY-MM-DD), or use never on Unlimited')
   .option('--json', 'Output as JSON')
   .action(siteExtendCommand);
 
@@ -513,6 +516,7 @@ const VALUE_OPTIONS = new Set([
   '--root',
   '--slug',
   '--to',
+  '--until',
   '--update',
 ]);
 const hasSiteRootFlag = args.some(arg => arg === '--root' || arg.startsWith('--root='));
