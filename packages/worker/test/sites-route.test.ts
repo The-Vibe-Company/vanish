@@ -359,7 +359,7 @@ describe('site routes', () => {
     });
 
     const gatedRoot = await request(env, `/s/${draft.id}/`);
-    expect(await gatedRoot.text()).toContain('protected preview');
+    expect(await gatedRoot.text()).toContain('<title>Protected page</title>');
     const unlock = await request(env, '/.vanish/access', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -675,7 +675,7 @@ describe('site routes', () => {
     expect(gate.headers.get('Cache-Control')).toBe('private, no-store');
     expect(gate.headers.get('X-Vanish-Access')).toBe('required');
     const gateHtml = await gate.text();
-    expect(gateHtml).toContain('protected preview');
+    expect(gateHtml).toContain('<title>Protected page</title>');
     expect(gateHtml).toContain(`value="/s/${draft.id}/asset.js"`);
 
     const rateLimitCountBeforeOversizedPassword = countRows('rate_limits');

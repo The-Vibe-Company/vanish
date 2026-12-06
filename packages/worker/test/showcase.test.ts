@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/lib/api-key.js';
 import { encodeQr, qrSvg } from '../src/lib/qr.js';
-import { isDocumentNavigation, pickLocale } from '../src/lib/showcase.js';
+import { FRAME_BUST_PATTERN, isDocumentNavigation, pickLocale } from '../src/lib/showcase.js';
 import type { Env, Tier } from '../src/types.js';
 import { createSqliteD1 } from './helpers/sqlite-d1.js';
 
@@ -95,7 +95,37 @@ describe('presentation showcase', () => {
       const head = html.slice(0, html.indexOf('</head>'));
       expect(head).toContain('sessionStorage');
       expect(head).toContain('now-t<3000');
+      // Two shell loads in a tab are legitimate (arrive, then a target=_top link): the third one trips it.
+      expect(head).toContain('loads.length>=3');
+      expect(head).not.toContain('loads.length>=2');
       expect(head).toContain('"frame","0"');
+      // Loads that follow a click or Enter in the framed page (target=_top links) are not counted.
+      expect(head).toContain('vs-user-nav');
+      expect(html).toContain('"userNavKey":"vs-user-nav"');
+      // A framed page that hides itself falls back for that page view only: at once with an
+      // inline frame-busting script, else after 4 s still hidden. Nothing is remembered for the tab.
+      expect(html).toContain('"hiddenMs":4000');
+      expect(html).toContain("s.display==='none'||s.visibility==='hidden'");
+      expect(html).not.toContain('vs-unframeable');
+      // Both inline scripts are valid JavaScript.
+      const scripts = [...html.matchAll(/<script nonce="[^"]+">([\s\S]*?)<\/script>/g)].map(m => m[1]);
+      expect(scripts).toHaveLength(2);
+      for (const script of scripts) expect(() => new Function(script)).not.toThrow();
+    });
+
+    it('resolves the stored page before wrapping it: a missing object is a 404, never a shell', async () => {
+      const site = await publishDemo({ presentation: 'mobile' });
+      const { r2_key: key } = sqlite.prepare("SELECT r2_key FROM site_files WHERE site_id = ? AND path = 'about.html'").get(site.id) as { r2_key: string };
+      await env.BUCKET.delete(key);
+
+      const missing = await request(`/s/${site.id}/about.html`, { headers: navigation() });
+      expect(missing.status).toBe(404);
+      expect(await missing.text()).not.toContain('data-vanish-showcase');
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM site_visits WHERE site_id = ?').get(site.id)).toEqual({ n: 0 });
+
+      const present = await request(`/s/${site.id}/`, { headers: navigation() });
+      expect(present.status).toBe(200);
+      expect(await present.text()).toContain('data-vanish-showcase');
     });
 
     it('never reads site settings separately while serving HTML', async () => {
@@ -124,7 +154,8 @@ describe('presentation showcase', () => {
       const deep = await request(`/s/${site.id}/about.html?step=2`, { headers: navigation() });
       const deepHtml = await deep.text();
       expect(deepHtml).toContain('data-mode="tablet"');
-      expect(deepHtml).toContain(`<span id="vs-address">/s/${site.id}/about.html?step=2</span>`);
+      // Desktop address field reads like a browser's: host + path, on the platform host too.
+      expect(deepHtml).toContain(`<span id="vs-address">localhost:8787/s/${site.id}/about.html?step=2</span>`);
 
       const script = await request(`/s/${site.id}/app.js`, { headers: navigation() });
       expect(script.headers.get('Content-Type')).toContain('application/javascript');
@@ -300,9 +331,9 @@ describe('presentation showcase', () => {
       const sub = await fetchWith(hosted, `https://${site.slug}.vanish.sh/?step=2&frame=0x`, navigation({ Host: `${site.slug}.vanish.sh` }));
       const subHtml = await sub.text();
       expect(subHtml).toContain('data-vanish-showcase');
-      // The jury never reads the product name: no platform host, raw switch or brand in the shell.
-      expect(subHtml.replace(/data-vanish-showcase/g, '')).not.toMatch(/vanish/i);
-      expect(subHtml).toContain('<span id="vs-address">/?step=2&amp;frame=0x</span>');
+      // No brand in the shell: the only product word left is the marker attribute and the site's own hostname.
+      expect(subHtml.replace(/data-vanish-showcase/g, '').replace(new RegExp(`${site.slug}\\.vanish\\.sh`, 'g'), '')).not.toMatch(/vanish/i);
+      expect(subHtml).toContain(`<span id="vs-address">${site.slug}.vanish.sh/?step=2&amp;frame=0x</span>`);
       expect(subHtml).toContain('<a href="/?step=2&amp;frame=0x&amp;frame=0">');
       const subSvg = subHtml.match(/<div class="qr-code">(<svg[\s\S]*?<\/svg>)<\/div>/)![1];
       expect(decodeSvgQr(subSvg)).toBe(`https://${site.slug}.vanish.sh/?step=2&frame=0x`);
@@ -375,6 +406,19 @@ describe('presentation showcase', () => {
       expect(isDocumentNavigation(new Headers({ Accept: 'text/html,*/*' }))).toBe(true);
       expect(isDocumentNavigation(new Headers({ Accept: '*/*' }))).toBe(false);
       expect(isDocumentNavigation(new Headers())).toBe(false);
+    });
+
+    it('recognises inline frame-busting scripts and ignores ordinary uses of top', () => {
+      for (const script of [
+        'if (self === top) { a.parentNode.removeChild(a); } else { top.location = self.location; }',
+        'if(top!=self)top.location.href=self.location.href',
+        'if (window.top !== window.self) document.body.innerHTML = ""',
+        'if (window !== window.top) {}',
+        'parent.location = location',
+      ]) expect(FRAME_BUST_PATTERN.test(script)).toBe(true);
+      for (const script of ['const top = 3; let x = top + 1', 'document.body.scrollTop = 0', 'el.style.top = "0px"', 'if (a === b) {}']) {
+        expect(FRAME_BUST_PATTERN.test(script)).toBe(false);
+      }
     });
 
     it('picks French or English by preference order', () => {
@@ -503,6 +547,10 @@ class MemoryBucket {
   async get(key: string) {
     const bytes = this.objects.get(key);
     return bytes ? { body: new Response(bytes).body } : null;
+  }
+
+  async head(key: string) {
+    return this.objects.has(key) ? {} : null;
   }
 
   async delete(keys: string | string[]) {

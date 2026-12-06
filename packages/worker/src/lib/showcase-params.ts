@@ -4,6 +4,13 @@
  * buyer-facing URL carries the product name.
  */
 export const RAW_PARAM = 'frame';
+export const FRAMED_PRESENTATIONS: ReadonlySet<string> = new Set(['mobile', 'tablet', 'desktop']);
+
+/** True when the site's presentation wraps its pages in the showcase (and `frame` is the raw switch). */
+export function isFramedPresentation(presentation: string | null | undefined): boolean {
+  return Boolean(presentation && FRAMED_PRESENTATIONS.has(presentation));
+}
+
 export const RAW_VALUE = '0';
 const LEGACY_RAW_PARAM = 'vanish-raw';
 

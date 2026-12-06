@@ -41,6 +41,7 @@ describe('site visit reporting', () => {
           const value = objects.get(key);
           return value === undefined ? null : { body: new Response(value).body };
         },
+        head: async (key: string) => (objects.has(key) ? {} : null),
       } as unknown as R2Bucket,
       BASE_URL: 'http://localhost:8787',
       SELF_HOSTED: 'false',
@@ -108,7 +109,6 @@ describe('site visit reporting', () => {
       ['/s/demo/', { headers: { ...Object.fromEntries(navigation()), Authorization: `Bearer ${OWNER_KEY}` } }, 200],
       ['/s/demo/', { headers: { 'User-Agent': DESKTOP, 'Sec-Fetch-Dest': 'iframe' } }, 200],
       ['/s/demo/', { headers: { ...Object.fromEntries(navigation()), 'sec-fetch-mode': 'cors' } }, 200],
-      ['/s/demo/?vanish-raw=1', { headers: navigation() }, 200],
       ['/s/demo/', { headers: { 'User-Agent': DESKTOP, Accept: 'application/json' } }, 200],
       ['/s/demo/', { headers: { 'User-Agent': DESKTOP, Accept: 'text/html', 'Sec-Fetch-Mode': 'navigate' } }, 200],
       ['/s/demo/', { headers: { 'User-Agent': DESKTOP } }, 200],
@@ -135,6 +135,46 @@ describe('site visit reporting', () => {
     expect(await list.json()).toMatchObject({
       sites: [{ id: 'demo', visits: { total: 3, lastVisitAt: DAY_TWO } }],
     });
+  });
+
+  it('treats ?frame=0 as the raw switch only on presented sites, and skips only the shell\'s own fallback', async () => {
+    const withFetch = (extra: Record<string, string>) => {
+      const headers = navigation();
+      for (const [name, value] of Object.entries(extra)) headers.set(name, value);
+      return { headers };
+    };
+    const typed = { 'Sec-Fetch-Site': 'none', 'Sec-Fetch-User': '?1' };
+    const scripted = { 'Sec-Fetch-Site': 'same-origin' };
+
+    // No presentation: `frame` is the demo's own parameter, every navigation counts.
+    expect(await (await request('/s/demo/?frame=0', withFetch(typed))).text()).toBe(HTML);
+    expect(await (await request('/s/demo/?frame=0', withFetch(scripted))).text()).toBe(HTML);
+    expect(await (await request('/s/demo/?vanish-raw=1', withFetch(scripted))).text()).toBe(HTML);
+    expect(await (await report()).json()).toMatchObject({ total: 3 });
+
+    seedSite('shown', 'owner');
+    sqlite.prepare("INSERT INTO site_settings (site_id, presentation) VALUES ('shown', 'mobile')").run();
+    const shownVisits = () => (sqlite.prepare('SELECT COALESCE(SUM(visits), 0) AS n FROM site_visits WHERE site_id = ?').get('shown') as { n: number }).n;
+
+    // The shell is the visit; its framed page load is not counted again.
+    expect(await (await request('/s/shown/', withFetch(typed))).text()).toContain('data-vanish-showcase');
+    expect(await (await request('/s/shown/', withFetch({ 'Sec-Fetch-Dest': 'iframe', 'Sec-Fetch-Site': 'same-origin' }))).text()).toBe(HTML);
+    expect(shownVisits()).toBe(1);
+
+    // The shell's own switch to ?frame=0 (loop guard, page hidden when framed) is not a second visit,
+    // even when the browser flags the scripted navigation as user-initiated.
+    expect(await (await request('/s/shown/?frame=0', withFetch(scripted))).text()).toBe(HTML);
+    expect(await (await request('/s/shown/?frame=0', withFetch({ ...scripted, 'Sec-Fetch-User': '?1' }))).text()).toBe(HTML);
+    expect(await (await request('/s/shown/?vanish-raw=1', withFetch(scripted))).text()).toBe(HTML);
+    expect(shownVisits()).toBe(1);
+
+    // A raw link opened from elsewhere (typed, bookmarked, from mail or chat) is a real visit.
+    await request('/s/shown/?frame=0', withFetch(typed));
+    await request('/s/shown/?frame=0', withFetch({ 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-User': '?1' }));
+    expect(shownVisits()).toBe(3);
+    // A demo's own ?frame=3 gets the shell, counted once.
+    expect(await (await request('/s/shown/?frame=3', withFetch(scripted))).text()).toContain('data-vanish-showcase');
+    expect(shownVisits()).toBe(4);
   });
 
   it.each([

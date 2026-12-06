@@ -13,7 +13,7 @@ import {
   getSiteAccess,
   hasSiteAccess,
   isProtectedPolicy,
-  renderAccessGate,
+  accessRequired,
 } from './site-access.js';
 
 type AppContext = Context<{ Bindings: Env }>;
@@ -61,10 +61,7 @@ export async function serveSiteIfFound(
   const access = await getSiteAccess(c.env, site.id);
   const protectedSite = isProtectedPolicy(access);
   if (protectedSite && !(await hasSiteAccess(c.req.raw, c.env, access))) {
-    const gate = renderAccessGate({ kind: 'site', id: site.id }, access.mode === 'email' ? 'email' : 'password', browserReturnPath);
-    gate.headers.set('X-Vanish-Access-Mode', access.mode);
-    gate.headers.set('X-Vanish-Access', 'required');
-    return new Response(gate.body, { status: 401, headers: gate.headers });
+    return accessRequired(c.req.raw, { kind: 'site', id: site.id }, access, browserReturnPath, c.env.BASE_URL);
   }
 
   const request = decodeRoutingPath(pathname);
@@ -122,6 +119,8 @@ async function serveFile(
 
   const showcase = status === 200 ? await serveShowcase(c, site.presentation, headers) : null;
   if (showcase) {
+    // Only a stored page is wrapped, so the shell never frames a 404.
+    if (!(await c.env.BUCKET.head(file.r2_key))) return null;
     // The shell is the top-level visit; the framed page load is not counted again.
     recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, showcase, site, c.get('user')?.id);
     return showcase;

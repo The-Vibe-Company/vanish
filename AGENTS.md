@@ -65,9 +65,9 @@ with the currently deployed Worker. Production uses forward migrations.
   files and the root path at the same URL and preserves settings and access.
   Collections group published sites from the same org for comparison.
 - Public site health endpoints are `GET /sites/:id/health` and
-  `GET /.vanish/health` on the site host. A site access gate returns HTTP 401
-  with `X-Vanish-Access: required`. File gates under `/f/` use
-  `password-required` or `email-required` in that header.
+  `GET /.vanish/health` on the site host. Site and file (`/f/`) access gates
+  return HTTP 401 with `X-Vanish-Access: required` and `X-Vanish-Access-Mode`.
+  Gate form steps use `password-required` or `email-required` in that header.
 - The limits live in `TIER_LIMITS` and `DOMAIN_LIMITS` in
   `packages/worker/src/types.ts`. Anonymous sites allow 100 files and expire
   after 24 hours. Free has 50 MB of org storage, 500 files per site, 48-hour
