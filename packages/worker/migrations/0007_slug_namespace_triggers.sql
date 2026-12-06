@@ -7,13 +7,13 @@
 --   migration to fail and no existing rows are mutated.
 -- * To inspect any pre-existing cross-table duplicates before/after deploy:
 --     WITH claims(kind, id, label) AS (
---       SELECT 'site_id', id, id FROM sites WHERE deleted_at IS NULL
+--       SELECT 'site', id, id FROM sites WHERE deleted_at IS NULL
 --       UNION ALL
---       SELECT 'site_slug', id, slug FROM sites WHERE deleted_at IS NULL AND slug IS NOT NULL
+--       SELECT 'site', id, slug FROM sites WHERE deleted_at IS NULL AND slug IS NOT NULL
 --       UNION ALL
---       SELECT 'collection_id', id, id FROM collections WHERE deleted_at IS NULL
+--       SELECT 'collection', id, id FROM collections WHERE deleted_at IS NULL
 --       UNION ALL
---       SELECT 'collection_slug', id, slug FROM collections WHERE deleted_at IS NULL AND slug IS NOT NULL
+--       SELECT 'collection', id, slug FROM collections WHERE deleted_at IS NULL AND slug IS NOT NULL
 --       UNION ALL
 --       SELECT 'reservation', hostname, slug FROM domain_reservations
 --     )
