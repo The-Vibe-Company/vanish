@@ -111,9 +111,37 @@ describe('site settings contract and serveSite extraction', () => {
       expect(validateSettingsInput({ notFoundPath: '../secret.html' })).toMatchObject({ ok: false, code: 'invalid_not_found_path' });
       expect(validateSettingsInput({ notFoundPath: '.vanish/404.html' })).toMatchObject({ ok: false, code: 'invalid_not_found_path' });
 
-      expect(validateSettingsInput({ keepUntil: '2026-02-31' })).toMatchObject({ ok: false, code: 'invalid_keep_until' });
-      expect(validateSettingsInput({ keepUntil: '2026-12-06T25:00:00Z' })).toMatchObject({ ok: false, code: 'invalid_keep_until' });
-      expect(validateSettingsInput({ keepUntil: 'next-month' })).toMatchObject({ ok: false, code: 'invalid_keep_until' });
+      expect(validateSettingsInput({ keepUntil: '2026-02-31' })).toMatchObject({ ok: false, status: 400, code: 'invalid_keep_until' });
+      expect(validateSettingsInput({ keepUntil: '2026-12-06T25:00:00Z' })).toMatchObject({ ok: false, status: 400, code: 'invalid_keep_until' });
+      expect(validateSettingsInput({ keepUntil: 'next-month' })).toMatchObject({ ok: false, status: 400, code: 'invalid_keep_until' });
+    });
+
+    it('enforces tier gating for presentation and keepUntil retention bounds', () => {
+      const now = new Date('2026-12-06T12:00:00.000Z');
+
+      // Anonymous: presentation disallowed (except 'none'), max retention 24h
+      expect(validateSettingsInput({ presentation: 'none' }, { tier: 'anonymous', now }))
+        .toEqual({ ok: true, value: { presentation: 'none' } });
+      expect(validateSettingsInput({ presentation: 'mobile' }, { tier: 'anonymous', now }))
+        .toMatchObject({ ok: false, status: 403, code: 'presentation_not_available' });
+      expect(validateSettingsInput({ keepUntil: '2026-12-07T12:00:00.000Z' }, { tier: 'anonymous', now }))
+        .toEqual({ ok: true, value: { keepUntil: '2026-12-07T12:00:00.000Z' } });
+      expect(validateSettingsInput({ keepUntil: '2026-12-07T12:00:01.000Z' }, { tier: 'anonymous', now }))
+        .toMatchObject({ ok: false, status: 403, code: 'keep_until_exceeds_retention' });
+      expect(validateSettingsInput({ presentation: 'mobile', unknown: 1 }, { tier: 'anonymous', now }))
+        .toMatchObject({ ok: false, status: 400, code: 'unknown_settings_key' });
+
+      // Free: presentation allowed, max retention 48h
+      expect(validateSettingsInput({ presentation: 'mobile', keepUntil: '2026-12-08T12:00:00.000Z' }, { tier: 'free', now }))
+        .toEqual({ ok: true, value: { presentation: 'mobile', keepUntil: '2026-12-08T12:00:00.000Z' } });
+      expect(validateSettingsInput({ keepUntil: '2026-12-08T12:00:01.000Z' }, { tier: 'free', now }))
+        .toMatchObject({ ok: false, status: 403, code: 'keep_until_exceeds_retention' });
+
+      // Pro: presentation allowed, max retention 365 days
+      expect(validateSettingsInput({ presentation: 'desktop', keepUntil: '2027-12-06T12:00:00.000Z' }, { tier: 'pro', now }))
+        .toEqual({ ok: true, value: { presentation: 'desktop', keepUntil: '2027-12-06T12:00:00.000Z' } });
+      expect(validateSettingsInput({ keepUntil: '2027-12-07' }, { tier: 'pro', now }))
+        .toMatchObject({ ok: false, status: 403, code: 'keep_until_exceeds_retention' });
     });
   });
 
@@ -273,10 +301,11 @@ describe('site settings contract and serveSite extraction', () => {
       expect(nullBody.status).toBe(400);
       expect(await nullBody.json()).toMatchObject({ code: 'invalid_settings' });
 
-      // Valid PATCH by slug merges and persists
+      // Valid PATCH by slug merges and persists (keepUntil within Free 48h retention)
+      const withinFreeRetention = hoursFromNow(24);
       const patched = await api(FREE_KEY, `/sites/${draft.slug}/settings`, {
         method: 'PATCH',
-        body: { presentation: 'desktop', keepUntil: '2027-01-15' },
+        body: { presentation: 'desktop', keepUntil: withinFreeRetention },
       });
       expect(patched.status).toBe(200);
       expect(await patched.json()).toEqual({
@@ -284,7 +313,7 @@ describe('site settings contract and serveSite extraction', () => {
         settings: {
           ...DEFAULT_SITE_SETTINGS,
           presentation: 'desktop',
-          keepUntil: '2027-01-15',
+          keepUntil: withinFreeRetention,
         },
       });
 
@@ -396,6 +425,237 @@ describe('site settings contract and serveSite extraction', () => {
       // Direct upsert helper creates row and preserves untouched defaults.
       const updated = await upsertSiteSettings(env.DB, draft.id, { presentation: 'mobile' });
       expect(updated).toEqual({ ...DEFAULT_SITE_SETTINGS, presentation: 'mobile' });
+    });
+
+    it('enforces tier gating with 403 across create, publish, replacement publish, and PATCH for anonymous, free, and pro', async () => {
+      const withinAnon = hoursFromNow(12);
+      const beyondAnon = hoursFromNow(36);
+      const beyondFree = hoursFromNow(72);
+      const withinPro = daysFromNow(180);
+      const beyondPro = daysFromNow(400);
+
+      // Anonymous: presentation and excessive keepUntil rejected with 403 on create & publish
+      const anonBadPres = await createSite(null, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        settings: { presentation: 'mobile', keepUntil: '2099-01-01' },
+      });
+      expect(anonBadPres.status).toBe(403);
+      expect(await anonBadPres.json()).toMatchObject({ code: 'presentation_not_available' });
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM sites').get()).toEqual({ n: 0 });
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM site_settings').get()).toEqual({ n: 0 });
+
+      const anonBadKeep = await createSite(null, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        settings: { keepUntil: beyondAnon },
+      });
+      expect(anonBadKeep.status).toBe(403);
+      expect(await anonBadKeep.json()).toMatchObject({ code: 'keep_until_exceeds_retention' });
+
+      const anonOk = await createSite(null, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        settings: { cleanUrls: false, keepUntil: withinAnon },
+      });
+      expect(anonOk.status).toBe(201);
+      const anonDraft = await anonOk.json() as { id: string; token: string };
+      await uploadSiteFile(null, anonDraft.id, anonDraft.token, 'index.html', '<h1>anon</h1>');
+
+      const anonPubBadPres = await request(`/sites/${anonDraft.id}/publish`, {
+        method: 'POST',
+        headers: { 'X-Site-Token': anonDraft.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ settings: { presentation: 'mobile' } }),
+      });
+      expect(anonPubBadPres.status).toBe(403);
+      expect(await anonPubBadPres.json()).toMatchObject({ code: 'presentation_not_available' });
+
+      const anonPubBadKeep = await request(`/sites/${anonDraft.id}/publish`, {
+        method: 'POST',
+        headers: { 'X-Site-Token': anonDraft.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ settings: { keepUntil: '2099-01-01' } }),
+      });
+      expect(anonPubBadKeep.status).toBe(403);
+      expect(await anonPubBadKeep.json()).toMatchObject({ code: 'keep_until_exceeds_retention' });
+
+      // Free: presentation allowed; keepUntil > 48h rejected on create, publish, replacement publish, PATCH
+      const freeBadCreate = await createSite(FREE_KEY, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        settings: { presentation: 'mobile', keepUntil: beyondFree },
+      });
+      expect(freeBadCreate.status).toBe(403);
+      expect(await freeBadCreate.json()).toMatchObject({ code: 'keep_until_exceeds_retention' });
+
+      const freeCreated = await createSite(FREE_KEY, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        settings: { presentation: 'mobile', keepUntil: beyondAnon },
+      });
+      expect(freeCreated.status).toBe(201);
+      const freeDraft = await freeCreated.json() as { id: string; token: string };
+      await uploadSiteFile(FREE_KEY, freeDraft.id, freeDraft.token, 'index.html', '<h1>free</h1>');
+
+      const freeBadPub = await api(FREE_KEY, `/sites/${freeDraft.id}/publish`, {
+        method: 'POST',
+        headers: { 'X-Site-Token': freeDraft.token },
+        body: { settings: { keepUntil: beyondFree } },
+      });
+      expect(freeBadPub.status).toBe(403);
+      expect(await freeBadPub.json()).toMatchObject({ code: 'keep_until_exceeds_retention' });
+
+      expect((await api(FREE_KEY, `/sites/${freeDraft.id}/publish`, {
+        method: 'POST',
+        headers: { 'X-Site-Token': freeDraft.token },
+      })).status).toBe(200);
+
+      const freeBadPatch = await api(FREE_KEY, `/sites/${freeDraft.id}/settings`, {
+        method: 'PATCH',
+        body: { keepUntil: beyondFree },
+      });
+      expect(freeBadPatch.status).toBe(403);
+      expect(await freeBadPatch.json()).toMatchObject({ code: 'keep_until_exceeds_retention' });
+
+      const freeRep = await api(FREE_KEY, `/sites/${freeDraft.id}/replacements`, {
+        method: 'POST',
+        body: { rootPath: 'index.html', fileCount: 1, totalBytes: 11 },
+      });
+      const freeRepDraft = await freeRep.json() as { id: string; token: string };
+      await uploadSiteFile(FREE_KEY, freeRepDraft.id, freeRepDraft.token, 'index.html', '<h1>free2</h1>');
+      const freeBadRepPub = await api(FREE_KEY, `/sites/${freeDraft.id}/replacements/${freeRepDraft.id}/publish`, {
+        method: 'POST',
+        headers: { 'X-Site-Token': freeRepDraft.token },
+        body: { settings: { keepUntil: beyondFree } },
+      });
+      expect(freeBadRepPub.status).toBe(403);
+      expect(await freeBadRepPub.json()).toMatchObject({ code: 'keep_until_exceeds_retention' });
+
+      // Pro: keepUntil up to 365d allowed; >365d rejected across all write paths
+      const proBadCreate = await createSite(PRO_KEY, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        settings: { keepUntil: beyondPro },
+      });
+      expect(proBadCreate.status).toBe(403);
+      expect(await proBadCreate.json()).toMatchObject({ code: 'keep_until_exceeds_retention' });
+
+      const proOk = await createSite(PRO_KEY, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        settings: { presentation: 'desktop', keepUntil: withinPro },
+      });
+      expect(proOk.status).toBe(201);
+      const proDraft = await proOk.json() as { id: string; token: string };
+      await uploadSiteFile(PRO_KEY, proDraft.id, proDraft.token, 'index.html', '<h1>pro</h1>');
+      expect((await api(PRO_KEY, `/sites/${proDraft.id}/publish`, {
+        method: 'POST',
+        headers: { 'X-Site-Token': proDraft.token },
+      })).status).toBe(200);
+
+      const proBadPatch = await api(PRO_KEY, `/sites/${proDraft.id}/settings`, {
+        method: 'PATCH',
+        body: { keepUntil: beyondPro },
+      });
+      expect(proBadPatch.status).toBe(403);
+      expect(await proBadPatch.json()).toMatchObject({ code: 'keep_until_exceeds_retention' });
+    });
+
+    it('rejects settings on PATCH /sites/:id and POST /sites/:id/replacements instead of silently ignoring them', async () => {
+      const created = await createSite(PRO_KEY, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        settings: { presentation: 'mobile' },
+      });
+      const draft = await created.json() as { id: string; token: string };
+      await uploadSiteFile(PRO_KEY, draft.id, draft.token, 'index.html', '<h1>v1</h1>');
+      expect((await api(PRO_KEY, `/sites/${draft.id}/publish`, {
+        method: 'POST',
+        headers: { 'X-Site-Token': draft.token },
+      })).status).toBe(200);
+
+      // PATCH /sites/:id with valid or invalid settings -> 400 pointing to PATCH /sites/:id/settings
+      const patchValidSettings = await api(PRO_KEY, `/sites/${draft.id}`, {
+        method: 'PATCH',
+        body: { settings: { presentation: 'desktop' } },
+      });
+      expect(patchValidSettings.status).toBe(400);
+      expect(await patchValidSettings.json()).toMatchObject({
+        code: 'use_settings_endpoint',
+        error: expect.stringContaining('PATCH /sites/:id/settings'),
+      });
+
+      const patchInvalidSettings = await api(PRO_KEY, `/sites/${draft.id}`, {
+        method: 'PATCH',
+        body: { settings: { presentation: 'bogus' } },
+      });
+      expect(patchInvalidSettings.status).toBe(400);
+      expect(await patchInvalidSettings.json()).toMatchObject({ code: 'use_settings_endpoint' });
+
+      // POST /sites/:id/replacements (draft create) with settings -> 400 pointing to replacement publish / PATCH settings
+      const repDraftWithSettings = await api(PRO_KEY, `/sites/${draft.id}/replacements`, {
+        method: 'POST',
+        body: {
+          rootPath: 'index.html',
+          fileCount: 1,
+          totalBytes: 11,
+          settings: { presentation: 'tablet' },
+        },
+      });
+      expect(repDraftWithSettings.status).toBe(400);
+      expect(await repDraftWithSettings.json()).toMatchObject({
+        code: 'use_settings_endpoint',
+        error: expect.stringContaining('POST /sites/:id/replacements/:draftId/publish'),
+      });
+
+      // Confirm live site settings remained untouched and no replacement draft was created
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM sites').get()).toEqual({ n: 1 });
+      expect(await (await api(PRO_KEY, `/sites/${draft.id}`)).json()).toMatchObject({
+        settings: { ...DEFAULT_SITE_SETTINGS, presentation: 'mobile' },
+      });
+    });
+
+    it('validates settings before channel-conflict checks on POST /sites so invalid settings return 400 not 409', async () => {
+      const first = await createSite(PRO_KEY, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        channel: 'tender-demo',
+        settings: { presentation: 'mobile' },
+      });
+      expect(first.status).toBe(201);
+
+      const badSettingsSameChannel = await createSite(PRO_KEY, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        channel: 'tender-demo',
+        settings: { presentation: 'bogus' },
+      });
+      expect(badSettingsSameChannel.status).toBe(400);
+      expect(await badSettingsSameChannel.json()).toMatchObject({ code: 'invalid_presentation' });
+
+      const validSettingsSameChannel = await createSite(PRO_KEY, {
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 11,
+        channel: 'tender-demo',
+        settings: { presentation: 'tablet' },
+      });
+      expect(validSettingsSameChannel.status).toBe(409);
+      expect(await validSettingsSameChannel.json()).toMatchObject({
+        code: 'channel_already_exists',
+        site: expect.objectContaining({
+          settings: { ...DEFAULT_SITE_SETTINGS, presentation: 'mobile' },
+        }),
+      });
     });
   });
 
@@ -531,6 +791,14 @@ describe('site settings contract and serveSite extraction', () => {
     return response;
   }
 });
+
+function hoursFromNow(hours: number): string {
+  return new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
+}
+
+function daysFromNow(days: number): string {
+  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+}
 
 class MemoryBucket {
   private objects = new Map<string, Uint8Array>();

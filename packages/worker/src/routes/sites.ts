@@ -72,6 +72,9 @@ interface PatchSiteRequest {
   slug?: string;
   days?: number;
   access?: SiteAccessRequest;
+}
+
+interface PublishReplacementRequest extends PatchSiteRequest {
   settings?: unknown;
 }
 
@@ -167,6 +170,15 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     }
   }
 
+  let settingsPatch: SiteSettingsInput | null = null;
+  if (payload.settings !== undefined) {
+    const validatedSettings = validateSettingsInput(payload.settings, { tier });
+    if (!validatedSettings.ok) {
+      return c.json(structuredError(validatedSettings.code, validatedSettings.error, validatedSettings.status), validatedSettings.status);
+    }
+    settingsPatch = validatedSettings.value;
+  }
+
   let slug: string | null;
   if (payload.slug) {
     if (!isPaidTier(tier) || !user) {
@@ -212,15 +224,6 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
         site: siteToJson(c.env.BASE_URL)({ ...existingChannelSite, settings: existingSettings }),
       }, 409);
     }
-  }
-
-  let settingsPatch: SiteSettingsInput | null = null;
-  if (payload.settings !== undefined) {
-    const validatedSettings = validateSettingsInput(payload.settings);
-    if (!validatedSettings.ok) {
-      return c.json(structuredError(validatedSettings.code, validatedSettings.error, 400), 400);
-    }
-    settingsPatch = validatedSettings.value;
   }
 
   const quota = await ensureStorageAvailable(c.env, tier, user?.id || null, totalBytes);
@@ -344,6 +347,12 @@ sites.patch('/sites/:id', async (c) => {
   if (!payload) {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
+  if ('settings' in payload && (payload as Record<string, unknown>).settings !== undefined) {
+    return c.json(
+      structuredError('use_settings_endpoint', 'Site settings must be updated via PATCH /sites/:id/settings', 400),
+      400,
+    );
+  }
 
   const patch = await validateSiteConfigPatch(c, site, payload);
   if (!patch.ok) {
@@ -400,9 +409,9 @@ sites.patch('/sites/:id/settings', async (c) => {
     return c.json(structuredError('invalid_json', 'Invalid JSON body', 400), 400);
   }
 
-  const validated = validateSettingsInput(payload);
+  const validated = validateSettingsInput(payload, { tier: user.tier });
   if (!validated.ok) {
-    return c.json(structuredError(validated.code, validated.error, 400), 400);
+    return c.json(structuredError(validated.code, validated.error, validated.status), validated.status);
   }
 
   const settings = await upsertSiteSettings(c.env.DB, site.id, validated.value);
@@ -430,9 +439,19 @@ sites.post('/sites/:id/replacements', async (c) => {
     return c.json({ error: 'This site has expired' }, 410);
   }
 
-  const payload = await readJson<CreateSiteRequest>(c.req.raw);
+  const payload = await readJson<Omit<CreateSiteRequest, 'settings'>>(c.req.raw);
   if (!payload) {
     return c.json({ error: 'Invalid JSON body' }, 400);
+  }
+  if ('settings' in payload && (payload as Record<string, unknown>).settings !== undefined) {
+    return c.json(
+      structuredError(
+        'use_settings_endpoint',
+        'Pass settings to POST /sites/:id/replacements/:draftId/publish or PATCH /sites/:id/settings instead',
+        400,
+      ),
+      400,
+    );
   }
 
   const rootPath = payload.rootPath ? normalizeSitePath(payload.rootPath) : null;
@@ -733,9 +752,9 @@ sites.post('/sites/:id/publish', async (c) => {
 
   let settingsPatch: SiteSettingsInput | null = null;
   if (payload.settings !== undefined) {
-    const validatedSettings = validateSettingsInput(payload.settings);
+    const validatedSettings = validateSettingsInput(payload.settings, { tier: auth.tier });
     if (!validatedSettings.ok) {
-      return c.json(structuredError(validatedSettings.code, validatedSettings.error, 400), 400);
+      return c.json(structuredError(validatedSettings.code, validatedSettings.error, validatedSettings.status), validatedSettings.status);
     }
     settingsPatch = validatedSettings.value;
   }
@@ -809,7 +828,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     return c.json({ error: 'Site token required' }, 401);
   }
 
-  const payload = await readJson<PatchSiteRequest>(c.req.raw);
+  const payload = await readJson<PublishReplacementRequest>(c.req.raw);
   if (!payload) {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
@@ -848,9 +867,9 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
 
   let settingsPatch: SiteSettingsInput | null = null;
   if (payload.settings !== undefined) {
-    const validatedSettings = validateSettingsInput(payload.settings);
+    const validatedSettings = validateSettingsInput(payload.settings, { tier: user.tier });
     if (!validatedSettings.ok) {
-      return c.json(structuredError(validatedSettings.code, validatedSettings.error, 400), 400);
+      return c.json(structuredError(validatedSettings.code, validatedSettings.error, validatedSettings.status), validatedSettings.status);
     }
     settingsPatch = validatedSettings.value;
   }

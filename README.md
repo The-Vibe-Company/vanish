@@ -238,7 +238,7 @@ curl -X PATCH https://vanish.sh/sites/<id-or-slug>/settings \
 # {"siteId":"<id>","settings":{"presentation":"mobile","cleanUrls":true,"spaFallback":true,"rewrites":[],"notFoundPath":null,"keepUntil":null}}
 ```
 
-Unknown keys or invalid values are rejected with HTTP `400` and a stable error `code` (`unknown_settings_key`, `invalid_settings`, `invalid_presentation`, `invalid_clean_urls`, `invalid_spa_fallback`, `invalid_rewrites`, `invalid_not_found_path`, `invalid_keep_until`). Sites without a settings row return the defaults above.
+Unknown keys or invalid values are rejected with HTTP `400` and a stable error `code` (`unknown_settings_key`, `invalid_settings`, `invalid_presentation`, `invalid_clean_urls`, `invalid_spa_fallback`, `invalid_rewrites`, `invalid_not_found_path`, `invalid_keep_until`). Tier-gated settings (`presentation` other than `"none"` on anonymous sites, or `keepUntil` beyond the tier's maximum retention of 24 hours / 48 hours / 365 days) are rejected at write time with HTTP `403` (`presentation_not_available`, `keep_until_exceeds_retention`). Passing `settings` to `PATCH /sites/:id` or `POST /sites/:id/replacements` returns HTTP `400` (`use_settings_endpoint`). Sites without a settings row return the defaults above.
 
 ## File Uploads
 

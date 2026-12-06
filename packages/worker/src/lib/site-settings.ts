@@ -3,8 +3,9 @@ import type {
   SiteRewrite,
   SiteSettings,
   SiteSettingsRow,
+  Tier,
 } from '../types.js';
-import { PRESENTATIONS } from '../types.js';
+import { PRESENTATIONS, TIER_LIMITS } from '../types.js';
 import { normalizeSitePath } from './site-path.js';
 
 export const MAX_SITE_REWRITES = 50;
@@ -47,15 +48,27 @@ export type SiteSettingsErrorCode =
   | 'invalid_settings'
   | 'unknown_settings_key'
   | 'invalid_presentation'
+  | 'presentation_not_available'
   | 'invalid_clean_urls'
   | 'invalid_spa_fallback'
   | 'invalid_rewrites'
   | 'invalid_not_found_path'
-  | 'invalid_keep_until';
+  | 'invalid_keep_until'
+  | 'keep_until_exceeds_retention';
+
+export interface ValidateSettingsOptions {
+  tier?: Tier;
+  now?: Date;
+}
 
 export type ValidateSettingsResult =
   | { ok: true; value: SiteSettingsInput }
-  | { ok: false; code: SiteSettingsErrorCode; error: string };
+  | { ok: false; status: 400 | 403; code: SiteSettingsErrorCode; error: string };
+
+export function maxRetentionHoursForTier(tier: Tier): number {
+  const limits = TIER_LIMITS[tier];
+  return limits.customTtl ? limits.maxCustomExpiryDays * 24 : limits.maxExpiryHours;
+}
 
 export function defaultSiteSettings(): SiteSettings {
   return {
@@ -90,10 +103,14 @@ export function hasSettingsPatch(patch: SiteSettingsInput): boolean {
   );
 }
 
-export function validateSettingsInput(input: unknown): ValidateSettingsResult {
+export function validateSettingsInput(
+  input: unknown,
+  options?: ValidateSettingsOptions,
+): ValidateSettingsResult {
   if (!isPlainObject(input)) {
     return {
       ok: false,
+      status: 400,
       code: 'invalid_settings',
       error: 'settings must be a JSON object',
     };
@@ -103,6 +120,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
     if (!ALLOWED_SETTINGS_KEYS.has(key)) {
       return {
         ok: false,
+        status: 400,
         code: 'unknown_settings_key',
         error: `Unknown settings key: "${key}"`,
       };
@@ -115,6 +133,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
     if (typeof input.presentation !== 'string' || !PRESENTATION_SET.has(input.presentation)) {
       return {
         ok: false,
+        status: 400,
         code: 'invalid_presentation',
         error: `presentation must be one of: ${PRESENTATIONS.join(', ')}`,
       };
@@ -126,6 +145,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
     if (typeof input.cleanUrls !== 'boolean') {
       return {
         ok: false,
+        status: 400,
         code: 'invalid_clean_urls',
         error: 'cleanUrls must be a boolean',
       };
@@ -137,6 +157,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
     if (typeof input.spaFallback !== 'boolean') {
       return {
         ok: false,
+        status: 400,
         code: 'invalid_spa_fallback',
         error: 'spaFallback must be a boolean',
       };
@@ -148,6 +169,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
     if (!Array.isArray(input.rewrites)) {
       return {
         ok: false,
+        status: 400,
         code: 'invalid_rewrites',
         error: 'rewrites must be an array of { source, destination } objects',
       };
@@ -155,6 +177,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
     if (input.rewrites.length > MAX_SITE_REWRITES) {
       return {
         ok: false,
+        status: 400,
         code: 'invalid_rewrites',
         error: `rewrites cannot contain more than ${MAX_SITE_REWRITES} rules`,
       };
@@ -165,6 +188,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
       if (!isPlainObject(item)) {
         return {
           ok: false,
+          status: 400,
           code: 'invalid_rewrites',
           error: 'Each rewrite must be an object with source and destination',
         };
@@ -173,6 +197,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
         if (!ALLOWED_REWRITE_KEYS.has(key)) {
           return {
             ok: false,
+            status: 400,
             code: 'invalid_rewrites',
             error: `Unknown rewrite key: "${key}"`,
           };
@@ -181,6 +206,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
       if (!isValidRewriteSource(item.source)) {
         return {
           ok: false,
+          status: 400,
           code: 'invalid_rewrites',
           error: 'Each rewrite source must be a site-relative path starting with "/"',
         };
@@ -188,6 +214,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
       if (!isValidRewriteDestination(item.destination)) {
         return {
           ok: false,
+          status: 400,
           code: 'invalid_rewrites',
           error: 'Each rewrite destination must be a site-relative path starting with "/"',
         };
@@ -205,6 +232,7 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
       if (!normalized || isReservedVanishPath(normalized)) {
         return {
           ok: false,
+          status: 400,
           code: 'invalid_not_found_path',
           error: 'notFoundPath must be null or a relative file path inside the site folder',
         };
@@ -213,23 +241,66 @@ export function validateSettingsInput(input: unknown): ValidateSettingsResult {
     } else {
       return {
         ok: false,
+        status: 400,
         code: 'invalid_not_found_path',
         error: 'notFoundPath must be null or a relative file path inside the site folder',
       };
     }
   }
 
+  let keepUntilMs: number | null = null;
   if (input.keepUntil !== undefined) {
     if (input.keepUntil === null) {
       value.keepUntil = null;
-    } else if (typeof input.keepUntil === 'string' && isValidIsoDateOrUtcTimestamp(input.keepUntil)) {
+    } else if (typeof input.keepUntil === 'string') {
+      const parsedMs = parseIsoDateOrUtcTimestampMs(input.keepUntil);
+      if (parsedMs === null) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'invalid_keep_until',
+          error: 'keepUntil must be null or an ISO-8601 date (YYYY-MM-DD) or UTC timestamp',
+        };
+      }
       value.keepUntil = input.keepUntil;
+      keepUntilMs = parsedMs;
     } else {
       return {
         ok: false,
+        status: 400,
         code: 'invalid_keep_until',
         error: 'keepUntil must be null or an ISO-8601 date (YYYY-MM-DD) or UTC timestamp',
       };
+    }
+  }
+
+  if (options?.tier !== undefined) {
+    const tier = options.tier;
+    const limits = TIER_LIMITS[tier];
+
+    if (value.presentation !== undefined && value.presentation !== 'none' && !limits.presentation) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'presentation_not_available',
+        error: `Presentation mode is not available on the ${tier} tier`,
+      };
+    }
+
+    if (keepUntilMs !== null) {
+      const nowMs = (options.now ?? new Date()).getTime();
+      const maxRetentionMs = maxRetentionHoursForTier(tier) * 60 * 60 * 1000;
+      if (keepUntilMs > nowMs + maxRetentionMs) {
+        const maxLabel = limits.customTtl
+          ? `${limits.maxCustomExpiryDays} days`
+          : `${limits.maxExpiryHours} hours`;
+        return {
+          ok: false,
+          status: 403,
+          code: 'keep_until_exceeds_retention',
+          error: `keepUntil exceeds the maximum retention (${maxLabel}) for the ${tier} tier`,
+        };
+      }
     }
   }
 
@@ -419,18 +490,21 @@ function isValidRewriteDestination(value: unknown): value is string {
   return normalized !== null && normalized === rel && !isReservedVanishPath(normalized);
 }
 
-function isValidIsoDateOrUtcTimestamp(value: string): boolean {
+function parseIsoDateOrUtcTimestampMs(value: string): number | null {
   const dateMatch = ISO_DATE_RE.exec(value);
   if (dateMatch) {
     const year = Number(dateMatch[1]);
     const month = Number(dateMatch[2]);
     const day = Number(dateMatch[3]);
     const dt = new Date(Date.UTC(year, month - 1, day));
-    return (
+    if (
       dt.getUTCFullYear() === year &&
       dt.getUTCMonth() === month - 1 &&
       dt.getUTCDate() === day
-    );
+    ) {
+      return dt.getTime();
+    }
+    return null;
   }
 
   const dtMatch = ISO_UTC_DATETIME_RE.exec(value);
@@ -443,15 +517,18 @@ function isValidIsoDateOrUtcTimestamp(value: string): boolean {
     const second = Number(dtMatch[6]);
     const ms = dtMatch[7] ? Number(dtMatch[7].padEnd(3, '0')) : 0;
     const dt = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
-    return (
+    if (
       dt.getUTCFullYear() === year &&
       dt.getUTCMonth() === month - 1 &&
       dt.getUTCDate() === day &&
       dt.getUTCHours() === hour &&
       dt.getUTCMinutes() === minute &&
       dt.getUTCSeconds() === second
-    );
+    ) {
+      return dt.getTime();
+    }
+    return null;
   }
 
-  return false;
+  return null;
 }
