@@ -349,6 +349,90 @@ describe('domain routes', () => {
     expect(await response.json()).toMatchObject({ code: 'domain_not_empty' });
   });
 
+  it('allows common child labels (docs, app, blog, demo) under an owned custom domain and vanish namespace', async () => {
+    const reserveRes = await call('https://vanish.sh/domains/reservation', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ slug: 'studio' }),
+    });
+    expect(reserveRes.status).toBe(201);
+
+    const rootCustom = await call('https://vanish.sh/domains', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ hostname: 'studio.example.com', channel: 'client-preview' }),
+    });
+    expect(rootCustom.status).toBe(201);
+
+    for (const label of ['docs', 'app', 'blog', 'demo']) {
+      setChannel(`custom-${label}`, 'site-one');
+      const customChild = await call('https://vanish.sh/domains', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          hostname: `${label}.studio.example.com`,
+          channel: `custom-${label}`,
+        }),
+      });
+      expect(customChild.status).toBe(201);
+      expect(await customChild.json()).toMatchObject({
+        hostname: `${label}.studio.example.com`,
+        parentHostname: 'studio.example.com',
+      });
+
+      setChannel(`vanish-${label}`, 'site-two');
+      const vanishChild = await call('https://vanish.sh/domains', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          hostname: `${label}.studio.vanish.sh`,
+          channel: `vanish-${label}`,
+        }),
+      });
+      expect(vanishChild.status).toBe(201);
+      expect(await vanishChild.json()).toMatchObject({
+        hostname: `${label}.studio.vanish.sh`,
+        parentHostname: 'studio.vanish.sh',
+      });
+    }
+
+    // Small reserved child set (e.g. api, www) is still rejected
+    setChannel('blocked-child', 'site-one');
+    const blockedVanish = await call('https://vanish.sh/domains', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ hostname: 'api.studio.vanish.sh', channel: 'blocked-child' }),
+    });
+    expect(blockedVanish.status).toBe(400);
+    expect(await blockedVanish.json()).toMatchObject({ code: 'invalid_hostname' });
+
+    const blockedCustom = await call('https://vanish.sh/domains', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ hostname: 'www.studio.example.com', channel: 'blocked-child' }),
+    });
+    expect(blockedCustom.status).toBe(400);
+    expect(await blockedCustom.json()).toMatchObject({ code: 'invalid_hostname' });
+  });
+
   async function call(url: string, init?: RequestInit): Promise<Response> {
     const pending: Promise<unknown>[] = [];
     const response = await worker.fetch(new Request(url, init), env, {

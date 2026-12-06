@@ -21,6 +21,14 @@ import { collectEmail } from './lib/access-options.js';
 import { keysCreateCommand, keysListCommand, keysRevokeCommand } from './commands/keys.js';
 import { bundleCommand } from './commands/bundle.js';
 import {
+  collectLabel,
+  collectionAddCommand,
+  collectionCreateCommand,
+  collectionDeleteCommand,
+  collectionListCommand,
+  collectionRmCommand,
+} from './commands/collection.js';
+import {
   domainAddCommand,
   domainAttachCommand,
   domainReleaseCommand,
@@ -231,6 +239,53 @@ domains
   .option('--json', 'Output as JSON')
   .action(domainRemoveCommand);
 
+const collection = program
+  .command('collection')
+  .alias('collections')
+  .description('Compare several mini-sites on one gallery page');
+
+collection
+  .command('create')
+  .description('Create a gallery collection of owned mini-sites')
+  .argument('<title>', 'Collection title')
+  .argument('[sites...]', 'Site IDs, slugs, or URLs to include')
+  .option('--slug <slug>', 'Custom vanish.sh subdomain slug (paid plans)')
+  .option('--label <label>', 'Display label for each site in order (repeatable)', collectLabel)
+  .option('--json', 'Output as JSON')
+  .option('--no-clipboard', 'Do not copy URL to clipboard')
+  .action(collectionCreateCommand);
+
+collection
+  .command('ls')
+  .description('List your collections')
+  .option('--json', 'Output as JSON')
+  .option('--all', 'Include expired collections')
+  .action((options) => collectionListCommand({ json: options.json, active: !options.all }));
+
+collection
+  .command('add')
+  .description('Add site(s) to an existing collection')
+  .argument('<collection>', 'Collection ID, slug, or URL')
+  .argument('<sites...>', 'Site IDs, slugs, or URLs to add')
+  .option('--label <label>', 'Display label for each added site in order (repeatable)', collectLabel)
+  .option('--json', 'Output as JSON')
+  .action(collectionAddCommand);
+
+collection
+  .command('rm')
+  .description('Remove site(s) from a collection')
+  .argument('<collection>', 'Collection ID, slug, or URL')
+  .argument('<sites...>', 'Site IDs, slugs, or URLs to remove')
+  .option('--json', 'Output as JSON')
+  .action(collectionRmCommand);
+
+collection
+  .command('delete')
+  .description('Delete a collection')
+  .argument('<collection>', 'Collection ID, slug, or URL')
+  .option('--json', 'Output as JSON')
+  .action(collectionDeleteCommand);
+
 program
   .command('bundle')
   .description('Publish multiple files behind one temporary public URL')
@@ -437,7 +492,7 @@ program
   .description('Update vanish-cli to the latest version')
   .action(updateCommand);
 
-const resourceCommands = new Set(['upload', 'site', 'sites', 'files', 'domains', 'bundle', 'ls', 'rm']);
+const resourceCommands = new Set(['upload', 'site', 'sites', 'collection', 'collections', 'files', 'domains', 'bundle', 'ls', 'rm']);
 program.hook('preAction', async (_command, action) => {
   let top = action;
   while (top.parent && top.parent !== program) top = top.parent;
@@ -466,7 +521,7 @@ if (args[0] === 'site' && siteLifecycleSubcommands.includes(args[1] || '') && (!
   args.splice(0, 2, 'sites', args[1]);
 }
 
-if (args.length > 0 && !args[0].startsWith('-') && !['upload', 'up', 'site', 'sites', 'files', 'domains', 'bundle', 'org', 'keys', 'login', 'logout', 'upgrade', 'whoami', 'ls', 'rm', 'status', 'update', 'help', 'mcp-serve'].includes(args[0])) {
+if (args.length > 0 && !args[0].startsWith('-') && !['upload', 'up', 'site', 'sites', 'collection', 'collections', 'files', 'domains', 'bundle', 'org', 'keys', 'login', 'logout', 'upgrade', 'whoami', 'ls', 'rm', 'status', 'update', 'help', 'mcp-serve'].includes(args[0])) {
   // Shorthand: `vanish file.png` = `vanish upload file.png`
   process.argv.splice(2, 0, 'upload');
 }

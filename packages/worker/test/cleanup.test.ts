@@ -140,7 +140,10 @@ class CleanupStatement {
         sql.startsWith('DELETE FROM rate_limits') ||
         sql.startsWith('DELETE FROM access_codes') ||
         sql.startsWith('DELETE FROM site_visits') ||
-        sql.startsWith('DELETE FROM site_visit_marks')) {
+        sql.startsWith('DELETE FROM site_visit_marks') ||
+        sql.startsWith('UPDATE collections SET deleted_at') ||
+        sql.startsWith('DELETE FROM collection_sites') ||
+        sql.startsWith('DELETE FROM collections')) {
       return { meta: { changes: 0 } };
     }
     throw new Error(`Unhandled cleanup run query: ${sql}`);
