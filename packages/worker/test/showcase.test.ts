@@ -242,6 +242,7 @@ describe('presentation showcase', () => {
         'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)',
         'Mozilla/5.0 (Windows NT 10.0; Microsoft Outlook 16.0.17928; ms-office; MSOffice 16)',
         'Mozilla/5.0 (Windows NT 6.1; WOW64) SkypeUriPreview Preview/0.5 skype-url-preview@microsoft.com',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0 MicrosoftPreview/2.0 +https://aka.ms/MicrosoftPreview',
         'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36',
         '',
       ]) {

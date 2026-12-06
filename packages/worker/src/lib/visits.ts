@@ -13,7 +13,7 @@ const AUTOMATED_USER_AGENT_FRAGMENTS = [
   'mimecast', 'proofpoint', 'barracuda', 'urlscan', 'safelinks',
   'playwright', 'headlesschrome', 'lighthouse', 'phantomjs',
   'node-fetch', 'axios', 'go-http-client', 'okhttp', 'java/', 'libwww',
-  'embedly', 'iframely', 'vkshare',
+  'embedly', 'iframely', 'vkshare', 'microsoftpreview',
 ];
 
 /**
