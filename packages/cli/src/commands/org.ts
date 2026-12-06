@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline/promises';
-import { VanishApiError, VanishClient, type OrgInfo } from '../lib/api-client.js';
+import { VanishApiError, VanishClient, type MeResult, type OrgInfo } from '../lib/api-client.js';
 import { loadConfig, loadOrgKey, saveConfig, saveOrgKey, setActiveConfig, storedOrgKeys, withOrgConfigLock, type VanishConfig } from '../lib/config.js';
 import { CliExit, fail, failWithUnknownError, type JsonErrorOptions } from '../lib/output.js';
 
@@ -227,14 +227,7 @@ async function configForOrg(
     throw new Error('The configured service key belongs to a different org.');
   }
 
-  const target = me.orgs?.find(item => matchesOrg(item, org));
-  if (!target) {
-    const recovery = mayCreateKey ? '' : ' Run \`vanish org use personal\` to switch to your personal org.';
-    throw new VanishApiError(`Org "${org}" not found among your memberships.${recovery}`, {
-      error: 'Org not found', code: 'org_not_found', status: 404,
-    });
-  }
-
+  const target = findOrgMembership(me, org, !mayCreateKey);
   const scoped = await cachedOrgConfig(config, target);
   if (scoped) return { config: scoped, org: target };
 
@@ -247,6 +240,16 @@ async function configForOrg(
   const key = await client.createKey('Vanish CLI org switch', target.slug, 'personal');
   saveOrgKey(config, target.slug, key.api_key, key.prefix);
   return { config: { ...config, api_key: key.api_key }, org: target };
+}
+
+function findOrgMembership(me: MeResult, slug: string, suggestRecovery: boolean): OrgInfo {
+  const target = me.orgs?.find(org => matchesOrg(org, slug));
+  if (target) return target;
+
+  const recovery = suggestRecovery ? ' Run `vanish org use personal` to switch to your personal org.' : '';
+  throw new VanishApiError(`Org "${slug}" not found among your memberships.${recovery}`, {
+    error: 'Org not found', code: 'org_not_found', status: 404,
+  });
 }
 
 async function cachedOrgConfig(config: VanishConfig, target: OrgInfo): Promise<VanishConfig | undefined> {
@@ -287,14 +290,21 @@ async function selectedOrg(
   positionalOrg?: string,
 ): Promise<string> {
   const explicit = options.org ?? positionalOrg;
-  if (explicit) return explicit;
+  if (explicit !== undefined) {
+    if (!explicit.trim()) fail('An explicit organization slug cannot be empty.', options, 'invalid_org_slug');
+    return explicit.trim();
+  }
 
+  const me = await client.me();
   const preference = config.org;
-  if (preference && !process.env.VANISH_API_KEY) return preference;
-
-  const bound = (await client.me()).org;
-  if (preference) assertKeyOrg(bound, preference, options);
-  return bound?.slug ?? 'personal';
+  if (preference) {
+    if (process.env.VANISH_API_KEY) {
+      assertKeyOrg(me.org, preference, options);
+    } else if (!matchesOrg(me.org, preference)) {
+      return findOrgMembership(me, preference, true).slug;
+    }
+  }
+  return me.org?.slug ?? 'personal';
 }
 
 async function runOrgCommand(

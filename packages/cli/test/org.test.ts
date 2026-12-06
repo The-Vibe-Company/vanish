@@ -146,13 +146,15 @@ describe('organization CLI', () => {
 
   it('lists members for a configured or explicit org and handles empty results', async () => {
     vi.stubEnv('VANISH_ORG', 'studio');
-    routes = call => Response.json({ members: call.path.includes('studio') ? [member] : [] });
+    routes = call => call.path === '/me'
+      ? Response.json(profile())
+      : Response.json({ members: call.path.includes('studio') ? [member] : [] });
     expect(await cli('org', 'members', '--json')).toBe(0);
-    expect(calls[0].path).toBe('/orgs/studio/members');
+    expect(calls.at(-1)?.path).toBe('/orgs/studio/members');
     expect(jsonOutput()).toEqual({ members: [member] });
 
     expect(await cli('org', 'members', 'personal')).toBe(0);
-    expect(calls[1].path).toBe('/orgs/personal/members');
+    expect(calls.at(-1)?.path).toBe('/orgs/personal/members');
     expect(stdout).toHaveBeenCalledWith('No members found in personal.');
   });
 
@@ -161,19 +163,23 @@ describe('organization CLI', () => {
     ['bob@example.com', 'admin', { email: 'bob@example.com', role: 'admin' }],
   ])('invites %s as %s', async (recipient, role, body) => {
     vi.stubEnv('VANISH_ORG', 'studio');
-    routes = () => Response.json({ invite: { org: 'studio', role }, token: 'fixture-invite' });
+    routes = ({ path }) => path === '/me'
+      ? Response.json(profile())
+      : Response.json({ invite: { org: 'studio', role }, token: 'fixture-invite' });
     expect(await cli('org', 'invite', recipient, '--role', role, '--json')).toBe(0);
-    expect(calls[0]).toMatchObject({ method: 'POST', path: '/orgs/studio/invites', body });
+    expect(calls.at(-1)).toMatchObject({ method: 'POST', path: '/orgs/studio/invites', body });
     expect(jsonOutput()).toMatchObject({ token: 'fixture-invite' });
   });
 
   it('resolves a GitHub handle before removing a member, and never deletes an unknown user', async () => {
     vi.stubEnv('VANISH_ORG', 'studio');
-    routes = call => call.method === 'GET'
-      ? Response.json({ members: [member] })
-      : Response.json({ ok: true, org: 'studio', user_id: member.user_id });
+    routes = call => {
+      if (call.path === '/me') return Response.json(profile());
+      if (call.method === 'GET') return Response.json({ members: [member] });
+      return Response.json({ ok: true, org: 'studio', user_id: member.user_id });
+    };
     expect(await cli('org', 'remove', '@bob', '--yes', '--json')).toBe(0);
-    expect(calls[1]).toMatchObject({ method: 'DELETE', path: '/orgs/studio/members/u_bob' });
+    expect(calls.at(-1)).toMatchObject({ method: 'DELETE', path: '/orgs/studio/members/u_bob' });
     expect(jsonOutput()).toMatchObject({ ok: true });
     expect(await cli('org', 'remove', 'unknown', '--yes', '--json')).toBe(1);
     expect(jsonOutput()).toMatchObject({ code: 'member_not_found', status: 404 });
@@ -243,7 +249,24 @@ describe('organization CLI', () => {
     expect(jsonOutput()).toMatchObject({
       code: 'org_not_found', message: expect.stringContaining('vanish org use personal'),
     });
-    expect(calls.map(call => call.path)).toEqual(['/me']);
+    expect(await cli('org', 'members', '--json')).toBe(1);
+    expect(jsonOutput()).toMatchObject({
+      code: 'org_not_found', message: expect.stringContaining('vanish org use personal'),
+    });
+    expect(calls.map(call => call.path)).toEqual(['/me', '/me']);
+  });
+
+  it('rejects an empty explicit org before selecting a default or making changes', async () => {
+    const commands = [
+      ['org', 'remove', 'Bob', '--yes', '--org='],
+      ['org', 'role', 'Bob', 'admin', '--yes', '--org', '  '],
+      ['keys', 'create', '--org='],
+    ];
+    for (const args of commands) {
+      expect(await cli(...args, '--json')).toBe(1);
+      expect(jsonOutput()).toMatchObject({ code: 'invalid_org_slug' });
+    }
+    expect(calls).toHaveLength(0);
   });
 
   it('continues a resource listing when optional org lookup for an env key fails', async () => {

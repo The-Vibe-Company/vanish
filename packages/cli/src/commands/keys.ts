@@ -35,10 +35,15 @@ export async function keysCreateCommand(options: JsonOptions & { name?: string; 
   if (options.service && (!options.org?.trim() || !options.name?.trim())) {
     fail('--service requires --org and --name.', options, 'missing_service_key_options');
   }
-  const client = authedClient(options);
+  if (options.org !== undefined && !options.org.trim()) {
+    fail('An explicit organization slug cannot be empty.', options, 'invalid_org_slug');
+  }
+  const config = loadConfig();
+  const client = authedClient(options, config);
+  const org = options.org ?? (process.env.VANISH_API_KEY ? undefined : config.org);
 
   try {
-    const key = await client.createKey(options.name, options.org, options.service ? 'service' : undefined);
+    const key = await client.createKey(options.name, org, options.service ? 'service' : undefined);
     if (options.json) {
       console.log(JSON.stringify(key, null, 2));
       return;
@@ -66,8 +71,7 @@ export async function keysRevokeCommand(prefix: string, options: JsonOptions): P
   }
 }
 
-function authedClient(options: JsonOptions): VanishClient {
-  const config = loadConfig();
+function authedClient(options: JsonOptions, config = loadConfig()): VanishClient {
   if (!config.api_key) {
     fail('Not logged in. Use `vanish login` first.', options, 'auth_required');
   }
