@@ -407,11 +407,14 @@ describe('site settings contract and serveSite extraction', () => {
       expect(await (await request(`/s/${draft.id}/`)).text()).toBe('<h1>ok</h1>');
     });
 
-    it('returns default settings for an anonymous site with no settings row', async () => {
+    it('returns default settings and activates routing on anonymous publish', async () => {
       const created = await createSite(null, { rootPath: 'index.html', fileCount: 1, totalBytes: 11 });
       expect(created.status).toBe(201);
       const draft = await created.json() as { id: string; token: string; settings: SiteSettings };
       expect(draft.settings).toEqual(DEFAULT_SITE_SETTINGS);
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM site_settings WHERE site_id = ?').get(draft.id))
+        .toEqual({ n: 0 });
+      expect(await getSiteSettings(env.DB, draft.id)).toEqual(DEFAULT_SITE_SETTINGS);
 
       await uploadSiteFile(null, draft.id, draft.token, 'index.html', '<h1>anon</h1>');
       const publish = await request(`/sites/${draft.id}/publish`, {
@@ -421,12 +424,11 @@ describe('site settings contract and serveSite extraction', () => {
       expect(publish.status).toBe(200);
       expect(await publish.json()).toMatchObject({ settings: DEFAULT_SITE_SETTINGS });
 
-      // Confirm no settings row was created and getSiteSettings returns defaults.
-      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM site_settings WHERE site_id = ?').get(draft.id))
-        .toEqual({ n: 0 });
+      expect(sqlite.prepare('SELECT rewrites_json FROM site_settings WHERE site_id = ?').get(draft.id))
+        .toEqual({ rewrites_json: '[]' });
       expect(await getSiteSettings(env.DB, draft.id)).toEqual(DEFAULT_SITE_SETTINGS);
 
-      // Direct upsert helper creates row and preserves untouched defaults.
+      // Direct upsert preserves untouched defaults.
       const updated = await upsertSiteSettings(env.DB, draft.id, { presentation: 'mobile' });
       expect(updated).toEqual({ ...DEFAULT_SITE_SETTINGS, presentation: 'mobile' });
     });
@@ -744,6 +746,7 @@ describe('site settings contract and serveSite extraction', () => {
           { source: '/routed', destination: '/incident.html' },
           { source: '/tablette/*', destination: '/' },
           { source: '/projects/:name/view', destination: '/incident.html' },
+          { source: '/release%20notes', destination: '/incident.html' },
         ],
       });
       expect(draft.publish.status).toBe(200);
@@ -757,6 +760,7 @@ describe('site settings contract and serveSite extraction', () => {
         ['/tablette/', 200, 'root'],
         ['/tablette/one/two', 200, 'root'],
         ['/projects/caf%C3%A9/view', 200, 'incident'],
+        ['/release%20notes', 200, 'incident'],
         ['/projects/a/b/view', 404, '<h1>Custom missing</h1>'],
         ['/docs/', 200, 'directory'],
         ['/incident', 200, 'incident'],
@@ -816,10 +820,18 @@ describe('site settings contract and serveSite extraction', () => {
     });
 
     it('keeps legacy exact routes, and returns a minimal HTML 404 without a site error file', async () => {
-      const draft = await uploadRoutingFixture({ 'index.html': 'root', 'asset.txt': 'legacy asset' });
+      const draft = await uploadRoutingFixture({
+        'index.html': 'root', 'asset.txt': 'legacy asset', 'docs/index.html': 'legacy docs', 'incident.html': 'legacy incident',
+      });
       expect(draft.publish.status).toBe(200);
-      expect(sqlite.prepare('SELECT COUNT(*) AS count FROM site_settings').get()).toEqual({ count: 0 });
+      // Simulate a pre-routing deployment that has only presentation settings.
+      sqlite.prepare("UPDATE site_settings SET rewrites_json = NULL, presentation = 'mobile' WHERE site_id = ?").run(draft.id);
       expect(await (await request(`/s/${draft.id}/asset.txt`)).text()).toBe('legacy asset');
+      const escapedSlug = '%' + draft.slug.charCodeAt(0).toString(16) + draft.slug.slice(1);
+      expect(await (await request(`/s/${escapedSlug}/docs/index.html`)).text()).toBe('legacy docs');
+      for (const path of ['docs', 'docs/', 'incident']) {
+        expect((await request(`/s/${draft.id}/${path}`)).status).toBe(404);
+      }
       const missing = await request(`/s/${draft.id}/missing`);
       expect(missing.status).toBe(404);
       expect(missing.headers.get('Content-Type')).toContain('text/html');
@@ -895,6 +907,44 @@ describe('site settings contract and serveSite extraction', () => {
       const draft = await uploadRoutingFixture(files, { rewrites });
       expect(draft.publish.status).toBe(200);
       expect(await (await request(`/s/${draft.id}/page/99`)).text()).toBe('page 99');
+    });
+
+    it('rejects vanish.json as an API root before a draft is created', async () => {
+      const response = await createSite(PRO_KEY, { rootPath: './vanish.json', fileCount: 1, totalBytes: 2 });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ code: 'invalid_root_path' });
+    });
+
+    it('leaves the live site and concurrent rewrite edit intact if inherited rewrites change before the publish batch', async () => {
+      const live = await uploadRoutingFixture({ 'index.html': 'old root', 'old.html': 'old page' });
+      expect(live.publish.status).toBe(200);
+      const replacement = await api(PRO_KEY, `/sites/${live.id}/replacements`, {
+        method: 'POST',
+        body: { rootPath: 'index.html', fileCount: 1, totalBytes: 8 },
+      });
+      expect(replacement.status).toBe(201);
+      const draft = await replacement.json() as { id: string; token: string };
+      await uploadSiteFile(PRO_KEY, draft.id, draft.token, 'index.html', 'new root');
+
+      const batch = env.DB.batch.bind(env.DB);
+      env.DB.batch = async statements => {
+        env.DB.batch = batch;
+        const edit = await api(PRO_KEY, `/sites/${live.id}/settings`, {
+          method: 'PATCH',
+          body: { rewrites: [{ source: '/go', destination: '/old.html' }] },
+        });
+        expect(edit.status).toBe(200);
+        return batch(statements);
+      };
+      const publish = await api(PRO_KEY, `/sites/${live.id}/replacements/${draft.id}/publish`, {
+        method: 'POST',
+        headers: { 'X-Site-Token': draft.token },
+        body: {},
+      });
+      expect(publish.status).toBe(409);
+      expect(await publish.json()).toMatchObject({ code: 'site_rewrites_changed', retryable: true });
+      expect(await (await request(`/s/${live.id}/`)).text()).toBe('old root');
+      expect(await (await request(`/s/${live.id}/go`)).text()).toBe('old page');
     });
   });
 

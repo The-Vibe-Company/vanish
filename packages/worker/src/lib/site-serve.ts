@@ -2,7 +2,7 @@ import type { Context } from 'hono';
 import type { Env, Site, SiteFile } from '../types.js';
 import { isExpired } from './expiry.js';
 import { guessContentType } from './content-type.js';
-import { getSiteSettings } from './site-settings.js';
+import { getActiveSiteRouting } from './site-settings.js';
 import { decodeRoutingPath, findSiteFile, resolveSiteRoute } from './site-routing.js';
 import { hasProductEvent, logProductEvent, productEventsEnabled } from './events.js';
 import {
@@ -48,8 +48,8 @@ export async function serveSite(
       }
     }
 
-    const settings = await getSiteSettings(c.env.DB, site.id);
-    const route = await resolveSiteRoute(c.env.DB, site, request, settings);
+    const settings = await getActiveSiteRouting(c.env.DB, site.id);
+    const route = settings ? await resolveSiteRoute(c.env.DB, site, request, settings) : null;
     if (route && 'redirect' in route) {
       const url = new URL(c.req.url);
       // Keep the current hostname and any local /s prefix.
@@ -63,7 +63,7 @@ export async function serveSite(
     }
 
     if (!json) {
-      const errorFile = await findSiteFile(c.env.DB, site.id, settings.notFoundPath ?? '404.html');
+      const errorFile = await findSiteFile(c.env.DB, site.id, settings?.notFoundPath ?? '404.html');
       if (errorFile) {
         const response = await serveFile(c, site, errorFile, protectedSite, 404);
         if (response) return response;

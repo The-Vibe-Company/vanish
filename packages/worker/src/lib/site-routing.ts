@@ -5,18 +5,27 @@ const ROUTING_CONFIG_PATH = 'vanish.json';
 const PARAMETER = /^:[A-Za-z_]\w*$/;
 
 export function decodeRoutingPath(pathname: string): { path: string; trailingSlash: boolean } | null {
-  try {
-    const decoded = decodeURIComponent(pathname);
-    if (decoded === '/') return { path: '', trailingSlash: true };
-    if (decoded.includes('//') || /[\\\x00-\x1f\x7f]/.test(decoded)) return null;
+  const decoded = decodeSiteUrlPath(pathname);
+  if (decoded === '/') return { path: '', trailingSlash: true };
+  if (!decoded || decoded.includes('//') || /[\\\x00-\x1f\x7f]/.test(decoded)) return null;
 
-    const trailingSlash = decoded.endsWith('/');
-    const rawPath = decoded.slice(1, trailingSlash ? -1 : undefined);
-    const path = normalizeSitePath(rawPath);
-    return path && path === rawPath && path !== ROUTING_CONFIG_PATH ? { path, trailingSlash } : null;
+  const trailingSlash = decoded.endsWith('/');
+  const rawPath = decoded.slice(1, trailingSlash ? -1 : undefined);
+  const path = normalizeSitePath(rawPath);
+  return path && path === rawPath && path !== ROUTING_CONFIG_PATH ? { path, trailingSlash } : null;
+}
+
+export function decodeSiteUrlPath(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
   } catch {
     return null;
   }
+}
+
+export function normalizeSiteRootPath(input: string): string | null {
+  const path = normalizeSitePath(input);
+  return path === ROUTING_CONFIG_PATH ? null : path;
 }
 
 export async function findSiteFile(db: D1Database, siteId: string, path: string): Promise<SiteFile | null> {
@@ -62,26 +71,38 @@ export async function resolveSiteRoute(
 }
 
 export function isSupportedRewriteSource(source: string): boolean {
-  // The settings validator handles path structure. Only these two pattern
-  // tokens are supported, and a wildcard must be the last character.
+  return parseRewriteSource(source) !== null;
+}
+
+function parseRewriteSource(source: string): { wildcard: boolean; segments: Array<{ value: string; parameter: boolean }> } | null {
+  const wildcard = source.endsWith('*');
   const prefix = source.endsWith('*') ? source.slice(0, -1) : source;
-  return !/[*+(){}\[\]]/.test(prefix) &&
-    prefix.split('/').every(segment => !segment.includes(':') || PARAMETER.test(segment)) &&
-    !(source.endsWith('*') && PARAMETER.test(prefix.split('/').at(-1) ?? ''));
+  if (/[*+(){}\[\]]/.test(prefix)) return null;
+
+  const segments = [];
+  for (const raw of prefix.slice(1).split('/')) {
+    const parameter = PARAMETER.test(raw);
+    if (!parameter && raw.includes(':')) return null;
+    const value = decodeSiteUrlPath(raw);
+    if (value === null || /[/\\\x00-\x1f\x7f]/.test(value) || value === '.' || value === '..') return null;
+    segments.push({ value, parameter });
+  }
+  if (segments[0]?.value.toLowerCase() === '.vanish' || (wildcard && segments.at(-1)?.parameter)) return null;
+  return { wildcard, segments };
 }
 
 function matchesRewrite(source: string, pathname: string): boolean {
-  if (!isSupportedRewriteSource(source)) return false;
+  const pattern = parseRewriteSource(source);
+  if (!pattern) return false;
 
-  const wildcard = source.endsWith('*');
-  const pattern = (wildcard ? source.slice(0, -1) : source).split('/');
-  const segments = pathname.split('/');
-  if (segments.length < pattern.length || (!wildcard && segments.length !== pattern.length)) return false;
+  const { wildcard, segments: parts } = pattern;
+  const segments = pathname.slice(1).split('/');
+  if (segments.length < parts.length || (!wildcard && segments.length !== parts.length)) return false;
 
-  return pattern.every((part, index) => {
+  return parts.every((part, index) => {
     const segment = segments[index];
-    if (wildcard && index === pattern.length - 1) return segment.startsWith(part);
-    return PARAMETER.test(part) ? segment.length > 0 : segment === part;
+    if (wildcard && index === parts.length - 1) return segment.startsWith(part.value);
+    return part.parameter ? segment.length > 0 : segment === part.value;
   });
 }
 

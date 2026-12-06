@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/middleware/auth.js';
-import type { Env, Site, SiteAccess, SiteFile, Tier, User } from '../src/types.js';
+import type { Env, Site, SiteAccess, SiteFile, SiteSettingsRow, Tier, User } from '../src/types.js';
 
 describe('site routes', () => {
   let env: Env;
@@ -851,6 +851,7 @@ class FakeDB {
   sites = new Map<string, Site>();
   siteFiles = new Map<string, SiteFile>();
   siteAccess = new Map<string, SiteAccess>();
+  siteSettings = new Map<string, SiteSettingsRow>();
   users = new Map<string, User>();
   apiKeys = new Map<string, User>();
   pendingR2Deletions = new Set<string>();
@@ -917,7 +918,7 @@ class FakeStatement {
     }
 
     if (sql.includes('FROM site_settings')) {
-      return null;
+      return (this.db.siteSettings.get(String(this.args[0])) || null) as T | null;
     }
 
     if (sql.includes('SELECT COUNT(*) as count FROM rate_limits')) {
@@ -1059,6 +1060,33 @@ class FakeStatement {
 
   async run(): Promise<unknown> {
     const sql = normalizeSql(this.sql);
+
+    if (sql.startsWith('SELECT CASE WHEN (SELECT rewrites_json FROM site_settings')) {
+      if ((this.db.siteSettings.get(String(this.args[0]))?.rewrites_json ?? null) !== this.args[1]) {
+        throw new Error('vanish_rewrites_changed');
+      }
+      return;
+    }
+
+    if (sql.includes('INSERT INTO site_settings')) {
+      const [id, presentation, clean, spa, rewrites, notFound, keepUntil, hasPresentation, hasClean, hasSpa,
+        hasRewrites, hasNotFound, hasKeepUntil] = this.args as [
+        string, SiteSettingsRow['presentation'], number, number, string | null, string | null, string | null,
+        number, number, number, number, number, number,
+      ];
+      const existing = this.db.siteSettings.get(id);
+      this.db.siteSettings.set(id, {
+        site_id: id,
+        presentation: !existing || hasPresentation ? presentation : existing.presentation,
+        clean_urls: !existing || hasClean ? clean : existing.clean_urls,
+        spa_fallback: !existing || hasSpa ? spa : existing.spa_fallback,
+        rewrites_json: !existing || hasRewrites ? rewrites : existing.rewrites_json ?? rewrites,
+        not_found_path: !existing || hasNotFound ? notFound : existing.not_found_path,
+        keep_until: !existing || hasKeepUntil ? keepUntil : existing.keep_until,
+        updated_at: new Date().toISOString(),
+      });
+      return;
+    }
 
     if (sql.includes('INSERT INTO rate_limits')) {
       const [identifier, action] = this.args as [string, string];

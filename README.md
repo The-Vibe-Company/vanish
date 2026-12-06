@@ -216,6 +216,9 @@ the configured root file with status 200. Otherwise, Vanish serves the site's
 `404.html` or a minimal HTML error page with status 404. Clients can request a
 JSON error with `Accept: application/json`.
 
+Existing sites without routing settings keep their exact URLs until they are
+republished or their routing settings are edited.
+
 Put an optional `vanish.json` at the root of the folder you publish:
 
 ```json

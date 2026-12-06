@@ -1,5 +1,6 @@
 import type {
   Presentation,
+  Site,
   SiteRewrite,
   SiteSettings,
   SiteSettingsRow,
@@ -7,7 +8,7 @@ import type {
 } from '../types.js';
 import { PRESENTATIONS, TIER_LIMITS } from '../types.js';
 import { normalizeSitePath } from './site-path.js';
-import { isSupportedRewriteSource } from './site-routing.js';
+import { isSupportedRewriteSource, missingRewriteDestination } from './site-routing.js';
 
 export const MAX_SITE_REWRITES = 100;
 const MAX_PATH_LENGTH = 256;
@@ -324,13 +325,24 @@ export function rowToSiteSettings(row: SiteSettingsRow | null | undefined): Site
 }
 
 export async function getSiteSettings(db: D1Database, siteId: string): Promise<SiteSettings> {
-  const row = await db.prepare(`
+  return rowToSiteSettings(await getSiteSettingsRow(db, siteId));
+}
+
+async function getSiteSettingsRow(db: D1Database, siteId: string): Promise<SiteSettingsRow | null> {
+  return db.prepare(`
     SELECT site_id, presentation, clean_urls, spa_fallback, rewrites_json, not_found_path, keep_until, updated_at
     FROM site_settings
     WHERE site_id = ?
   `).bind(siteId).first<SiteSettingsRow>();
+}
 
-  return rowToSiteSettings(row);
+export async function getActiveSiteRouting(db: D1Database, siteId: string): Promise<SiteSettings | null> {
+  const row = await getSiteSettingsRow(db, siteId);
+  if (!row) return null;
+  // A default or presentation-only row from before static routing has no
+  // rewrite array. New publishes store an empty array to opt into routing.
+  const active = row.rewrites_json !== null || row.clean_urls === 0 || row.spa_fallback === 1 || row.not_found_path !== null;
+  return active ? rowToSiteSettings(row) : null;
 }
 
 export async function getSiteSettingsMap(
@@ -364,6 +376,7 @@ export function buildUpsertSiteSettingsStatement(
   db: D1Database,
   siteId: string,
   patch: SiteSettingsInput,
+  enableRouting = false,
 ): D1PreparedStatement {
   const hasPresentation = patch.presentation !== undefined ? 1 : 0;
   const hasCleanUrls = patch.cleanUrls !== undefined ? 1 : 0;
@@ -375,9 +388,9 @@ export function buildUpsertSiteSettingsStatement(
   const presentation = patch.presentation ?? DEFAULT_SITE_SETTINGS.presentation;
   const cleanUrls = (patch.cleanUrls ?? DEFAULT_SITE_SETTINGS.cleanUrls) ? 1 : 0;
   const spaFallback = (patch.spaFallback ?? DEFAULT_SITE_SETTINGS.spaFallback) ? 1 : 0;
-  const rewritesJson = patch.rewrites && patch.rewrites.length > 0
+  const rewritesJson = patch.rewrites
     ? JSON.stringify(patch.rewrites)
-    : null;
+    : enableRouting || hasCleanUrls || hasSpaFallback || hasNotFoundPath ? '[]' : null;
   const notFoundPath = patch.notFoundPath ?? null;
   const keepUntil = patch.keepUntil ?? null;
 
@@ -389,7 +402,8 @@ export function buildUpsertSiteSettingsStatement(
       presentation = CASE WHEN ? = 1 THEN excluded.presentation ELSE site_settings.presentation END,
       clean_urls = CASE WHEN ? = 1 THEN excluded.clean_urls ELSE site_settings.clean_urls END,
       spa_fallback = CASE WHEN ? = 1 THEN excluded.spa_fallback ELSE site_settings.spa_fallback END,
-      rewrites_json = CASE WHEN ? = 1 THEN excluded.rewrites_json ELSE site_settings.rewrites_json END,
+      rewrites_json = CASE WHEN ? = 1 THEN excluded.rewrites_json
+        ELSE COALESCE(site_settings.rewrites_json, excluded.rewrites_json) END,
       not_found_path = CASE WHEN ? = 1 THEN excluded.not_found_path ELSE site_settings.not_found_path END,
       keep_until = CASE WHEN ? = 1 THEN excluded.keep_until ELSE site_settings.keep_until END,
       updated_at = datetime('now')
@@ -408,6 +422,38 @@ export function buildUpsertSiteSettingsStatement(
     hasNotFoundPath,
     hasKeepUntil,
   );
+}
+
+const REWRITES_CHANGED = 'vanish_rewrites_changed';
+
+export function isSiteRewriteConflict(error: unknown): boolean {
+  return error instanceof Error && error.message.includes(REWRITES_CHANGED);
+}
+
+export async function prepareSiteRoutingPublish(
+  db: D1Database,
+  site: Site,
+  settingsSiteId: string,
+  patch: SiteSettingsInput,
+): Promise<{ ok: false; missing: string } | { ok: true; statements: D1PreparedStatement[] }> {
+  const replacesRewrites = patch.rewrites !== undefined;
+  const snapshot = replacesRewrites ? null : (await getSiteSettingsRow(db, settingsSiteId))?.rewrites_json ?? null;
+  const rewrites = patch.rewrites ?? parseRewritesJson(snapshot);
+  const missing = await missingRewriteDestination(db, site, rewrites);
+  if (missing !== undefined) return { ok: false, missing };
+
+  const statements = [];
+  if (!replacesRewrites) {
+    // D1 rolls back the publish batch on a statement error. An invalid JSON
+    // path gives us a recognizable error if inherited rewrites changed after
+    // validation, without writing over the concurrent owner's update.
+    statements.push(db.prepare(`
+      SELECT CASE WHEN (SELECT rewrites_json FROM site_settings WHERE site_id = ?) IS NOT ?
+        THEN json_extract('{}', '${REWRITES_CHANGED}') END
+    `).bind(settingsSiteId, snapshot));
+  }
+  statements.push(buildUpsertSiteSettingsStatement(db, settingsSiteId, patch, true));
+  return { ok: true, statements };
 }
 
 export async function upsertSiteSettings(
