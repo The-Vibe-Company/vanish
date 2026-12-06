@@ -287,6 +287,49 @@ vanish upgrade     # Pro: 10 GB for 10 EUR/month
 vanish update      # update the CLI to the latest version
 ```
 
+## Organizations
+
+Sites, files, bundles, channels, domains, API keys and the plan belong to an
+organization. Every account has a personal org (`~<user id>`); team orgs share
+one plan, one storage quota, one rate limit and one set of sites, so any member
+can update or delete a site a colleague published. `user_id` stays on every
+resource as "created by".
+
+| Role | Publish, update, delete sites/files | Invite, manage members and keys, billing |
+|---|---|---|
+| `owner` | Yes | Yes (only owners grant `owner`; the last owner cannot leave) |
+| `admin` | Yes | Yes (cannot touch owners) |
+| `member` | Yes | No |
+
+API (Bearer key):
+
+```bash
+GET    /orgs                              # your orgs, roles, current one
+POST   /orgs              {"slug":"acme","name":"Acme"}
+GET    /orgs/:slug                        # org + members (members only)
+GET    /orgs/:slug/members
+POST   /orgs/:slug/invites {"github_username":"ana","role":"member"}  # or "email"; returns a one-time token
+POST   /orgs/invites/accept {"token":"vnsi_..."}
+PATCH  /orgs/:slug/members/:userId {"role":"admin"}
+DELETE /orgs/:slug/members/:userId        # remove, or leave with your own id
+POST   /me/org            {"org":"acme"}  # switch the org used by web/dashboard sessions ("personal" to go back)
+POST   /keys              {"org":"acme"}  # key bound to an org (default: the active org)
+POST   /keys              {"org":"acme","kind":"service"}  # owner/admin: org key that survives its creator leaving
+GET    /keys?org=acme                     # owner/admin: every key bound to the org
+GET    /me                                # includes "org" (active) and "orgs"
+```
+
+A key acts for the org it is bound to; dashboard sessions follow `POST /me/org`.
+Removing a member revokes their personal keys bound to that org; service keys
+keep working and act as a `member`. Resources of another org answer `404`.
+One user cannot reuse the same channel name in two orgs.
+
+The `unlimited` plan is assigned by ops only (never sold): no total storage
+cap, 5 GB per file, 50,000 files per site, no forced expiry, 5,000 requests per
+hour, and 500 custom domains / domain routes. Org slugs listed in the
+`UNLIMITED_ORG_SLUGS` worker var (default `tvc`, The Vibe Company) are always
+unlimited.
+
 ## Tiers
 
 | | Anonymous | Free | Pro |
