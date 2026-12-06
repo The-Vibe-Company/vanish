@@ -1,9 +1,9 @@
 import { customAlphabet } from 'nanoid';
 import type { AccessMode, Env, Presentation, Site, User } from '../types.js';
 import { isExpired } from './expiry.js';
-import { normalizeSiteSlug } from './site-path.js';
 import { getSiteSettingsMap, defaultSiteSettings } from './site-settings.js';
 import { buildSiteUrl } from './site-url.js';
+import { checkSlugAvailability, validateSlugLabel } from './slug-namespace.js';
 
 const COLLECTION_ID = customAlphabet('0123456789abcdefghijklmnopqrstuvwxyz', 12);
 const SLUG_SUFFIX = customAlphabet('0123456789abcdefghijklmnopqrstuvwxyz', 2);
@@ -19,9 +19,17 @@ const SLUG_NOUNS = [
   'signal', 'spark', 'stone', 'summit', 'tempo', 'valley', 'wave', 'willow',
 ];
 
-export const MAX_COLLECTION_SITES = 50;
+export const MAX_COLLECTION_SITES = 24;
+export const EMPTY_COLLECTION_EXPIRY_HOURS = 24;
 export const MAX_COLLECTION_TITLE_LENGTH = 120;
 export const MAX_COLLECTION_LABEL_LENGTH = 120;
+
+export const COLLECTION_LIMITS_BY_TIER: Record<string, number> = {
+  anonymous: 0,
+  free: 3,
+  pro: 50,
+  unlimited: 1000,
+};
 
 export interface CollectionRow {
   id: string;
@@ -89,7 +97,18 @@ export function canUserAccessResource(
   return ownerUserId !== null && ownerUserId === actor.id;
 }
 
-export function generateCollectionId(): string {
+export function maxCollectionsForTier(tier: string): number {
+  return COLLECTION_LIMITS_BY_TIER[tier] ?? 0;
+}
+
+export async function generateCollectionId(env: Env, actorUserId?: string | null): Promise<string> {
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const candidate = COLLECTION_ID();
+    const check = await checkSlugAvailability(env, candidate, { actorUserId });
+    if (check.available) {
+      return candidate;
+    }
+  }
   return COLLECTION_ID();
 }
 
@@ -210,93 +229,63 @@ export function parseSiteRefList(
   return { ok: true, items };
 }
 
-export async function hasCollectionSlugConflict(
-  env: Env,
-  slug: string,
-  excludeCollectionId?: string,
-): Promise<boolean> {
-  try {
-    const existing = await env.DB.prepare(`
-      SELECT id FROM collections
-      WHERE deleted_at IS NULL
-        AND (id = ? OR slug = ?)
-      LIMIT 1
-    `).bind(slug, slug).first<{ id: string }>();
-
-    if (!existing) {
-      return false;
-    }
-
-    return existing.id !== excludeCollectionId;
-  } catch (error) {
-    if (error instanceof Error && /no such table:\s*collections/i.test(error.message)) {
-      return false;
-    }
-    throw error;
-  }
-}
-
-export async function hasNamespaceSlugConflict(
-  env: Env,
-  slug: string,
-  options: { excludeSiteId?: string; excludeCollectionId?: string } = {},
-): Promise<boolean> {
-  try {
-    const reservation = await env.DB.prepare(`
-      SELECT hostname FROM domain_reservations WHERE slug = ? LIMIT 1
-    `).bind(slug).first<{ hostname: string }>();
-    if (reservation) {
-      return true;
-    }
-  } catch (error) {
-    if (!(error instanceof Error && /no such table:\s*domain_reservations/i.test(error.message))) {
-      throw error;
-    }
-  }
-
-  const siteMatch = await env.DB.prepare(`
-    SELECT id FROM sites
-    WHERE deleted_at IS NULL
-      AND (id = ? OR slug = ?)
-    LIMIT 1
-  `).bind(slug, slug).first<{ id: string }>();
-  if (siteMatch && siteMatch.id !== options.excludeSiteId) {
-    return true;
-  }
-
-  return hasCollectionSlugConflict(env, slug, options.excludeCollectionId);
-}
-
-export async function generateCollectionSlug(env: Env): Promise<string> {
+export async function generateCollectionSlug(env: Env, actorUserId?: string | null): Promise<string> {
   for (let attempt = 0; attempt < 25; attempt++) {
     const adjective = SLUG_ADJECTIVES[Math.floor(Math.random() * SLUG_ADJECTIVES.length)];
     const noun = SLUG_NOUNS[Math.floor(Math.random() * SLUG_NOUNS.length)];
     const candidate = `${adjective}-${noun}-${SLUG_SUFFIX()}`;
-    if (normalizeSiteSlug(candidate) && !(await hasNamespaceSlugConflict(env, candidate))) {
-      return candidate;
+    if (validateSlugLabel(candidate).ok) {
+      const availability = await checkSlugAvailability(env, candidate, { actorUserId });
+      if (availability.available) {
+        return availability.slug;
+      }
+    }
+  }
+
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const fallback = `col-${COLLECTION_ID()}`;
+    const availability = await checkSlugAvailability(env, fallback, { actorUserId });
+    if (availability.available) {
+      return availability.slug;
     }
   }
 
   return `col-${COLLECTION_ID()}`;
 }
 
+/**
+ * Single-query lookup by collection ID or slug (preferring ID match).
+ * Used on host resolution so a non-site host costs at most one extra D1 query.
+ */
 export async function getCollectionByIdentifier(env: Env, identifier: string): Promise<CollectionRow | null> {
-  const byId = await env.DB.prepare(`
-    SELECT id, user_id, slug, title, created_at, deleted_at
-    FROM collections
-    WHERE id = ? AND deleted_at IS NULL
-    LIMIT 1
-  `).bind(identifier).first<CollectionRow>();
-  if (byId) {
-    return byId;
-  }
-
   return env.DB.prepare(`
     SELECT id, user_id, slug, title, created_at, deleted_at
     FROM collections
-    WHERE slug = ? AND deleted_at IS NULL
+    WHERE deleted_at IS NULL
+      AND (id = ? OR slug = ?)
+    ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
     LIMIT 1
-  `).bind(identifier).first<CollectionRow>();
+  `).bind(identifier, identifier, identifier).first<CollectionRow>();
+}
+
+export async function countActiveCollectionsForUser(
+  env: Env,
+  userId: string,
+  now: Date = new Date(),
+): Promise<number> {
+  const result = await env.DB.prepare(`
+    SELECT id, user_id, slug, title, created_at, deleted_at
+    FROM collections
+    WHERE user_id = ? AND deleted_at IS NULL
+  `).bind(userId).all<CollectionRow>();
+
+  const rows = result.results || [];
+  if (rows.length === 0) {
+    return 0;
+  }
+
+  const hydrated = await hydrateCollections(env, rows, now);
+  return hydrated.filter(col => !col.expired).length;
 }
 
 export async function resolveOwnedPublishedSite(
@@ -312,21 +301,15 @@ export async function resolveOwnedPublishedSite(
     return { ok: false, status: 400, code: 'invalid_sites', error: 'Site identifier is required' };
   }
 
-  const byId = await env.DB.prepare(`
+  const site = await env.DB.prepare(`
     SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count,
            expected_file_count, expires_at, published_at, created_at, last_activity_at, deleted_at
     FROM sites
-    WHERE id = ? AND deleted_at IS NULL
+    WHERE deleted_at IS NULL
+      AND (id = ? OR slug = ?)
+    ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
     LIMIT 1
-  `).bind(ref).first<Site>();
-
-  const site = byId ?? await env.DB.prepare(`
-    SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count,
-           expected_file_count, expires_at, published_at, created_at, last_activity_at, deleted_at
-    FROM sites
-    WHERE slug = ? AND deleted_at IS NULL
-    LIMIT 1
-  `).bind(ref).first<Site>();
+  `).bind(ref, ref, ref).first<Site>();
 
   if (!site) {
     return { ok: false, status: 404, code: 'site_not_found', error: `Site not found: ${ref}` };
@@ -341,6 +324,117 @@ export async function resolveOwnedPublishedSite(
   }
 
   return { ok: true, site };
+}
+
+/**
+ * Atomic insert guarded with `WHERE NOT EXISTS` across `sites`, `domain_reservations`,
+ * and `collections` (active + 30-day different-owner tombstones) inside one `DB.batch`.
+ * Member inserts check `EXISTS` on the newly inserted collection so zero orphan rows
+ * are written if a concurrent claim won the slug.
+ */
+export function buildGuardedCollectionInsertStatements(
+  db: D1Database,
+  input: {
+    id: string;
+    userId: string;
+    slug: string;
+    title: string;
+    members: Array<{ siteId: string; label: string | null }>;
+  },
+): D1PreparedStatement[] {
+  const statements: D1PreparedStatement[] = [
+    db.prepare(`
+      INSERT INTO collections (id, user_id, slug, title)
+      SELECT ?, ?, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM sites
+        WHERE deleted_at IS NULL AND (id = ? OR slug = ? OR id = ? OR slug = ?)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM domain_reservations
+        WHERE slug = ? OR slug = ?
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM collections
+        WHERE (deleted_at IS NULL AND (id = ? OR slug = ? OR id = ? OR slug = ?))
+           OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND user_id != ?)
+      )
+    `).bind(
+      input.id,
+      input.userId,
+      input.slug,
+      input.title,
+      input.id,
+      input.id,
+      input.slug,
+      input.slug,
+      input.id,
+      input.slug,
+      input.id,
+      input.id,
+      input.slug,
+      input.slug,
+      input.slug,
+      input.userId,
+    ),
+  ];
+
+  input.members.forEach((member, position) => {
+    statements.push(
+      db.prepare(`
+        INSERT INTO collection_sites (collection_id, site_id, position, label)
+        SELECT ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM collections WHERE id = ? AND deleted_at IS NULL)
+      `).bind(input.id, member.siteId, position, member.label, input.id),
+    );
+  });
+
+  return statements;
+}
+
+export function buildGuardedCollectionUpdateStatement(
+  db: D1Database,
+  input: {
+    id: string;
+    userId: string;
+    title: string;
+    slug: string;
+  },
+): D1PreparedStatement {
+  return db.prepare(`
+    UPDATE collections
+    SET title = ?, slug = ?
+    WHERE id = ?
+      AND deleted_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM sites
+        WHERE deleted_at IS NULL AND (id = ? OR slug = ?)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM domain_reservations
+        WHERE slug = ?
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM collections
+        WHERE id != ?
+          AND (
+            (deleted_at IS NULL AND (id = ? OR slug = ?))
+            OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND user_id != ?)
+          )
+      )
+  `).bind(
+    input.title,
+    input.slug,
+    input.id,
+    input.slug,
+    input.slug,
+    input.slug,
+    input.id,
+    input.slug,
+    input.slug,
+    input.slug,
+    input.userId,
+  );
 }
 
 export async function hydrateCollection(
@@ -429,7 +523,7 @@ export async function hydrateCollections(
       };
     });
 
-    const expirySummary = computeCollectionExpiry(members);
+    const expirySummary = computeCollectionExpiry(members, col.created_at, now);
     const identifier = col.slug || col.id;
     return {
       id: col.id,
@@ -446,13 +540,29 @@ export async function hydrateCollections(
   });
 }
 
-export function computeCollectionExpiry(members: CollectionMemberJson[]): {
+export function computeCollectionExpiry(
+  members: CollectionMemberJson[],
+  createdAt?: string,
+  now: Date = new Date(),
+): {
   expiresAt: string | null;
   expired: boolean;
   liveSiteCount: number;
 } {
   if (members.length === 0) {
-    return { expiresAt: null, expired: false, liveSiteCount: 0 };
+    if (!createdAt) {
+      return { expiresAt: null, expired: false, liveSiteCount: 0 };
+    }
+    const createdMs = parseUtcTimestampMs(createdAt);
+    if (Number.isNaN(createdMs)) {
+      return { expiresAt: null, expired: false, liveSiteCount: 0 };
+    }
+    const emptyExpiresMs = createdMs + EMPTY_COLLECTION_EXPIRY_HOURS * 60 * 60 * 1000;
+    return {
+      expiresAt: new Date(emptyExpiresMs).toISOString(),
+      expired: emptyExpiresMs < now.getTime(),
+      liveSiteCount: 0,
+    };
   }
 
   const liveMembers = members.filter(member => !member.expired);

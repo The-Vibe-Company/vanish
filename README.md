@@ -328,7 +328,7 @@ vanish collection rm directions-ft siteB
 vanish collection delete directions-ft
 ```
 
-Collections require authentication and can only include published sites owned by the caller. Protected member sites appear as locked cards linking to each site's own gate, expired member sites render as expired cards, and the collection itself expires (`410`) when its last site expires.
+Collections require authentication and can only include published sites owned by the caller (up to 24 sites per collection; up to 3 active collections on Free and 50 on Pro). Protected member sites appear as locked cards linking to each site's own gate, expired member sites render as expired cards, empty collections expire after 24 hours, and non-empty collections expire (`410`) when their last site expires. Deleted or expired collection slugs remain tombstoned for other accounts for 30 days.
 
 API endpoints: `POST /collections`, `GET /collections`, `GET /collections/:id`, `PATCH /collections/:id` (`title`, `slug`, `sites`, `add`, `remove`, `reorder`, `labels`), and `DELETE /collections/:id`.
 

@@ -1,6 +1,12 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/middleware/auth.js';
+import { handleCleanup } from '../src/cron/cleanup.js';
+import {
+  MAX_COLLECTION_SITES,
+  buildGuardedCollectionInsertStatements,
+  maxCollectionsForTier,
+} from '../src/lib/collections.js';
 import type { Env, Tier } from '../src/types.js';
 import { createSqliteD1 } from './helpers/sqlite-d1.js';
 
@@ -612,5 +618,373 @@ describe('collections routes and host gallery', () => {
 
     const missingRes = await fetchWorker('http://localhost:8787/s/does-not-exist/', undefined, localEnv);
     expect(missingRes.status).toBe(404);
+  });
+
+  it('enforces one shared namespace across collections, sites, reservations, child labels, and reserved words in both orders', async () => {
+    const userMKey = 'vnsh_pro_m_11111111111111111111111111111111111111';
+    const userAKey = 'vnsh_pro_a_22222222222222222222222222222222222222';
+    await seedUser('user-m', 'pro', userMKey);
+    await seedUser('user-a', 'pro', userAKey);
+
+    const envWithDomains: Env = {
+      ...env,
+      CLOUDFLARE_API_TOKEN: 'cf-token',
+      CLOUDFLARE_ZONE_ID: 'cf-zone',
+      CUSTOM_DOMAIN_FALLBACK_HOST: 'fallback.vanish.sh',
+    };
+
+    // Direction 1: collection 'studio' first -> domain reservation 'studio' refused (reproduces review HIGH bug)
+    const colStudio = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userMKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'M Gallery', slug: 'studio' }),
+    }, envWithDomains);
+    expect(colStudio.status).toBe(201);
+
+    const resOnCol = await fetchWorker('/domains/reservation', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userAKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'studio' }),
+    }, envWithDomains);
+    expect(resOnCol.status).toBe(409);
+    expect(await resOnCol.json()).toMatchObject({ code: 'namespace_already_exists' });
+
+    // Direction 2: domain reservation 'agency' first -> collection 'agency' refused
+    const resAgency = await fetchWorker('/domains/reservation', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userAKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'agency' }),
+    }, envWithDomains);
+    expect(resAgency.status).toBe(201);
+
+    const colOnRes = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userMKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Overlap', slug: 'agency' }),
+    }, envWithDomains);
+    expect(colOnRes.status).toBe(409);
+    expect(await colOnRes.json()).toMatchObject({ code: 'slug_already_taken' });
+
+    // Direction 3: reserved words rejected across collections, sites, reservations, and child domain labels
+    for (const word of ['api', 'collections', 'www', 'dashboard']) {
+      const colReserved = await fetchWorker('/collections', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userMKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Reserved', slug: word }),
+      }, envWithDomains);
+      expect(colReserved.status).toBe(400);
+      expect(await colReserved.json()).toMatchObject({ code: 'invalid_slug' });
+
+      const resReserved = await fetchWorker('/domains/reservation', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userMKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slug: word }),
+      }, envWithDomains);
+      expect(resReserved.status).toBe(400);
+      expect(await resReserved.json()).toMatchObject({ code: 'invalid_namespace' });
+
+      const siteReserved = await fetchWorker('/sites', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userMKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'R', rootPath: 'index.html', fileCount: 1, totalBytes: 10, slug: word }),
+      }, envWithDomains);
+      expect(siteReserved.status).toBe(400);
+    }
+
+    // Custom-domain child label with reserved word under owned namespace is rejected
+    const siteA = await publishSite({ apiKey: userAKey, name: 'Agency Site' });
+    sqlite.prepare(`INSERT INTO site_channels (user_id, channel, site_id) VALUES (?, ?, ?)`)
+      .run('user-a', 'main', siteA.id);
+    const badChild = await fetchWorker('/domains', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userAKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hostname: 'www.agency.vanish.sh', channel: 'main' }),
+    }, envWithDomains);
+    expect(badChild.status).toBe(400);
+    expect(await badChild.json()).toMatchObject({ code: 'invalid_hostname' });
+
+    // PATCH /sites/:id cannot claim an active collection's slug either
+    const patchSiteOnCol = await fetchWorker(`/sites/${siteA.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${userAKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'studio' }),
+    }, envWithDomains);
+    expect(patchSiteOnCol.status).toBe(409);
+  });
+
+  it('guards batch inserts against concurrent cross-table claims and resolves site ahead of collection deterministically', async () => {
+    const proKey = 'vnsh_pro_race_33333333333333333333333333333333333';
+    await seedUser('user-race', 'pro', proKey);
+
+    const liveSite = await publishSite({ apiKey: proKey, slug: 'race-slug', name: 'Winner Site', html: '<h1>SITE WINS</h1>' });
+
+    // Simulate concurrent race after preflight: guarded batch inserts 0 collection rows and 0 orphan member rows
+    const guarded = buildGuardedCollectionInsertStatements(env.DB, {
+      id: 'colrace12345',
+      userId: 'user-race',
+      slug: 'race-slug',
+      title: 'Lost Race',
+      members: [{ siteId: liveSite.id, label: 'Should Not Insert' }],
+    });
+    const results = await env.DB.batch(guarded);
+    expect(results[0]?.meta?.changes).toBe(0);
+    const orphanMembers = sqlite.prepare(`SELECT COUNT(*) AS count FROM collection_sites WHERE collection_id = ?`).get('colrace12345') as { count: number };
+    expect(orphanMembers.count).toBe(0);
+
+    // Deterministic host precedence: even if a residual race ever put both in D1, site ALWAYS wins (root AND 404 sub-path)
+    sqlite.prepare(`INSERT INTO collections (id, user_id, slug, title) VALUES (?, ?, ?, ?)`)
+      .run('colforced123', 'user-race', 'race-slug', 'Should Never Win');
+
+    const rootRes = await fetchWorker('https://race-slug.vanish.sh/', {
+      headers: { Host: 'race-slug.vanish.sh' },
+    });
+    expect(rootRes.status).toBe(200);
+    expect(await rootRes.text()).toBe('<h1>SITE WINS</h1>');
+
+    const sub404 = await fetchWorker('https://race-slug.vanish.sh/missing.js', {
+      headers: { Host: 'race-slug.vanish.sh' },
+    });
+    expect(sub404.status).toBe(404);
+    expect(await sub404.text()).not.toContain('Should Never Win');
+  });
+
+  it('enforces per-owner tier caps, max 24 sites per collection, and rate limiting on POST /collections', async () => {
+    expect(maxCollectionsForTier('free')).toBe(3);
+    expect(maxCollectionsForTier('pro')).toBe(50);
+    expect(maxCollectionsForTier('unlimited')).toBe(1000);
+    expect(MAX_COLLECTION_SITES).toBe(24);
+
+    const freeKey = 'vnsh_free_cap_44444444444444444444444444444444444';
+    await seedUser('user-cap', 'free', freeKey);
+
+    // Free user can create 3 active collections; 4th is refused with 403
+    const createdIds: string[] = [];
+    for (let i = 1; i <= 3; i++) {
+      const res = await fetchWorker('/collections', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${freeKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: `Board ${i}` }),
+      });
+      expect(res.status).toBe(201);
+      expect(res.headers.get('X-RateLimit-Limit')).toBe('50');
+      createdIds.push((await res.json() as { id: string }).id);
+    }
+
+    const fourth = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freeKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Board 4' }),
+    });
+    expect(fourth.status).toBe(403);
+    expect(await fourth.json()).toMatchObject({
+      code: 'collection_limit_exceeded',
+      upgradeRequired: true,
+      limits: { maxCollections: 3, currentCollections: 3 },
+    });
+
+    // Deleting 1 frees a slot
+    const del = await fetchWorker(`/collections/${createdIds[0]}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${freeKey}` },
+    });
+    expect(del.status).toBe(200);
+
+    // Max 24 sites per collection enforced
+    const tooMany = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freeKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Too Big',
+        sites: Array.from({ length: 25 }, (_, idx) => `site-${idx}`),
+      }),
+    });
+    expect(tooMany.status).toBe(400);
+    expect(await tooMany.json()).toMatchObject({ code: 'too_many_sites' });
+
+    // Rate limit (50/hr for free) returns 429 once reached
+    for (let i = 0; i < 50; i++) {
+      sqlite.prepare(`INSERT INTO rate_limits (identifier, action) VALUES (?, 'upload')`).run('user-cap');
+    }
+    const limited = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freeKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Rate Limited' }),
+    });
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toMatchObject({ error: 'Rate limit exceeded' });
+  });
+
+  it('expires empty collections after 24h, cleans them up in cron, and enforces 30-day different-owner slug tombstone', async () => {
+    const ownerAKey = 'vnsh_pro_tomb_a_555555555555555555555555555555555';
+    const ownerBKey = 'vnsh_pro_tomb_b_666666666666666666666666666666666';
+    await seedUser('user-tomb-a', 'pro', ownerAKey);
+    await seedUser('user-tomb-b', 'pro', ownerBKey);
+
+    // Fresh empty collection is live and has a 24h expiresAt
+    const emptyRes = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerAKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Empty Fresh', slug: 'ephemeral-empty' }),
+    });
+    expect(emptyRes.status).toBe(201);
+    const emptyCol = await emptyRes.json() as { id: string; expiresAt: string | null; expired: boolean };
+    expect(emptyCol.expired).toBe(false);
+    expect(emptyCol.expiresAt).not.toBeNull();
+
+    // Backdate created_at by 25 hours -> empty collection is now expired (410) and cleaned up by cron
+    sqlite.prepare(`UPDATE collections SET created_at = datetime('now', '-25 hours') WHERE id = ?`)
+      .run(emptyCol.id);
+
+    const expiredEmptyHost = await fetchWorker('https://ephemeral-empty.vanish.sh/', {
+      headers: { Host: 'ephemeral-empty.vanish.sh' },
+    });
+    expect(expiredEmptyHost.status).toBe(410);
+
+    // Create a live collection with a live site to prove cleanup preserves it
+    const liveSite = await publishSite({ apiKey: ownerAKey, slug: 'keep-me-site', name: 'Keep' });
+    const liveColRes = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerAKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Keep Me', slug: 'keep-me-col', sites: [liveSite.id] }),
+    });
+    expect(liveColRes.status).toBe(201);
+
+    // Run cleanup cron: soft-deletes expired empty collection, keeps live collection
+    await handleCleanup(env);
+    const emptyRow = sqlite.prepare(`SELECT deleted_at FROM collections WHERE id = ?`).get(emptyCol.id) as { deleted_at: string | null };
+    expect(emptyRow.deleted_at).not.toBeNull();
+    const keepRow = sqlite.prepare(`SELECT deleted_at FROM collections WHERE slug = ?`).get('keep-me-col') as { deleted_at: string | null };
+    expect(keepRow.deleted_at).toBeNull();
+
+    // Tombstone active (< 30 days): DIFFERENT owner (B) cannot claim 'ephemeral-empty' as collection, site, or reservation
+    const bCol = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerBKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Snipe', slug: 'ephemeral-empty' }),
+    });
+    expect(bCol.status).toBe(409);
+
+    const bSite = await fetchWorker('/sites', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerBKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Snipe', rootPath: 'index.html', fileCount: 1, totalBytes: 10, slug: 'ephemeral-empty' }),
+    });
+    expect(bSite.status).toBe(409);
+
+    const bRes = await fetchWorker('/domains/reservation', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerBKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'ephemeral-empty' }),
+    });
+    expect(bRes.status).toBe(409);
+
+    // SAME owner (A) CAN reclaim it within 30 days (then delete it again to test 30-day purge)
+    const aReclaim = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerAKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Reclaimed', slug: 'ephemeral-empty' }),
+    });
+    expect(aReclaim.status).toBe(201);
+    const reclaimed = await aReclaim.json() as { id: string };
+    await fetchWorker(`/collections/${reclaimed.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${ownerAKey}` },
+    });
+
+    // Age all deleted_at tombstones past 30 days -> cleanup purges them and releases slug to user B
+    sqlite.prepare(`UPDATE collections SET deleted_at = datetime('now', '-31 days') WHERE slug = 'ephemeral-empty'`).run();
+    await handleCleanup(env);
+
+    const purgedCount = sqlite.prepare(`SELECT COUNT(*) AS count FROM collections WHERE slug = 'ephemeral-empty'`).get() as { count: number };
+    expect(purgedCount.count).toBe(0);
+
+    const bAfterPurge = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerBKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Now Free', slug: 'ephemeral-empty' }),
+    });
+    expect(bAfterPurge.status).toBe(201);
+  });
+
+  it('adds zero D1 reads on existing site hot path (200 and 404) and at most one collection query on host miss', async () => {
+    const proKey = 'vnsh_pro_perf_77777777777777777777777777777777777';
+    await seedUser('user-perf', 'pro', proKey);
+    const site = await publishSite({ apiKey: proKey, slug: 'fast-site', name: 'Fast' });
+
+    const observedSql: string[] = [];
+    const countingDb = {
+      ...env.DB,
+      prepare(sql: string) {
+        observedSql.push(sql);
+        return env.DB.prepare(sql);
+      },
+      batch: env.DB.batch.bind(env.DB),
+    } as unknown as D1Database;
+    const countingEnv: Env = { ...env, DB: countingDb };
+
+    // 1. Existing site 200 hit -> 0 queries touching collections
+    observedSql.length = 0;
+    const hit = await fetchWorker(`https://${site.slug}.vanish.sh/`, {
+      headers: { Host: `${site.slug}.vanish.sh` },
+    }, countingEnv);
+    expect(hit.status).toBe(200);
+    expect(observedSql.filter(s => /collections/i.test(s))).toHaveLength(0);
+
+    // 2. Existing site missing file 404 -> 0 queries touching collections
+    observedSql.length = 0;
+    const missFile = await fetchWorker(`https://${site.slug}.vanish.sh/favicon.ico`, {
+      headers: { Host: `${site.slug}.vanish.sh` },
+    }, countingEnv);
+    expect(missFile.status).toBe(404);
+    expect(observedSql.filter(s => /collections/i.test(s))).toHaveLength(0);
+
+    // 3. Unknown host (no site matched) -> at most 1 query touching collections
+    observedSql.length = 0;
+    const missHost = await fetchWorker('https://unknown-host-xyz.vanish.sh/', {
+      headers: { Host: 'unknown-host-xyz.vanish.sh' },
+    }, countingEnv);
+    expect(missHost.status).toBe(404);
+    expect(observedSql.filter(s => /collections/i.test(s))).toHaveLength(1);
+  });
+
+  it('sends strict nonce Content-Security-Policy on live (200) and expired (410) collection pages and handles HEAD', async () => {
+    const proKey = 'vnsh_pro_csp_888888888888888888888888888888888888';
+    await seedUser('user-csp', 'pro', proKey);
+    const site = await publishSite({ apiKey: proKey, slug: 'csp-site', name: 'CSP Site' });
+
+    const createRes = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'CSP Board', slug: 'csp-board', sites: [site.id] }),
+    });
+    expect(createRes.status).toBe(201);
+
+    const res = await fetchWorker('https://csp-board.vanish.sh/', {
+      headers: { Host: 'csp-board.vanish.sh' },
+    });
+    expect(res.status).toBe(200);
+    const csp = res.headers.get('Content-Security-Policy') || '';
+    const nonceMatch = /style-src 'nonce-([A-Za-z0-9_-]+)'/.exec(csp);
+    expect(nonceMatch).not.toBeNull();
+    const nonce = nonceMatch![1];
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain(`script-src 'nonce-${nonce}'`);
+    expect(csp).toContain('frame-src https://*.vanish.sh');
+    expect(csp).toContain("img-src 'self' data:");
+    expect(csp).not.toContain('unsafe-inline');
+
+    const html = await res.text();
+    expect(html).toContain(`<style nonce="${nonce}">`);
+    expect(html).toContain(`<script nonce="${nonce}">`);
+
+    // Expired collection GET & HEAD also carry strict CSP and empty HEAD body
+    sqlite.prepare(`UPDATE sites SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`).run(site.id);
+    const expHead = await fetchWorker('https://csp-board.vanish.sh/', {
+      method: 'HEAD',
+      headers: { Host: 'csp-board.vanish.sh' },
+    });
+    expect(expHead.status).toBe(410);
+    expect(expHead.headers.get('Content-Security-Policy')).toContain("default-src 'none'");
+    expect(await expHead.text()).toBe('');
   });
 });

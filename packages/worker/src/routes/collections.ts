@@ -3,18 +3,22 @@ import type { Context } from 'hono';
 import type { Env, User } from '../types.js';
 import { isPaidTier } from '../types.js';
 import { structuredError } from '../lib/api-response.js';
-import { normalizeSiteSlug } from '../lib/site-path.js';
 import { getSiteIdentifierFromHost, supportsPathSiteUrls } from '../lib/site-url.js';
+import { checkSlugAvailability } from '../lib/slug-namespace.js';
+import { rateLimitMiddleware } from '../middleware/rate-limit.js';
 import {
   MAX_COLLECTION_SITES,
+  buildGuardedCollectionInsertStatements,
+  buildGuardedCollectionUpdateStatement,
   canUserAccessResource,
+  countActiveCollectionsForUser,
   extractIdentifierFromInput,
   generateCollectionId,
   generateCollectionSlug,
   getCollectionByIdentifier,
-  hasNamespaceSlugConflict,
   hydrateCollection,
   hydrateCollections,
+  maxCollectionsForTier,
   parseSiteRefList,
   resolveOwnedPublishedSite,
   sanitizeCollectionTitle,
@@ -33,6 +37,7 @@ const ALLOWED_CREATE_KEYS = new Set(['title', 'slug', 'sites']);
 const ALLOWED_PATCH_KEYS = new Set(['title', 'slug', 'sites', 'add', 'remove', 'reorder', 'labels']);
 
 // Subdomain host resolution hook (runs right after sites middleware in index.ts).
+// Deterministic precedence: sites.ts only calls next() when NO published site matched.
 collections.use('*', async (c, next) => {
   if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
     return next();
@@ -57,7 +62,7 @@ collections.get('/s/:collectionPath{.+}', async (c) => {
   return serveCollectionOrNotFound(c, identifier, pathname);
 });
 
-collections.post('/collections', async (c) => {
+collections.post('/collections', rateLimitMiddleware, async (c) => {
   const user = c.get('user');
   if (!user) {
     return c.json(structuredError('auth_required', 'Authentication required', 401, { hint: 'Run: vanish login' }), 401);
@@ -72,6 +77,23 @@ collections.post('/collections', async (c) => {
     if (!ALLOWED_CREATE_KEYS.has(key)) {
       return c.json(structuredError('unknown_key', `Unknown field: "${key}"`, 400), 400);
     }
+  }
+
+  const maxCollections = maxCollectionsForTier(user.tier);
+  const activeCount = await countActiveCollectionsForUser(c.env, user.id);
+  if (activeCount >= maxCollections) {
+    return c.json(structuredError(
+      'collection_limit_exceeded',
+      `Collection limit reached (${maxCollections} active collections for ${user.tier} tier).`,
+      403,
+      {
+        limits: { maxCollections, currentCollections: activeCount },
+        upgradeRequired: !isPaidTier(user.tier),
+        hint: isPaidTier(user.tier)
+          ? 'Delete an existing collection with: vanish collection delete <slug>'
+          : 'Delete a collection or upgrade with: vanish upgrade',
+      },
+    ), 403);
   }
 
   const titleResult = sanitizeCollectionTitle(payload.title);
@@ -92,20 +114,20 @@ collections.post('/collections', async (c) => {
         { upgradeRequired: true, hint: 'Upgrade with: vanish upgrade' },
       ), 403);
     }
-    const normalized = normalizeSiteSlug(payload.slug);
-    if (!normalized) {
-      return c.json(structuredError(
-        'invalid_slug',
-        'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
-        400,
-      ), 400);
+    const availability = await checkSlugAvailability(c.env, payload.slug, { actorUserId: user.id });
+    if (!availability.available) {
+      if (availability.reason === 'invalid' || availability.reason === 'reserved') {
+        return c.json(structuredError(
+          'invalid_slug',
+          'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
+          400,
+        ), 400);
+      }
+      return c.json(structuredError('slug_already_taken', `Slug "${availability.slug}" is already taken`, 409), 409);
     }
-    if (await hasNamespaceSlugConflict(c.env, normalized)) {
-      return c.json(structuredError('slug_already_taken', `Slug "${normalized}" is already taken`, 409), 409);
-    }
-    slug = normalized;
+    slug = availability.slug;
   } else {
-    slug = await generateCollectionSlug(c.env);
+    slug = await generateCollectionSlug(c.env, user.id);
   }
 
   const rawSites = payload.sites === undefined ? [] : payload.sites;
@@ -131,25 +153,21 @@ collections.post('/collections', async (c) => {
     });
   }
 
-  const id = generateCollectionId();
-  const statements: D1PreparedStatement[] = [
-    c.env.DB.prepare(`
-      INSERT INTO collections (id, user_id, slug, title)
-      VALUES (?, ?, ?, ?)
-    `).bind(id, user.id, slug, titleResult.title),
-  ];
-
-  resolvedMembers.forEach((member, position) => {
-    statements.push(
-      c.env.DB.prepare(`
-        INSERT INTO collection_sites (collection_id, site_id, position, label)
-        VALUES (?, ?, ?, ?)
-      `).bind(id, member.siteId, position, member.label),
-    );
+  const id = await generateCollectionId(c.env, user.id);
+  const statements = buildGuardedCollectionInsertStatements(c.env.DB, {
+    id,
+    userId: user.id,
+    slug,
+    title: titleResult.title,
+    members: resolvedMembers,
   });
 
   try {
-    await c.env.DB.batch(statements);
+    const batchResults = await c.env.DB.batch(statements);
+    const insertedRows = batchResults[0]?.meta?.changes ?? 0;
+    if (insertedRows !== 1) {
+      return c.json(structuredError('slug_already_taken', `Slug "${slug}" is already taken`, 409), 409);
+    }
   } catch (error) {
     if (isUniqueSlugConstraintError(error)) {
       return c.json(structuredError('slug_already_taken', `Slug "${slug}" is already taken`, 409), 409);
@@ -250,18 +268,21 @@ collections.patch('/collections/:id', async (c) => {
         { upgradeRequired: true, hint: 'Upgrade with: vanish upgrade' },
       ), 403);
     }
-    const normalized = normalizeSiteSlug(payload.slug);
-    if (!normalized) {
-      return c.json(structuredError(
-        'invalid_slug',
-        'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
-        400,
-      ), 400);
+    const availability = await checkSlugAvailability(c.env, payload.slug, {
+      excludeCollectionId: collection.id,
+      actorUserId: user.id,
+    });
+    if (!availability.available) {
+      if (availability.reason === 'invalid' || availability.reason === 'reserved') {
+        return c.json(structuredError(
+          'invalid_slug',
+          'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
+          400,
+        ), 400);
+      }
+      return c.json(structuredError('slug_already_taken', `Slug "${availability.slug}" is already taken`, 409), 409);
     }
-    if (await hasNamespaceSlugConflict(c.env, normalized, { excludeCollectionId: collection.id })) {
-      return c.json(structuredError('slug_already_taken', `Slug "${normalized}" is already taken`, 409), 409);
-    }
-    nextSlug = normalized;
+    nextSlug = availability.slug;
   }
 
   const currentHydrated = await hydrateCollection(c.env, collection);
@@ -392,34 +413,66 @@ collections.patch('/collections/:id', async (c) => {
     membersDirty = true;
   }
 
+  const slugChanged = nextSlug !== collection.slug;
+  const metaChanged = nextTitle !== collection.title || slugChanged;
   const statements: D1PreparedStatement[] = [];
-  if (nextTitle !== collection.title || nextSlug !== collection.slug) {
+
+  if (slugChanged && nextSlug) {
+    statements.push(buildGuardedCollectionUpdateStatement(c.env.DB, {
+      id: collection.id,
+      userId: user.id,
+      title: nextTitle,
+      slug: nextSlug,
+    }));
+  } else if (metaChanged) {
     statements.push(
       c.env.DB.prepare(`
         UPDATE collections
-        SET title = ?, slug = ?
+        SET title = ?
         WHERE id = ? AND deleted_at IS NULL
-      `).bind(nextTitle, nextSlug, collection.id),
+      `).bind(nextTitle, collection.id),
     );
   }
 
   if (membersDirty) {
-    statements.push(
-      c.env.DB.prepare('DELETE FROM collection_sites WHERE collection_id = ?').bind(collection.id),
-    );
-    members.forEach((member, position) => {
+    if (slugChanged && nextSlug) {
       statements.push(
         c.env.DB.prepare(`
-          INSERT INTO collection_sites (collection_id, site_id, position, label)
-          VALUES (?, ?, ?, ?)
-        `).bind(collection.id, member.siteId, position, member.label),
+          DELETE FROM collection_sites
+          WHERE collection_id = ?
+            AND EXISTS (SELECT 1 FROM collections WHERE id = ? AND slug = ? AND deleted_at IS NULL)
+        `).bind(collection.id, collection.id, nextSlug),
       );
-    });
+      members.forEach((member, position) => {
+        statements.push(
+          c.env.DB.prepare(`
+            INSERT INTO collection_sites (collection_id, site_id, position, label)
+            SELECT ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM collections WHERE id = ? AND slug = ? AND deleted_at IS NULL)
+          `).bind(collection.id, member.siteId, position, member.label, collection.id, nextSlug),
+        );
+      });
+    } else {
+      statements.push(
+        c.env.DB.prepare('DELETE FROM collection_sites WHERE collection_id = ?').bind(collection.id),
+      );
+      members.forEach((member, position) => {
+        statements.push(
+          c.env.DB.prepare(`
+            INSERT INTO collection_sites (collection_id, site_id, position, label)
+            VALUES (?, ?, ?, ?)
+          `).bind(collection.id, member.siteId, position, member.label),
+        );
+      });
+    }
   }
 
   if (statements.length > 0) {
     try {
-      await c.env.DB.batch(statements);
+      const batchResults = await c.env.DB.batch(statements);
+      if (slugChanged && (batchResults[0]?.meta?.changes ?? 0) !== 1) {
+        return c.json(structuredError('slug_already_taken', `Slug "${nextSlug}" is already taken`, 409), 409);
+      }
     } catch (error) {
       if (isUniqueSlugConstraintError(error)) {
         return c.json(structuredError('slug_already_taken', `Slug "${nextSlug}" is already taken`, 409), 409);
@@ -442,11 +495,17 @@ collections.delete('/collections/:id', async (c) => {
     return loaded.response;
   }
 
-  await c.env.DB.prepare(`
-    UPDATE collections
-    SET deleted_at = datetime('now')
-    WHERE id = ? AND deleted_at IS NULL
-  `).bind(loaded.collection.id).run();
+  await c.env.DB.batch([
+    c.env.DB.prepare(`
+      UPDATE collections
+      SET deleted_at = datetime('now')
+      WHERE id = ? AND deleted_at IS NULL
+    `).bind(loaded.collection.id),
+    c.env.DB.prepare(`
+      DELETE FROM collection_sites
+      WHERE collection_id = ?
+    `).bind(loaded.collection.id),
+  ]);
 
   return c.json({ ok: true, id: loaded.collection.id });
 });
@@ -458,17 +517,19 @@ async function serveCollectionOrNotFound(
 ): Promise<Response> {
   const collection = await getCollectionByIdentifier(c.env, identifier);
   if (!collection) {
+    c.header('Cache-Control', 'no-store');
     return c.json({ error: 'Site not found' }, 404);
   }
 
   if (pathname !== '/' && pathname !== '/index.html') {
+    c.header('Cache-Control', 'no-store');
     return c.json({ error: 'Not found' }, 404);
   }
 
   const hydrated = await hydrateCollection(c.env, collection);
   const response = hydrated.expired
     ? renderExpiredCollectionResponse(hydrated)
-    : renderCollectionResponse(hydrated);
+    : renderCollectionResponse(hydrated, c.env.BASE_URL);
 
   if (c.req.method === 'HEAD') {
     return new Response(null, { status: response.status, headers: response.headers });

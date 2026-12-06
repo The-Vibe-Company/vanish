@@ -13,6 +13,8 @@ export async function handleCleanup(env: Env): Promise<void> {
   let totalSitesDeleted = 0;
   let totalDraftsDeleted = 0;
   let totalBundlesDeleted = 0;
+  let totalCollectionsDeleted = 0;
+  let totalCollectionsPurged = 0;
   let totalPendingObjectsDeleted = 0;
 
   await maintainCustomDomains(env);
@@ -175,6 +177,58 @@ export async function handleCleanup(env: Env): Promise<void> {
     }
   }
 
+  // Collections expire 24h after creation when empty, or once their last member site
+  // expires/deletes. Soft-deleting preserves the (slug, user_id, deleted_at) row for
+  // 30 days as a different-owner tombstone, then hard-deletes it to release the slug.
+  try {
+    const expiredCollections = await env.DB.prepare(`
+      UPDATE collections
+      SET deleted_at = datetime('now')
+      WHERE deleted_at IS NULL
+        AND (
+          (
+            NOT EXISTS (
+              SELECT 1 FROM collection_sites cs WHERE cs.collection_id = collections.id
+            )
+            AND datetime(created_at) < datetime('now', '-24 hours')
+          )
+          OR (
+            EXISTS (
+              SELECT 1 FROM collection_sites cs WHERE cs.collection_id = collections.id
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM collection_sites cs
+              JOIN sites s ON s.id = cs.site_id
+              WHERE cs.collection_id = collections.id
+                AND s.deleted_at IS NULL
+                AND s.published_at IS NOT NULL
+                AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime('now'))
+            )
+          )
+        )
+    `).run();
+    totalCollectionsDeleted = expiredCollections.meta?.changes || 0;
+
+    await env.DB.prepare(`
+      DELETE FROM collection_sites
+      WHERE collection_id IN (
+        SELECT id FROM collections WHERE deleted_at IS NOT NULL
+      )
+    `).run();
+
+    const purgedCollections = await env.DB.prepare(`
+      DELETE FROM collections
+      WHERE deleted_at IS NOT NULL
+        AND datetime(deleted_at) <= datetime('now', '-30 days')
+    `).run();
+    totalCollectionsPurged = purgedCollections.meta?.changes || 0;
+  } catch (err) {
+    if (!isMissingTableError(err, 'collections') && !isMissingTableError(err, 'collection_sites')) {
+      throw err;
+    }
+  }
+
   // Also clean up expired auth sessions
   await env.DB.prepare(`
     DELETE FROM auth_sessions WHERE datetime(expires_at) < datetime('now')
@@ -228,6 +282,7 @@ export async function handleCleanup(env: Env): Promise<void> {
     `Cleanup complete: ${totalDeleted} expired uploads deleted, ` +
     `${totalSitesDeleted} expired sites deleted, ${totalDraftsDeleted} abandoned site drafts deleted, ` +
     `${totalBundlesDeleted} expired bundles deleted, ` +
+    `${totalCollectionsDeleted} expired collections deleted, ${totalCollectionsPurged} collection tombstones purged, ` +
     `${totalPendingObjectsDeleted} pending objects deleted`
   );
 }

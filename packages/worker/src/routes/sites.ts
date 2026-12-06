@@ -7,7 +7,7 @@ import { calculateExpiry, isExpired } from '../lib/expiry.js';
 import { guessContentType } from '../lib/content-type.js';
 import { ensureStorageAvailable } from '../lib/storage.js';
 import { getSizedRequestBody } from '../lib/request-body.js';
-import { normalizeSitePath, normalizeSiteSlug } from '../lib/site-path.js';
+import { normalizeSitePath } from '../lib/site-path.js';
 import { buildSiteUrl, getSiteIdentifierFromHost, supportsPathSiteUrls } from '../lib/site-url.js';
 import { getRateLimitIdentifier } from '../lib/rate-limit.js';
 import { logProductEvent, productEventsEnabled } from '../lib/events.js';
@@ -16,9 +16,9 @@ import {
   describeAccess,
   prepareAccessPolicy,
 } from '../lib/site-access.js';
-import { deleteSiteObjectsAndMarkDeleted, serveSite } from '../lib/site-serve.js';
+import { deleteSiteObjectsAndMarkDeleted, serveSiteIfFound } from '../lib/site-serve.js';
 import { decodeSiteUrlPath, findSiteFile, normalizeSiteRootPath } from '../lib/site-routing.js';
-import { hasCollectionSlugConflict } from '../lib/collections.js';
+import { checkSlugAvailability, validateSlugLabel } from '../lib/slug-namespace.js';
 import {
   buildUpsertSiteSettingsStatement,
   defaultSiteSettings,
@@ -34,7 +34,7 @@ import {
 } from '../lib/site-settings.js';
 import { utcDay, visitDayLimit } from '../lib/visits.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
-import { channelClaimedInOtherOrg, orgOwnsResource, requestOrgId } from '../lib/orgs.js';
+import { PERSONAL_ORG_PREFIX, channelClaimedInOtherOrg, orgOwnsResource, requestOrgId } from '../lib/orgs.js';
 import {
   getIdempotencyKey,
   getIdempotencyOwner,
@@ -105,12 +105,9 @@ sites.use('*', async (c, next) => {
     return next();
   }
 
-  const response = await serveSite(c, identifier, new URL(c.req.url).pathname);
-  if (response.status === 404) {
-    const site = await getSiteByIdentifier(c.env, identifier);
-    if (!site || !site.published_at) {
-      return next();
-    }
+  const response = await serveSiteIfFound(c, identifier, new URL(c.req.url).pathname);
+  if (!response) {
+    return next();
   }
   return response;
 });
@@ -199,19 +196,18 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
       return c.json({ error: 'Custom vanish.sh slugs are only available on paid plans' }, 403);
     }
 
-    slug = await validateSiteSlug(c.env, payload.slug);
-    if (!slug) {
-      return c.json({
-        error: 'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
-      }, 400);
+    const availability = await checkSlugAvailability(c.env, payload.slug, { actorUserId: user.id });
+    if (!availability.available) {
+      if (availability.reason === 'invalid' || availability.reason === 'reserved') {
+        return c.json({
+          error: 'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
+        }, 400);
+      }
+      return c.json({ error: `Slug "${availability.slug}" is already taken` }, 409);
     }
+    slug = availability.slug;
   } else {
-    slug = await generateReadableSlug(c.env);
-  }
-
-  const existing = await getSlugConflict(c.env, slug);
-  if (existing) {
-    return c.json({ error: `Slug "${slug}" is already taken` }, 409);
+    slug = await generateReadableSlug(c.env, user?.id ?? null);
   }
 
   let channel: string | null = null;
@@ -252,7 +248,7 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     return c.json(quota, 413);
   }
 
-  const id = SITE_ID();
+  const id = await generateAvailableSiteId(c.env, user?.id ?? null);
   const uploadToken = SITE_TOKEN_PREFIX + nanoid(32);
   const expiresAt = calculateExpiry(tier, customDays);
   const name = sanitizeSiteName(payload.name || id);
@@ -283,11 +279,36 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
   }
 
   try {
+    const actorUserId = user?.id ?? null;
     const statements: D1PreparedStatement[] = [
       c.env.DB.prepare(`
         INSERT INTO sites (id, user_id, org_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-      `).bind(id, user?.id || null, orgId, name, rootPath, slug, uploadToken, plannedFileCount, expiresAt),
+        SELECT ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM collections
+          WHERE (deleted_at IS NULL AND (id = ? OR slug = ? OR (? IS NOT NULL AND (id = ? OR slug = ?))))
+             OR (? IS NOT NULL AND slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?))
+        )
+      `).bind(
+        id,
+        actorUserId,
+        orgId,
+        name,
+        rootPath,
+        slug,
+        uploadToken,
+        plannedFileCount,
+        expiresAt,
+        id,
+        id,
+        slug,
+        slug,
+        slug,
+        slug,
+        slug,
+        orgId,
+        orgId,
+      ),
     ];
 
     if (settingsPatch && hasSettingsPatch(settingsPatch)) {
@@ -297,8 +318,9 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     if (user && channel) {
       statements.push(c.env.DB.prepare(`
         INSERT OR REPLACE INTO site_channels (user_id, org_id, channel, site_id, updated_at)
-        VALUES (?, ?, ?, ?, datetime('now'))
-      `).bind(user.id, orgId, channel, id));
+        SELECT ?, ?, ?, ?, datetime('now')
+        WHERE EXISTS (SELECT 1 FROM sites WHERE id = ? AND deleted_at IS NULL)
+      `).bind(user.id, orgId, channel, id, id));
     }
 
     if (idempotencyKey) {
@@ -311,10 +333,20 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
           AND owner = ?
           AND idempotency_key = ?
           AND status = 409
-      `).bind(201, JSON.stringify(result), 'site-create', idempotencyOwner, idempotencyKey));
+          AND EXISTS (SELECT 1 FROM sites WHERE id = ? AND deleted_at IS NULL)
+      `).bind(201, JSON.stringify(result), 'site-create', idempotencyOwner, idempotencyKey, id));
     }
 
-    await c.env.DB.batch(statements);
+    const batchResults = await c.env.DB.batch(statements);
+    const insertedMeta = (batchResults?.[0] as { meta?: { changes?: number } } | undefined)?.meta;
+    if (insertedMeta && insertedMeta.changes !== 1) {
+      if (idempotencyKey) {
+        await clearIdempotencyReservation(c.env, 'site-create', idempotencyOwner, idempotencyKey).catch(clearErr => {
+          console.error('Failed to clear site create idempotency reservation:', clearErr);
+        });
+      }
+      return c.json(structuredError('slug_already_taken', `Slug "${slug}" is already taken`, 409), 409);
+    }
   } catch (err) {
     if (idempotencyKey) {
       await clearIdempotencyReservation(c.env, 'site-create', idempotencyOwner, idempotencyKey).catch(clearErr => {
@@ -385,8 +417,30 @@ sites.patch('/sites/:id', async (c) => {
       UPDATE sites
       SET root_path = ?, slug = ?, expires_at = ?
       WHERE id = ? AND deleted_at IS NULL
-    `).bind(patch.rootPath, patch.slug, patch.expiresAt, site.id).run();
+        AND (
+          ? IS NULL
+          OR NOT EXISTS (
+            SELECT 1 FROM collections
+            WHERE (deleted_at IS NULL AND (id = ? OR slug = ?))
+               OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND user_id != ?)
+          )
+        )
+    `).bind(
+      patch.rootPath,
+      patch.slug,
+      patch.expiresAt,
+      site.id,
+      patch.slug,
+      patch.slug,
+      patch.slug,
+      patch.slug,
+      user.id,
+    ).run();
     if (updatedConfig?.meta && updatedConfig.meta.changes !== 1) {
+      const stillExists = await getSite(c.env, site.id);
+      if (stillExists && patch.slug) {
+        return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is already taken`, 409), 409);
+      }
       return c.json({ error: 'Site not found', code: 'site_not_found' }, 404);
     }
   } catch (error) {
@@ -511,7 +565,7 @@ sites.post('/sites/:id/replacements', async (c) => {
     return c.json(quota, 413);
   }
 
-  const id = SITE_ID();
+  const id = await generateAvailableSiteId(c.env, user.id);
   const uploadToken = SITE_TOKEN_PREFIX + nanoid(32);
   const name = `${REPLACEMENT_NAME_PREFIX}${target.id}:${sanitizeSiteName(payload.name || target.name)}`;
 
@@ -929,6 +983,14 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       SET name = ?, root_path = ?, slug = ?, size_bytes = ?, file_count = ?, expected_file_count = ?,
           expires_at = ?, upload_token = NULL
       WHERE id = ?
+        AND (
+          ? IS NULL
+          OR NOT EXISTS (
+            SELECT 1 FROM collections
+            WHERE (deleted_at IS NULL AND (id = ? OR slug = ?))
+               OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND user_id != ?)
+          )
+        )
     `).bind(
       stripReplacementName(freshDraft.name),
       freshDraft.root_path,
@@ -938,6 +1000,11 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       freshDraft.expected_file_count,
       patch.expiresAt,
       target.id,
+      patch.slug,
+      patch.slug,
+      patch.slug,
+      patch.slug,
+      user.id,
     ),
     c.env.DB.prepare(`
       DELETE FROM site_files
@@ -953,9 +1020,14 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       WHERE id = ?
     `).bind(freshDraft.id),
   ];
+  const siteUpdateIndex = routing.statements.length + 2;
   if (preparedAccess.statement) replacementStatements.push(preparedAccess.statement);
   try {
-    await c.env.DB.batch(replacementStatements);
+    const batchResults = await c.env.DB.batch(replacementStatements);
+    const updatedMeta = (batchResults?.[siteUpdateIndex] as { meta?: { changes?: number } } | undefined)?.meta;
+    if (updatedMeta && updatedMeta.changes !== 1 && patch.slug) {
+      return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is already taken`, 409), 409);
+    }
   } catch (error) {
     if (isSiteRewriteConflict(error)) {
       return c.json(structuredError('site_rewrites_changed', 'Site routing changed during publish. Retry publish.', 409, { retryable: true }), 409);
@@ -1137,17 +1209,14 @@ sites.get('/s/:sitePath{.+}', async (c, next) => {
 
   const pathname = new URL(c.req.url).pathname;
   const [identifier, ...pathParts] = pathname.slice('/s/'.length).split('/');
-  const response = await serveSite(
+  const response = await serveSiteIfFound(
     c,
     decodeSiteUrlPath(identifier) ?? identifier,
     pathParts.length > 0 ? '/' + pathParts.join('/') : '/',
     pathname,
   );
-  if (response.status === 404) {
-    const site = await getSiteByIdentifier(c.env, identifier);
-    if (!site || !site.published_at) {
-      return next();
-    }
+  if (!response) {
+    return next();
   }
   return response;
 });
@@ -1306,20 +1375,21 @@ async function validateSiteConfigPatch(
       return { ok: false, error: 'Custom vanish.sh slugs are only available on paid plans', status: 403 };
     }
 
-    const normalizedSlug = await validateSiteSlug(c.env, payload.slug);
-    if (!normalizedSlug) {
-      return {
-        ok: false,
-        error: 'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
-        status: 400,
-      };
+    const availability = await checkSlugAvailability(c.env, payload.slug, {
+      excludeSiteId: site.id,
+      actorUserId: user.id,
+    });
+    if (!availability.available) {
+      if (availability.reason === 'invalid' || availability.reason === 'reserved') {
+        return {
+          ok: false,
+          error: 'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
+          status: 400,
+        };
+      }
+      return { ok: false, error: `Slug "${availability.slug}" is already taken`, status: 409 };
     }
-
-    const existing = await getSlugConflict(c.env, normalizedSlug, site.id);
-    if (existing) {
-      return { ok: false, error: `Slug "${normalizedSlug}" is already taken`, status: 409 };
-    }
-    slug = normalizedSlug;
+    slug = availability.slug;
   }
 
   let expiresAt = site.expires_at;
@@ -1344,26 +1414,31 @@ async function validateSiteConfigPatch(
   return { ok: true, rootPath, slug, expiresAt };
 }
 
-async function generateReadableSlug(env: Env): Promise<string> {
+async function generateAvailableSiteId(env: Env, actorUserId: string | null): Promise<string> {
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const candidate = SITE_ID();
+    const availability = await checkSlugAvailability(env, candidate, { actorUserId });
+    if (availability.available) {
+      return candidate;
+    }
+  }
+  return SITE_ID();
+}
+
+async function generateReadableSlug(env: Env, actorUserId: string | null): Promise<string> {
   for (let attempt = 0; attempt < 25; attempt++) {
     const adjective = SLUG_ADJECTIVES[Math.floor(Math.random() * SLUG_ADJECTIVES.length)];
     const noun = SLUG_NOUNS[Math.floor(Math.random() * SLUG_NOUNS.length)];
     const slug = `${adjective}-${noun}-${SLUG_SUFFIX()}`;
-    if (normalizeSiteSlug(slug) && !(await getSlugConflict(env, slug))) {
-      return slug;
+    if (validateSlugLabel(slug).ok) {
+      const availability = await checkSlugAvailability(env, slug, { actorUserId });
+      if (availability.available) {
+        return availability.slug;
+      }
     }
   }
 
-  return `site-${SITE_ID()}`;
-}
-
-async function validateSiteSlug(env: Env, input: string): Promise<string | null> {
-  const slug = normalizeSiteSlug(input);
-  if (!slug) {
-    return null;
-  }
-
-  return slug;
+  return `site-${await generateAvailableSiteId(env, actorUserId)}`;
 }
 
 function normalizeChannel(input: string): string | null {
@@ -1398,37 +1473,6 @@ async function getSiteBySlug(env: Env, slug: string): Promise<Site | null> {
     WHERE slug = ? AND deleted_at IS NULL
     LIMIT 1
   `).bind(slug).first<Site>();
-}
-
-async function getSlugConflict(env: Env, slug: string, currentSiteId?: string): Promise<Site | null> {
-  try {
-    const reservation = await env.DB.prepare(`
-      SELECT hostname FROM domain_reservations WHERE slug = ? LIMIT 1
-    `).bind(slug).first<{ hostname: string }>();
-    if (reservation) {
-      return { id: reservation.hostname } as Site;
-    }
-  } catch (error) {
-    if (!(error instanceof Error && /no such table: domain_reservations/i.test(error.message))) {
-      throw error;
-    }
-  }
-
-  const idMatch = await getSite(env, slug);
-  if (idMatch) {
-    return idMatch;
-  }
-
-  const slugMatch = await getSiteBySlug(env, slug);
-  if (slugMatch && slugMatch.id !== currentSiteId) {
-    return slugMatch;
-  }
-
-  if (await hasCollectionSlugConflict(env, slug)) {
-    return { id: slug } as Site;
-  }
-
-  return null;
 }
 
 async function getSiteIdentifierConflict(env: Env, identifier: string): Promise<Site | null> {

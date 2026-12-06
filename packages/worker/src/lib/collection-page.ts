@@ -1,5 +1,8 @@
 import type { CollectionJson, CollectionMemberJson } from './collections.js';
 
+/** Matches PR #92's showcase bypass query parameter so embedded thumbnails render raw sites. */
+export const RAW_PARAM = 'vanish-raw';
+
 const ICON_EXTERNAL = '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>';
 const ICON_LOCK = '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>';
 const ICON_CLOCK = '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>';
@@ -15,22 +18,67 @@ function icon(paths: string, cls = 'ic'): string {
 export function appendRawQueryParam(url: string): string {
   try {
     const parsed = new URL(url);
-    parsed.searchParams.set('vanish-raw', '1');
+    parsed.searchParams.set(RAW_PARAM, '1');
     return parsed.toString();
   } catch {
-    return url.includes('?') ? `${url}&vanish-raw=1` : `${url}?vanish-raw=1`;
+    return url.includes('?') ? `${url}&${RAW_PARAM}=1` : `${url}?${RAW_PARAM}=1`;
   }
 }
 
-export function renderCollectionResponse(collection: CollectionJson): Response {
-  const html = renderCollectionPageHtml(collection);
+export function buildCollectionFrameSrcDirective(baseUrl?: string): string {
+  if (!baseUrl) {
+    return "'self'";
+  }
+  try {
+    const parsed = new URL(baseUrl);
+    const hostname = parsed.hostname.toLowerCase();
+    const stripped = hostname.startsWith('www.') ? hostname.slice(4) : hostname;
+    if (
+      stripped === 'localhost' ||
+      stripped === '127.0.0.1' ||
+      stripped === '0.0.0.0' ||
+      stripped === '::1' ||
+      stripped.endsWith('.localhost')
+    ) {
+      return `'self' ${parsed.origin} ${parsed.protocol}//*.${parsed.host}`;
+    }
+    return `${parsed.protocol}//*.${stripped}`;
+  } catch {
+    return "'self'";
+  }
+}
+
+function randomNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+}
+
+export function renderCollectionResponse(collection: CollectionJson, baseUrl?: string): Response {
+  const nonce = randomNonce();
+  const html = renderCollectionPageHtml(collection, nonce);
+  const frameSrc = buildCollectionFrameSrcDirective(baseUrl);
+  const csp = [
+    "default-src 'none'",
+    `style-src 'nonce-${nonce}'`,
+    `script-src 'nonce-${nonce}'`,
+    `frame-src ${frameSrc}`,
+    "img-src 'self' data:",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join('; ');
   return new Response(html, {
     status: 200,
-    headers: collectionPageHeaders(),
+    headers: collectionPageHeaders(csp),
   });
 }
 
 export function renderExpiredCollectionResponse(collection: CollectionJson): Response {
+  const nonce = randomNonce();
   const displayTitle = collection.title || collection.slug;
   const html = `<!doctype html>
 <html lang="en">
@@ -40,7 +88,7 @@ export function renderExpiredCollectionResponse(collection: CollectionJson): Res
 <meta name="robots" content="noindex, nofollow, noarchive">
 <meta name="referrer" content="no-referrer">
 <title>${escapeHtml(displayTitle)} · Expired</title>
-<style>
+<style nonce="${nonce}">
 ${BASE_STYLES}
 .expired-shell {
   min-height: 100vh;
@@ -91,15 +139,24 @@ ${BASE_STYLES}
 </body>
 </html>`;
 
+  const csp = [
+    "default-src 'none'",
+    `style-src 'nonce-${nonce}'`,
+    "img-src 'self' data:",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join('; ');
+
   return new Response(html, {
     status: 410,
-    headers: collectionPageHeaders(),
+    headers: collectionPageHeaders(csp),
   });
 }
 
-function collectionPageHeaders(): Headers {
+function collectionPageHeaders(csp: string): Headers {
   const headers = new Headers();
   headers.set('Content-Type', 'text/html; charset=utf-8');
+  headers.set('Content-Security-Policy', csp);
   headers.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Referrer-Policy', 'no-referrer');
@@ -107,7 +164,7 @@ function collectionPageHeaders(): Headers {
   return headers;
 }
 
-export function renderCollectionPageHtml(collection: CollectionJson): string {
+export function renderCollectionPageHtml(collection: CollectionJson, nonce = randomNonce()): string {
   const displayTitle = collection.title || collection.slug;
   const expiredCount = collection.sites.filter(site => site.expired).length;
   const lockedCount = collection.sites.filter(site => !site.expired && site.accessMode !== 'link').length;
@@ -152,7 +209,7 @@ export function renderCollectionPageHtml(collection: CollectionJson): string {
 <meta name="referrer" content="no-referrer">
 <title>${escapeHtml(displayTitle)}</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231c1a17'/%3E%3Crect x='7' y='7' width='7' height='7' rx='1.5' fill='%23f6f3ee'/%3E%3Crect x='18' y='7' width='7' height='7' rx='1.5' fill='%23f6f3ee'/%3E%3Crect x='7' y='18' width='7' height='7' rx='1.5' fill='%23f6f3ee'/%3E%3Crect x='18' y='18' width='7' height='7' rx='1.5' fill='%23d4552a'/%3E%3C/svg%3E">
-<style>
+<style nonce="${nonce}">
 ${BASE_STYLES}
 ${GALLERY_STYLES}
 </style>
@@ -237,7 +294,7 @@ ${GALLERY_STYLES}
   </main>
 
   <script id="collection-data" type="application/json">${escapeJsonForScript(clientState)}</script>
-  <script>
+  <script nonce="${nonce}">
 ${CLIENT_SCRIPT}
   </script>
 </body>

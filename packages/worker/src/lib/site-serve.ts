@@ -21,10 +21,26 @@ export async function serveSite(
   pathname: string,
   browserReturnPath = pathname,
 ): Promise<Response> {
+  return (await serveSiteIfFound(c, identifier, pathname, browserReturnPath))
+    ?? notFound(c, false, 'Site not found');
+}
+
+/**
+ * Resolves and serves a published site if `identifier` matches one; returns
+ * `null` ONLY when no published site owns `identifier`. An existing site's
+ * 404/410/access-gate response is returned directly so callers never perform
+ * an extra D1 read or fall through to a collection on the site hot path.
+ */
+export async function serveSiteIfFound(
+  c: AppContext,
+  identifier: string,
+  pathname: string,
+  browserReturnPath = pathname,
+): Promise<Response | null> {
   const site = await getPublishedSiteByIdentifier(c.env, identifier);
 
   if (!site) {
-    return notFound(c, false, 'Site not found');
+    return null;
   }
 
   if (isExpired(site.expires_at)) {
