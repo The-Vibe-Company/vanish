@@ -18,8 +18,10 @@ export class StripeClient {
   ): Promise<Record<string, unknown>> {
     const headers: Record<string, string> = {
       'Authorization': `Bearer ${this.secretKey}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
     };
+    if (body) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    }
 
     const response = await fetch(`${this.baseUrl}${path}`, {
       method,
@@ -33,6 +35,29 @@ export class StripeClient {
       throw new Error(error?.message || `Stripe API error: ${response.status}`);
     }
     return data;
+  }
+
+  /**
+   * Create a Stripe Customer for an organization.
+   */
+  async createCustomer(params: {
+    email?: string;
+    name?: string;
+    metadata: Record<string, string>;
+  }): Promise<{ id: string }> {
+    const body: Record<string, string> = {};
+    if (params.email) {
+      body['email'] = params.email;
+    }
+    if (params.name) {
+      body['name'] = params.name;
+    }
+    for (const [key, value] of Object.entries(params.metadata)) {
+      body[`metadata[${key}]`] = value;
+    }
+
+    const data = await this.request('POST', '/customers', body);
+    return { id: data.id as string };
   }
 
   /**
@@ -91,11 +116,67 @@ export class StripeClient {
     status: string;
     customer: string;
   }> {
-    const data = await this.request('GET', `/subscriptions/${subscriptionId}`);
+    const data = await this.request('GET', `/subscriptions/${encodeURIComponent(subscriptionId)}`);
     return {
       id: data.id as string,
       status: data.status as string,
       customer: data.customer as string,
+    };
+  }
+
+  /**
+   * List subscriptions for a Stripe customer.
+   */
+  async listCustomerSubscriptions(customerId: string): Promise<Array<{
+    id: string;
+    status: string;
+    customer: string;
+  }>> {
+    const data = await this.request(
+      'GET',
+      `/subscriptions?customer=${encodeURIComponent(customerId)}&status=all&limit=10`,
+    );
+    const items = Array.isArray(data.data) ? data.data as Array<Record<string, unknown>> : [];
+    return items.map(item => ({
+      id: String(item.id || ''),
+      status: String(item.status || ''),
+      customer: String(item.customer || ''),
+    }));
+  }
+
+  /**
+   * List open checkout sessions for a Stripe customer.
+   */
+  async listOpenCheckoutSessions(customerId: string): Promise<Array<{
+    id: string;
+    url: string | null;
+    status: string;
+    expires_at: number;
+  }>> {
+    const data = await this.request(
+      'GET',
+      `/checkout/sessions?customer=${encodeURIComponent(customerId)}&status=open&limit=10`,
+    );
+    const items = Array.isArray(data.data) ? data.data as Array<Record<string, unknown>> : [];
+    return items.map(item => ({
+      id: String(item.id || ''),
+      url: typeof item.url === 'string' ? item.url : null,
+      status: String(item.status || ''),
+      expires_at: typeof item.expires_at === 'number' ? item.expires_at : 0,
+    }));
+  }
+
+  /**
+   * Cancel a Stripe subscription immediately.
+   */
+  async cancelSubscription(subscriptionId: string): Promise<{
+    id: string;
+    status: string;
+  }> {
+    const data = await this.request('DELETE', `/subscriptions/${encodeURIComponent(subscriptionId)}`);
+    return {
+      id: String(data.id || subscriptionId),
+      status: String(data.status || 'canceled'),
     };
   }
 }

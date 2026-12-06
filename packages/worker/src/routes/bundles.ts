@@ -42,6 +42,8 @@ bundles.post('/bundles', rateLimitMiddleware, async (c) => {
     user,
     c.req.header('CF-Connecting-IP') || null,
     c.req.header('X-Forwarded-For') || null,
+    requestOrgId(c),
+    c.get('apiKeyKind'),
   );
 
   if ((c.req.header('Idempotency-Key') || c.req.header('X-Idempotency-Key')) && !idempotencyKey) {
@@ -601,7 +603,13 @@ async function getBundlePublishIdempotencyOwner(c: AppContext, bundle: Bundle): 
     if (!user || !orgOwnsResource(c.get('org'), bundle)) {
       return null;
     }
-    return getIdempotencyOwner(user, c.req.header('CF-Connecting-IP') || null, c.req.header('X-Forwarded-For') || null);
+    return getIdempotencyOwner(
+      user,
+      c.req.header('CF-Connecting-IP') || null,
+      c.req.header('X-Forwarded-For') || null,
+      requestOrgId(c),
+      c.get('apiKeyKind'),
+    );
   }
 
   const token = c.req.header('X-Bundle-Token');

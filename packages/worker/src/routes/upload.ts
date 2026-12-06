@@ -24,11 +24,14 @@ upload.post('/upload', async (c) => {
   const tier = c.get('tier');
   const user = c.get('user');
   const limits = TIER_LIMITS[tier];
+  const orgId = requestOrgId(c);
   const idempotencyKey = getIdempotencyKey(c.req.raw);
   const idempotencyOwner = getIdempotencyOwner(
     user,
     c.req.header('CF-Connecting-IP') || null,
     c.req.header('X-Forwarded-For') || null,
+    orgId,
+    c.get('apiKeyKind'),
   );
 
   if ((c.req.header('Idempotency-Key') || c.req.header('X-Idempotency-Key')) && !idempotencyKey) {
@@ -92,7 +95,6 @@ upload.post('/upload', async (c) => {
   const { body, size } = requestBody;
 
   // Check total storage quota
-  const orgId = requestOrgId(c);
   if (limits.maxTotalStorage && orgId) {
     const currentUsage = await getActiveStorageBytes(c.env, orgId);
     if (currentUsage + size > limits.maxTotalStorage) {

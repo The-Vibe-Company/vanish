@@ -477,23 +477,25 @@ Company) are always unlimited.
 
 ## Tiers
 
-| | Anonymous | Free | Pro |
-|---|---|---|---|
-| Account needed | No | GitHub login | GitHub login |
-| Mini-sites | Static folders | Static folders | Static folders |
-| Site URL | Readable random | Readable random | Random or custom slug |
-| Domain identity | No | No | 1 `vanish.sh` namespace + 1 custom subdomain |
-| Site domain routes | No | No | Up to 20 below owned namespaces |
-| Password protection (sites and files) | No | Yes | Yes |
-| Email allowlist (one-time code) | No | No | Yes |
-| Site limits | 300 MB, 100 files | 500 files, within 50 MB total | 5,000 files, within 10 GB total |
-| Deploy versions kept | 0 (none) | 3 | 20 |
-| File uploads | Images only | All except executables | All except executables |
-| Max file size | 300 MB | 50 MB | 1 GB |
-| Total storage | Ephemeral only | 50 MB | 10 GB |
-| Retention | 24 hours | 48 hours | 30 days, up to 365 |
-| Rate limit | 10/hour | 50/hour | 500/hour |
-| Price | Free | Free | 10 EUR/month |
+Subscriptions belong to an organization (your personal org or a team org): upgrading an organization to Pro gives every member of that org Pro limits under one shared quota and one subscription. Org owners and admins manage billing with `POST /billing/checkout` and `POST /billing/portal` (targeting the active org or an explicit `org` parameter). The `Unlimited` plan is ops-assigned only (never billed through Stripe).
+
+| | Anonymous | Free | Pro | Unlimited (ops-assigned) |
+|---|---|---|---|---|
+| Account needed | No | GitHub login | GitHub login | GitHub login |
+| Mini-sites | Static folders | Static folders | Static folders | Static folders |
+| Site URL | Readable random | Readable random | Random or custom slug | Random or custom slug |
+| Domain identity | No | No | 1 `vanish.sh` namespace + 1 custom subdomain | 1 `vanish.sh` namespace + up to 500 custom subdomains |
+| Site domain routes | No | No | Up to 20 below owned namespaces | Up to 500 below owned namespaces |
+| Password protection (sites and files) | No | Yes | Yes | Yes |
+| Email allowlist (one-time code) | No | No | Yes | Yes |
+| Site limits | 300 MB, 100 files | 500 files, within 50 MB total | 5,000 files, within 10 GB total | 50,000 files, no total cap |
+| Deploy versions kept | 0 (none) | 3 | 20 | 50 |
+| File uploads | Images only | All except executables | All except executables | All except executables |
+| Max file size | 300 MB | 50 MB | 1 GB | 5 GB |
+| Total storage | Ephemeral only | 50 MB per org | 10 GB per org | Unlimited |
+| Retention | 24 hours | 48 hours | 30 days, up to 365 | No forced expiry (optional) |
+| Rate limit | 10/hour | 50/hour per org | 500/hour per org | 5,000/hour per org |
+| Price | Free | Free | 10 EUR/month per org | Not sold (ops-assigned) |
 
 ## Configuration
 

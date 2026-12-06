@@ -53,7 +53,7 @@ import {
 } from '../lib/site-versions.js';
 import { utcDay, visitDayLimit } from '../lib/visits.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
-import { channelClaimedInOtherOrg, orgOwnsResource, requestOrgId } from '../lib/orgs.js';
+import { orgOwnsResource, requestOrgId, resolveChannelHolder } from '../lib/orgs.js';
 import {
   getIdempotencyKey,
   getIdempotencyOwner,
@@ -143,6 +143,8 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     user,
     c.req.header('CF-Connecting-IP') || null,
     c.req.header('X-Forwarded-For') || null,
+    orgId,
+    c.get('apiKeyKind'),
   );
 
   if ((c.req.header('Idempotency-Key') || c.req.header('X-Idempotency-Key')) && !idempotencyKey) {
@@ -232,6 +234,7 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
   }
 
   let channel: string | null = null;
+  let channelHolderUserId: string | null = null;
   if (payload.channel !== undefined) {
     if (!user) {
       return c.json(structuredError(
@@ -255,12 +258,14 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
         site: siteToJson(c.env.BASE_URL)({ ...existingChannelSite, settings: existingSettings }),
       }, 409);
     }
-    if (orgId && await channelClaimedInOtherOrg(c.env, user.id, orgId, channel)) {
-      return c.json(structuredError(
-        'channel_used_in_other_org',
-        `You already use channel "${channel}" in another org. Pick another channel name.`,
-        409,
-      ), 409);
+    if (orgId) {
+      const holder = await resolveChannelHolder(c.env, user.id, orgId, channel, c.get('apiKeyKind'));
+      if (!holder.ok) {
+        return c.json(structuredError(holder.code, holder.message, 409), 409);
+      }
+      channelHolderUserId = holder.userId;
+    } else {
+      channelHolderUserId = user.id;
     }
   }
 
@@ -313,11 +318,21 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
       statements.push(buildUpsertSiteSettingsStatement(c.env.DB, id, settingsPatch));
     }
 
-    if (user && channel) {
+    if (user && channel && channelHolderUserId) {
       statements.push(c.env.DB.prepare(`
-        INSERT OR REPLACE INTO site_channels (user_id, org_id, channel, site_id, updated_at)
+        DELETE FROM site_channels
+        WHERE ((user_id = ? AND channel = ?) OR (org_id = ? AND channel = ?))
+          AND NOT EXISTS (
+            SELECT 1 FROM sites s
+            WHERE s.id = site_channels.site_id
+              AND s.deleted_at IS NULL
+              AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime('now'))
+          )
+      `).bind(channelHolderUserId, channel, orgId, channel));
+      statements.push(c.env.DB.prepare(`
+        INSERT INTO site_channels (user_id, org_id, channel, site_id, updated_at)
         VALUES (?, ?, ?, ?, datetime('now'))
-      `).bind(user.id, orgId, channel, id));
+      `).bind(channelHolderUserId, orgId, channel, id));
     }
 
     if (idempotencyKey) {
@@ -347,6 +362,13 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
       return c.json({
         ...structuredError('slug_already_taken', `Slug "${slug}" is reserved as a Vanish namespace`, 409),
       }, 409);
+    }
+    if (channel && isChannelConflict(err)) {
+      const existingInOrg = orgId ? await getSiteByChannel(c.env, orgId, channel) : null;
+      if (existingInOrg) {
+        return c.json(structuredError('channel_already_exists', `Channel "${channel}" already points at a site. Update it instead.`, 409), 409);
+      }
+      return c.json(structuredError('channel_unavailable', `Channel "${channel}" is unavailable. Pick another channel name.`, 409), 409);
     }
     throw err;
   }
@@ -1761,6 +1783,10 @@ async function deleteSiteAndVersions(env: Env, siteId: string): Promise<void> {
 
 function isNamespaceClaimConflict(error: unknown): boolean {
   return error instanceof Error && error.message.includes('site_namespace_claim_conflict');
+}
+
+function isChannelConflict(error: unknown): boolean {
+  return error instanceof Error && /UNIQUE constraint failed: site_channels\./i.test(error.message);
 }
 
 export default sites;

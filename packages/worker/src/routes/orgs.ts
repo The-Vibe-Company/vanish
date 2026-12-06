@@ -310,13 +310,30 @@ orgs.patch('/orgs/:slug/members/:userId', async (c) => {
   if (org.role !== 'owner' && (target.role === 'owner' || role === 'owner')) {
     return c.json(structuredError('org_owner_required', 'Only owners can grant or change the owner role', 403), 403);
   }
-  if (target.role === 'owner' && role !== 'owner' && await isLastOwner(c.env, org.id)) {
+  // Atomic guard: never demote the last owner even under concurrent requests.
+  const updated = await c.env.DB.prepare(`
+    UPDATE org_members
+    SET role = ?
+    WHERE org_id = ? AND user_id = ?
+      AND (
+        role != 'owner'
+        OR ? = 'owner'
+        OR EXISTS (
+          SELECT 1 FROM org_members other
+          WHERE other.org_id = org_members.org_id
+            AND other.role = 'owner'
+            AND other.user_id != org_members.user_id
+        )
+      )
+  `).bind(role, org.id, target.user_id, role).run();
+
+  if ((updated.meta?.changes ?? 0) === 0) {
+    const stillMember = await getMember(c.env, org.id, target.user_id);
+    if (!stillMember) {
+      return c.json(structuredError('member_not_found', 'Member not found', 404), 404);
+    }
     return c.json(structuredError('last_owner', 'An org must keep at least one owner', 409), 409);
   }
-
-  await c.env.DB.prepare(`
-    UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?
-  `).bind(role, org.id, target.user_id).run();
   return c.json({ member: memberJson({ ...target, role }, true) });
 });
 
@@ -341,29 +358,76 @@ orgs.delete('/orgs/:slug/members/:userId', async (c) => {
   if (org.personal) {
     return c.json(structuredError('personal_org', 'You cannot leave your personal org', 400), 400);
   }
-  if (target.role === 'owner' && await isLastOwner(c.env, org.id)) {
-    return c.json(structuredError('last_owner', 'The last owner cannot leave. Transfer ownership first.', 409), 409);
-  }
-
-  await c.env.DB.batch([
+  // Atomic guard: delete only when the target is not the last remaining owner,
+  // and only clean up keys/sessions/invites/channel holders when removed.
+  const results = await c.env.DB.batch([
     c.env.DB.prepare(`
-      DELETE FROM org_members WHERE org_id = ? AND user_id = ?
+      DELETE FROM org_members
+      WHERE org_id = ? AND user_id = ?
+        AND (
+          role != 'owner'
+          OR EXISTS (
+            SELECT 1 FROM org_members other
+            WHERE other.org_id = org_members.org_id
+              AND other.role = 'owner'
+              AND other.user_id != org_members.user_id
+          )
+        )
     `).bind(org.id, target.user_id),
     // Their personal keys bound to this org stop working; service keys they
     // created belong to the org and keep working.
     c.env.DB.prepare(`
       UPDATE api_keys SET revoked_at = datetime('now')
       WHERE user_id = ? AND org_id = ? AND kind = 'personal' AND source != 'web' AND revoked_at IS NULL
-    `).bind(target.user_id, org.id),
+        AND NOT EXISTS (SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?)
+    `).bind(target.user_id, org.id, org.id, target.user_id),
     c.env.DB.prepare(`
       UPDATE users SET current_org_id = NULL, updated_at = datetime('now')
       WHERE id = ? AND current_org_id = ?
-    `).bind(target.user_id, org.id),
+        AND NOT EXISTS (SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?)
+    `).bind(target.user_id, org.id, org.id, target.user_id),
     // Pending invites they issued die with their membership.
     c.env.DB.prepare(`
-      DELETE FROM org_invites WHERE org_id = ? AND invited_by = ? AND accepted_at IS NULL
-    `).bind(org.id, target.user_id),
+      DELETE FROM org_invites
+      WHERE org_id = ? AND invited_by = ? AND accepted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?)
+    `).bind(org.id, target.user_id, org.id, target.user_id),
+    // Transfer any org channel rows held under the departing user's id to a
+    // remaining member so the former member cannot collide with or discover
+    // this org's channels later.
+    c.env.DB.prepare(`
+      UPDATE site_channels
+      SET user_id = (
+        SELECT m.user_id FROM org_members m
+        WHERE m.org_id = site_channels.org_id
+          AND NOT EXISTS (
+            SELECT 1 FROM site_channels other
+            WHERE other.user_id = m.user_id AND other.channel = site_channels.channel
+          )
+        ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.created_at ASC
+        LIMIT 1
+      )
+      WHERE org_id = ? AND user_id = ?
+        AND NOT EXISTS (SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?)
+        AND EXISTS (
+          SELECT 1 FROM org_members m
+          WHERE m.org_id = site_channels.org_id
+            AND NOT EXISTS (
+              SELECT 1 FROM site_channels other
+              WHERE other.user_id = m.user_id AND other.channel = site_channels.channel
+            )
+        )
+    `).bind(org.id, target.user_id, org.id, target.user_id),
   ]);
+
+  if ((results[0]?.meta?.changes ?? 0) === 0) {
+    const stillMember = await getMember(c.env, org.id, target.user_id);
+    if (!stillMember) {
+      return c.json(structuredError('member_not_found', 'Member not found', 404), 404);
+    }
+    return c.json(structuredError('last_owner', 'The last owner cannot leave. Transfer ownership first.', 409), 409);
+  }
+
   return c.json({ ok: true, org: org.slug, user_id: target.user_id });
 });
 
@@ -419,6 +483,23 @@ export async function listMemberOrgsJson(env: Env, userId: string, currentOrgId:
   return rows.map(org => ({ ...memberOrgJson(env, org), current: org.id === currentOrgId }));
 }
 
+export async function listMemberOrgsWithBilling(env: Env, userId: string, currentOrgId: string | null) {
+  const rows = await listMemberOrgs(env, userId);
+  const orgs = rows.map(org => ({ ...memberOrgJson(env, org), current: org.id === currentOrgId }));
+  const billingOrgs = rows.map(org => {
+    const canManage = canManageOrg(org.role);
+    return {
+      slug: org.slug,
+      personal: org.personal === 1,
+      plan: effectiveOrgPlan(env, org),
+      can_manage: canManage,
+      has_billing_account: canManage && org.stripe_customer_id !== null,
+      current: org.id === currentOrgId,
+    };
+  });
+  return { orgs, billingOrgs };
+}
+
 async function listMembers(env: Env, orgId: string): Promise<MemberRow[]> {
   const result = await env.DB.prepare(`
     SELECT m.user_id, u.github_username, u.email, m.role, m.created_at
@@ -435,13 +516,6 @@ async function getMember(env: Env, orgId: string, userId: string): Promise<Membe
     FROM org_members m JOIN users u ON u.id = m.user_id
     WHERE m.org_id = ? AND m.user_id = ?
   `).bind(orgId, userId).first<MemberRow>();
-}
-
-async function isLastOwner(env: Env, orgId: string): Promise<boolean> {
-  const owners = await env.DB.prepare(`
-    SELECT COUNT(*) AS count FROM org_members WHERE org_id = ? AND role = 'owner'
-  `).bind(orgId).first<{ count: number }>();
-  return (owners?.count ?? 0) <= 1;
 }
 
 function inviteMatchesUser(invite: Pick<InviteRow, 'email' | 'github_username'>, user: User): boolean {

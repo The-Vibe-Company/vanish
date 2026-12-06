@@ -237,21 +237,65 @@ export async function findOrgForMember(
   `).bind(userId, byPersonalAlias ? personalOrgId(userId) : slug).first<Org & { role: OrgRole }>();
 }
 
+/** Membership row for a user in an org addressed by id. */
+export async function findOrgForMemberById(
+  env: Env,
+  userId: string,
+  orgId: string,
+): Promise<(Org & { role: OrgRole }) | null> {
+  return env.DB.prepare(`
+    SELECT o.id, o.slug, o.name, o.plan, o.personal, o.stripe_customer_id, o.stripe_subscription_id,
+           o.created_at, o.updated_at, m.role
+    FROM orgs o
+    JOIN org_members m ON m.org_id = o.id AND m.user_id = ?
+    WHERE o.id = ?
+  `).bind(userId, orgId).first<Org & { role: OrgRole }>();
+}
+
 /**
  * site_channels keeps its (user_id, channel) primary key for backward
  * compatibility, so one user cannot hold the same channel name in two orgs.
- * Returns true when writing (userId, orgId, channel) would silently replace
- * the user's live mapping in another org. Mappings whose site expired or was
- * deleted do not count (they are replaced).
+ *
+ * Service keys act as the org (never as their creator): pick a current member
+ * of the org who does not hold `channel` live in another org.
+ *
+ * Personal keys check whether the caller holds `channel` live in another org:
+ * - if the caller is still a member of that other org, return
+ *   `channel_used_in_other_org`;
+ * - if the caller is a former member of that other org, transfer the other
+ *   org's slot to one of its current members (so former members never collide
+ *   with or learn another org's channel names), or fail generically without
+ *   revealing the other org.
  */
-export async function channelClaimedInOtherOrg(
+export async function resolveChannelHolder(
   env: Env,
   userId: string,
   orgId: string,
   channel: string,
-): Promise<boolean> {
-  const row = await env.DB.prepare(`
-    SELECT 1 AS claimed
+  apiKeyKind: ApiKeyKind | null | undefined,
+): Promise<
+  | { ok: true; userId: string }
+  | { ok: false; code: 'channel_used_in_other_org' | 'channel_unavailable'; message: string }
+> {
+  if (apiKeyKind === 'service') {
+    const holder = await findFreeOrgChannelHolder(env, orgId, channel);
+    if (!holder) {
+      return {
+        ok: false,
+        code: 'channel_unavailable',
+        message: `Channel "${channel}" is unavailable. Pick another channel name.`,
+      };
+    }
+    return { ok: true, userId: holder };
+  }
+
+  const clash = await env.DB.prepare(`
+    SELECT COALESCE(sc.org_id, '${PERSONAL_ORG_PREFIX}' || sc.user_id) AS other_org_id,
+           EXISTS (
+             SELECT 1 FROM org_members m
+             WHERE m.org_id = COALESCE(sc.org_id, '${PERSONAL_ORG_PREFIX}' || sc.user_id)
+               AND m.user_id = ?
+           ) AS is_member
     FROM site_channels sc
     JOIN sites s ON s.id = sc.site_id
     WHERE sc.user_id = ? AND sc.channel = ?
@@ -259,6 +303,82 @@ export async function channelClaimedInOtherOrg(
       AND s.deleted_at IS NULL
       AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime('now'))
     LIMIT 1
-  `).bind(userId, channel, orgId).first<{ claimed: number }>();
-  return Boolean(row);
+  `).bind(userId, userId, channel, orgId).first<{ other_org_id: string; is_member: number }>();
+
+  if (!clash) {
+    return { ok: true, userId };
+  }
+
+  if (clash.is_member === 1) {
+    return {
+      ok: false,
+      code: 'channel_used_in_other_org',
+      message: `You already use channel "${channel}" in another org. Pick another channel name.`,
+    };
+  }
+
+  // Former member: transfer the other org's row to a current member of that org
+  // so this user never collides with or learns another org's channel name.
+  const replacement = await findFreeOrgChannelHolder(env, clash.other_org_id, channel);
+  if (replacement) {
+    try {
+      await env.DB.batch([
+        env.DB.prepare(`
+          DELETE FROM site_channels
+          WHERE user_id = ? AND channel = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM sites s
+              WHERE s.id = site_channels.site_id
+                AND s.deleted_at IS NULL
+                AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime('now'))
+            )
+        `).bind(replacement, channel),
+        env.DB.prepare(`
+          UPDATE site_channels
+          SET user_id = ?
+          WHERE user_id = ? AND channel = ?
+            AND COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) = ?
+        `).bind(replacement, userId, channel, clash.other_org_id),
+      ]);
+      return { ok: true, userId };
+    } catch (error) {
+      if (!(error instanceof Error && /UNIQUE/i.test(error.message))) {
+        throw error;
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    code: 'channel_unavailable',
+    message: `Channel "${channel}" is unavailable. Pick another channel name.`,
+  };
+}
+
+/**
+ * Find a current member of `orgId` (owner → admin → member) who does not hold
+ * a live site_channels mapping for `channel` in any other org.
+ */
+async function findFreeOrgChannelHolder(
+  env: Env,
+  orgId: string,
+  channel: string,
+): Promise<string | null> {
+  const row = await env.DB.prepare(`
+    SELECT m.user_id
+    FROM org_members m
+    WHERE m.org_id = ?
+      AND NOT EXISTS (
+        SELECT 1 FROM site_channels sc
+        JOIN sites s ON s.id = sc.site_id
+        WHERE sc.user_id = m.user_id
+          AND sc.channel = ?
+          AND COALESCE(sc.org_id, '${PERSONAL_ORG_PREFIX}' || sc.user_id) != ?
+          AND s.deleted_at IS NULL
+          AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime('now'))
+      )
+    ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.created_at ASC
+    LIMIT 1
+  `).bind(orgId, channel, orgId).first<{ user_id: string }>();
+  return row?.user_id ?? null;
 }
