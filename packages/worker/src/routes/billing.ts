@@ -18,7 +18,9 @@ import {
 const billing = new Hono<{ Bindings: Env }>();
 
 const ACTIVE_SUBSCRIPTION_STATUSES = ['active', 'trialing'];
+const BLOCKING_CHECKOUT_SUBSCRIPTION_STATUSES = ['active', 'trialing', 'past_due'];
 const INACTIVE_SUBSCRIPTION_STATUSES = ['past_due', 'unpaid', 'canceled', 'incomplete_expired'];
+const TERMINAL_SUBSCRIPTION_STATUSES = ['canceled', 'incomplete_expired'];
 
 type BillingOrgRecord = Pick<
   Org,
@@ -93,9 +95,36 @@ billing.on(['GET', 'POST'], '/billing/checkout', async (c) => {
   }
 
   const stripe = new StripeClient(c.env.STRIPE_SECRET_KEY);
-  const customerId = await ensureOrgStripeCustomer(c.env, stripe, targetOrg, user);
-  const baseUrl = c.env.BASE_URL;
+  const { customerId, reused } = await ensureOrgStripeCustomer(c.env, stripe, targetOrg, user);
 
+  if (reused) {
+    // Refuse if Stripe already has an active, trialing, or past_due subscription for this org.
+    const existingSubs = await stripe.listCustomerSubscriptions(customerId);
+    const blockingSub = existingSubs.find(sub => BLOCKING_CHECKOUT_SUBSCRIPTION_STATUSES.includes(sub.status));
+    if (blockingSub) {
+      return c.json(
+        {
+          error: 'Use Manage billing to change an existing subscription.',
+          tier: effectivePlan,
+          org: targetOrg.slug,
+          manageBilling: true,
+        },
+        409,
+      );
+    }
+
+    // Return an existing open, unexpired Checkout session instead of creating a duplicate one.
+    const openSessions = await stripe.listOpenCheckoutSessions(customerId);
+    const nowMs = Date.now();
+    const openSession = openSessions.find(
+      session => session.status === 'open' && Boolean(session.url) && (session.expires_at === 0 || session.expires_at * 1000 > nowMs),
+    );
+    if (openSession?.url) {
+      return c.req.method === 'POST' ? c.json({ url: openSession.url }) : c.redirect(openSession.url);
+    }
+  }
+
+  const baseUrl = c.env.BASE_URL;
   const session = await stripe.createCheckoutSession({
     priceId,
     customerId,
@@ -149,6 +178,7 @@ async function createBillingPortalUrl(c: BillingContext): Promise<
 
 /**
  * GET /billing/portal - Redirect to Stripe Customer Portal.
+ * Accepts optional ?org=<slug|"personal">; defaults to the active org.
  * Requires owner/admin access on the target org + existing Stripe customer.
  */
 billing.get('/billing/portal', async (c) => {
@@ -162,6 +192,7 @@ billing.get('/billing/portal', async (c) => {
 
 /**
  * POST /billing/portal - Create a Stripe Customer Portal session.
+ * Accepts optional ?org=<slug|"personal"> or JSON { org }; defaults to the active org.
  * Used by the dashboard so API keys stay in Authorization headers, not URLs.
  */
 billing.post('/billing/portal', async (c) => {
@@ -231,9 +262,9 @@ billing.get('/billing/portal-return', (c) => {
 /**
  * POST /webhooks/stripe - Handle Stripe webhook events for organizations.
  * Events handled:
- *   - checkout.session.completed: link Stripe customer to org, activate the selected paid tier
+ *   - checkout.session.completed: verify live subscription, link to org, activate paid tier (cancelling duplicates)
  *   - customer.subscription.created: reconcile active subscription state
- *   - customer.subscription.deleted: downgrade org to Free and begin domain grace
+ *   - customer.subscription.deleted: record cancellation, downgrade matching org to Free and begin domain grace
  *   - customer.subscription.updated: handle status changes
  */
 billing.post('/webhooks/stripe', async (c) => {
@@ -288,6 +319,11 @@ billing.post('/webhooks/stripe', async (c) => {
         break;
       }
 
+      if (await isSubscriptionRecordedCancelled(c.env, subscriptionId)) {
+        console.log(`Webhook: ignoring checkout.session.completed for already-cancelled subscription ${redactIdentifier(subscriptionId)}`);
+        break;
+      }
+
       const targetOrg = await resolveOrgFromMetadata(c.env, session.metadata);
       if (!targetOrg) {
         console.error('Webhook: checkout.session.completed could not be linked to an org');
@@ -299,15 +335,21 @@ billing.post('/webhooks/stripe', async (c) => {
         break;
       }
 
-      await setOrgPaidTier(c.env, targetOrg, customerId, subscriptionId, 'active', paidTier);
-      console.log(`Org ${redactIdentifier(targetOrg.id)} upgraded to ${paidTier}`);
+      if (!c.env.STRIPE_SECRET_KEY) {
+        return c.json({ error: 'Stripe not configured' }, 503);
+      }
+
+      await activateOrgSubscription(c.env, targetOrg, customerId, subscriptionId, paidTier);
       break;
     }
 
     case 'customer.subscription.created':
     case 'customer.subscription.updated': {
       const subscription = eventObject as StripeSubscriptionPayload;
-      await reconcileSubscription(c.env, subscription);
+      const outcome = await reconcileSubscription(c.env, subscription);
+      if (!outcome.ok) {
+        return c.json({ error: outcome.error }, outcome.status);
+      }
       break;
     }
 
@@ -396,9 +438,9 @@ async function ensureOrgStripeCustomer(
   stripe: StripeClient,
   org: BillingOrgRecord,
   user: User,
-): Promise<string> {
+): Promise<{ customerId: string; reused: boolean }> {
   if (org.stripe_customer_id) {
-    return org.stripe_customer_id;
+    return { customerId: org.stripe_customer_id, reused: true };
   }
 
   const created = await stripe.createCustomer({
@@ -414,55 +456,69 @@ async function ensureOrgStripeCustomer(
   `).bind(created.id, org.id).run();
 
   if ((saved.meta?.changes ?? 0) > 0) {
-    return created.id;
+    return { customerId: created.id, reused: false };
   }
 
   const refreshed = await findOrgById(env, org.id);
-  return refreshed?.stripe_customer_id || created.id;
+  if (refreshed?.stripe_customer_id) {
+    return { customerId: refreshed.stripe_customer_id, reused: true };
+  }
+  return { customerId: created.id, reused: false };
 }
 
-async function reconcileSubscription(env: Env, subscription: StripeSubscriptionPayload): Promise<void> {
+async function reconcileSubscription(
+  env: Env,
+  subscription: StripeSubscriptionPayload,
+): Promise<{ ok: true } | { ok: false; status: 503; error: string }> {
   const subscriptionId = typeof subscription.id === 'string' ? subscription.id : '';
   const customerId = typeof subscription.customer === 'string' ? subscription.customer : '';
   const status = typeof subscription.status === 'string' ? subscription.status : '';
 
   if (!subscriptionId || !status) {
     console.error('Webhook: subscription event missing id or status');
-    return;
+    return { ok: true };
   }
 
   if (ACTIVE_SUBSCRIPTION_STATUSES.includes(status)) {
     if (!customerId) {
       console.error(`Webhook: active subscription ${redactIdentifier(subscriptionId)} missing customer`);
-      return;
+      return { ok: true };
     }
 
-    const org = await findOrgForActiveSubscription(env, subscription, customerId);
+    if (await isSubscriptionRecordedCancelled(env, subscriptionId)) {
+      console.log(`Webhook: ignoring active event for already-cancelled subscription ${redactIdentifier(subscriptionId)}`);
+      return { ok: true };
+    }
+
+    const org = await findOrgForActiveSubscription(env, subscription);
     if (!org) {
       console.error(`Webhook: active subscription ${redactIdentifier(subscriptionId)} could not be linked to an org`);
-      return;
+      return { ok: true };
     }
 
     if (isOrgUnlimited(env, org)) {
       console.log(`Webhook: ignoring active subscription ${redactIdentifier(subscriptionId)} for unlimited org ${redactIdentifier(org.id)}`);
-      return;
+      return { ok: true };
+    }
+
+    if (!env.STRIPE_SECRET_KEY) {
+      return { ok: false, status: 503, error: 'Stripe not configured' };
     }
 
     const paidTier = readMetadataTier(subscription.metadata) || 'pro';
-    await setOrgPaidTier(env, org, customerId, subscriptionId, status, paidTier);
-    console.log(`Subscription ${redactIdentifier(subscriptionId)} status ${status} - org ${redactIdentifier(org.id)} set to ${paidTier}`);
-    return;
+    await activateOrgSubscription(env, org, customerId, subscriptionId, paidTier);
+    return { ok: true };
   }
 
   if (INACTIVE_SUBSCRIPTION_STATUSES.includes(status)) {
     await downgradeSubscription(env, subscription, status, false);
   }
+  return { ok: true };
 }
 
 async function findOrgForActiveSubscription(
   env: Env,
   subscription: StripeSubscriptionPayload,
-  customerId: string,
 ): Promise<BillingOrgRecord | null> {
   const subscriptionId = typeof subscription.id === 'string' ? subscription.id : '';
 
@@ -473,23 +529,9 @@ async function findOrgForActiveSubscription(
     }
   }
 
-  const hasExplicitMetadataTarget =
-    readMetadataOrgId(subscription.metadata) !== null ||
-    readMetadataUserId(subscription.metadata) !== null;
-  if (hasExplicitMetadataTarget) {
-    return resolveOrgFromMetadata(env, subscription.metadata);
-  }
-
-  if (customerId) {
-    return env.DB.prepare(`
-      SELECT id, slug, name, plan, personal, stripe_customer_id, stripe_subscription_id
-      FROM orgs
-      WHERE stripe_customer_id = ?
-      LIMIT 1
-    `).bind(customerId).first<BillingOrgRecord>();
-  }
-
-  return null;
+  // Only match via explicit subscription metadata (org_id or legacy user_id);
+  // never match an org by stripe_customer_id alone for upgrades.
+  return resolveOrgFromMetadata(env, subscription.metadata);
 }
 
 async function resolveOrgFromMetadata(env: Env, metadata: unknown): Promise<BillingOrgRecord | null> {
@@ -526,32 +568,99 @@ function isOrgUnlimited(env: Env, org: Pick<BillingOrgRecord, 'slug' | 'plan'>):
   return effectiveOrgPlan(env, org) === 'unlimited';
 }
 
-async function setOrgPaidTier(
+/**
+ * Verify live subscription state with Stripe, guard against cancelled/stale
+ * events and duplicate active subscriptions, and activate the org's paid plan.
+ */
+async function activateOrgSubscription(
   env: Env,
   org: BillingOrgRecord,
   customerId: string,
   subscriptionId: string,
-  subscriptionStatus: string,
   paidTier: PaidTier,
 ): Promise<void> {
+  if (await isSubscriptionRecordedCancelled(env, subscriptionId)) {
+    console.log(`Webhook: ignoring active event for already-cancelled subscription ${redactIdentifier(subscriptionId)}`);
+    return;
+  }
+
+  const stripe = new StripeClient(env.STRIPE_SECRET_KEY!);
+  const liveSub = await stripe.getSubscription(subscriptionId);
+  const liveStatus = liveSub.status;
+  const resolvedCustomerId = liveSub.customer || customerId;
+
+  if (!ACTIVE_SUBSCRIPTION_STATUSES.includes(liveStatus)) {
+    if (TERMINAL_SUBSCRIPTION_STATUSES.includes(liveStatus)) {
+      await recordCancelledSubscription(env, subscriptionId, org.id);
+      await downgradeSubscription(
+        env,
+        { id: subscriptionId, customer: resolvedCustomerId, status: liveStatus },
+        liveStatus,
+        true,
+      );
+    } else if (INACTIVE_SUBSCRIPTION_STATUSES.includes(liveStatus)) {
+      await downgradeSubscription(
+        env,
+        { id: subscriptionId, customer: resolvedCustomerId, status: liveStatus },
+        liveStatus,
+        false,
+      );
+    }
+    console.log(
+      `Webhook: ignoring active event for subscription ${redactIdentifier(subscriptionId)} (live Stripe status: ${liveStatus})`,
+    );
+    return;
+  }
+
   const currentOrg = await findOrgById(env, org.id);
   if (!currentOrg || isOrgUnlimited(env, currentOrg)) {
     return;
   }
 
+  // Never overwrite an active stored subscription with a different subscription id:
+  // keep the first and cancel the duplicate immediately.
+  if (currentOrg.stripe_subscription_id && currentOrg.stripe_subscription_id !== subscriptionId) {
+    const storedStillActive = await isStoredSubscriptionStillActive(env, stripe, currentOrg);
+    if (storedStillActive) {
+      await cancelDuplicateSubscription(
+        env,
+        stripe,
+        currentOrg.id,
+        currentOrg.stripe_subscription_id,
+        subscriptionId,
+      );
+      return;
+    }
+  }
+
   const alreadyRecorded =
     currentOrg.plan === paidTier &&
-    currentOrg.stripe_customer_id === customerId &&
+    currentOrg.stripe_customer_id === resolvedCustomerId &&
     currentOrg.stripe_subscription_id === subscriptionId;
 
   if (!alreadyRecorded) {
-    const updated = await env.DB.prepare(`
-      UPDATE orgs
-      SET stripe_customer_id = ?, stripe_subscription_id = ?, plan = ?, updated_at = datetime('now')
-      WHERE id = ? AND plan != 'unlimited'
-    `).bind(customerId, subscriptionId, paidTier, currentOrg.id).run();
+    const updated = currentOrg.stripe_subscription_id && currentOrg.stripe_subscription_id !== subscriptionId
+      ? await env.DB.prepare(`
+          UPDATE orgs
+          SET stripe_customer_id = ?, stripe_subscription_id = ?, plan = ?, updated_at = datetime('now')
+          WHERE id = ? AND plan != 'unlimited' AND stripe_subscription_id = ?
+        `).bind(resolvedCustomerId, subscriptionId, paidTier, currentOrg.id, currentOrg.stripe_subscription_id).run()
+      : await env.DB.prepare(`
+          UPDATE orgs
+          SET stripe_customer_id = ?, stripe_subscription_id = ?, plan = ?, updated_at = datetime('now')
+          WHERE id = ? AND plan != 'unlimited' AND (stripe_subscription_id IS NULL OR stripe_subscription_id = ?)
+        `).bind(resolvedCustomerId, subscriptionId, paidTier, currentOrg.id, subscriptionId).run();
 
     if ((updated.meta?.changes ?? 0) === 0) {
+      const winner = await findOrgById(env, currentOrg.id);
+      if (
+        winner &&
+        !isOrgUnlimited(env, winner) &&
+        winner.stripe_subscription_id &&
+        winner.stripe_subscription_id !== subscriptionId
+      ) {
+        await cancelDuplicateSubscription(env, stripe, winner.id, winner.stripe_subscription_id, subscriptionId);
+      }
       return;
     }
   }
@@ -573,9 +682,86 @@ async function setOrgPaidTier(
     properties: {
       tier: paidTier,
       checkout_provider: 'stripe',
-      subscription_status: subscriptionStatus,
+      subscription_status: liveStatus,
     },
   });
+
+  console.log(`Subscription ${redactIdentifier(subscriptionId)} status ${liveStatus} - org ${redactIdentifier(currentOrg.id)} set to ${paidTier}`);
+}
+
+async function isStoredSubscriptionStillActive(
+  env: Env,
+  stripe: StripeClient,
+  org: BillingOrgRecord,
+): Promise<boolean> {
+  const storedId = org.stripe_subscription_id;
+  if (!storedId) {
+    return false;
+  }
+  if (await isSubscriptionRecordedCancelled(env, storedId)) {
+    return false;
+  }
+  const storedSub = await stripe.getSubscription(storedId);
+  if (ACTIVE_SUBSCRIPTION_STATUSES.includes(storedSub.status)) {
+    return true;
+  }
+  if (TERMINAL_SUBSCRIPTION_STATUSES.includes(storedSub.status)) {
+    await recordCancelledSubscription(env, storedId, org.id);
+  }
+  return false;
+}
+
+async function cancelDuplicateSubscription(
+  env: Env,
+  stripe: StripeClient,
+  orgId: string,
+  keptSubscriptionId: string,
+  duplicateSubscriptionId: string,
+): Promise<void> {
+  await stripe.cancelSubscription(duplicateSubscriptionId);
+  await recordCancelledSubscription(env, duplicateSubscriptionId, orgId);
+  await env.DB.prepare(`
+    INSERT OR IGNORE INTO events (id, name, user_id, site_id, upload_id, properties)
+    VALUES (?, 'duplicate_subscription_cancelled', NULL, NULL, NULL, ?)
+  `).bind(
+    `dup_cancel:${orgId}:${duplicateSubscriptionId}`,
+    JSON.stringify({
+      org_id: orgId,
+      kept_subscription_id: keptSubscriptionId,
+      cancelled_subscription_id: duplicateSubscriptionId,
+      cancelled_at: new Date().toISOString(),
+    }),
+  ).run();
+  console.warn(
+    `Duplicate subscription ${redactIdentifier(duplicateSubscriptionId)} cancelled for org ${redactIdentifier(orgId)}; kept ${redactIdentifier(keptSubscriptionId)}`,
+  );
+}
+
+async function recordCancelledSubscription(
+  env: Env,
+  subscriptionId: string,
+  orgId: string | null,
+): Promise<void> {
+  await env.DB.prepare(`
+    INSERT OR IGNORE INTO events (id, name, user_id, site_id, upload_id, properties)
+    VALUES (?, 'subscription_cancelled', NULL, NULL, NULL, ?)
+  `).bind(
+    `sub_cancel:${subscriptionId}`,
+    JSON.stringify({
+      org_id: orgId,
+      subscription_id: subscriptionId,
+      cancelled_at: new Date().toISOString(),
+    }),
+  ).run();
+}
+
+async function isSubscriptionRecordedCancelled(env: Env, subscriptionId: string): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    SELECT 1 AS cancelled
+    FROM events
+    WHERE id = ?
+  `).bind(`sub_cancel:${subscriptionId}`).first<{ cancelled: number }>();
+  return Boolean(row);
 }
 
 async function downgradeSubscription(
@@ -592,6 +778,16 @@ async function downgradeSubscription(
   }
 
   const org = await findOrgBySubscriptionId(env, subscriptionId);
+  const isTerminal = clearSubscriptionLink || TERMINAL_SUBSCRIPTION_STATUSES.includes(status);
+
+  if (isTerminal) {
+    const metadataOrg = org ? null : await resolveOrgFromMetadata(env, subscription.metadata);
+    const targetForAudit = org ?? metadataOrg;
+    if (!targetForAudit || !isOrgUnlimited(env, targetForAudit)) {
+      await recordCancelledSubscription(env, subscriptionId, targetForAudit?.id ?? null);
+    }
+  }
+
   if (!org) {
     console.error(`Webhook: inactive subscription ${redactIdentifier(subscriptionId)} did not match the current org subscription`);
     return;
@@ -602,17 +798,18 @@ async function downgradeSubscription(
     return;
   }
 
+  // Only downgrade when the org still holds this exact subscription id.
   const updated = clearSubscriptionLink
     ? await env.DB.prepare(`
         UPDATE orgs
         SET plan = 'free', stripe_subscription_id = NULL, updated_at = datetime('now')
-        WHERE id = ? AND plan != 'unlimited'
-      `).bind(org.id).run()
+        WHERE id = ? AND stripe_subscription_id = ? AND plan != 'unlimited'
+      `).bind(org.id, subscriptionId).run()
     : await env.DB.prepare(`
         UPDATE orgs
         SET plan = 'free', updated_at = datetime('now')
-        WHERE id = ? AND plan != 'unlimited'
-      `).bind(org.id).run();
+        WHERE id = ? AND stripe_subscription_id = ? AND plan != 'unlimited'
+      `).bind(org.id, subscriptionId).run();
 
   if ((updated.meta?.changes ?? 0) === 0) {
     return;

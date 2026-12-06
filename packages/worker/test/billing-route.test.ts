@@ -13,13 +13,110 @@ const MEMBER_ACME = 'vnsh_member_acme';
 const OUTSIDER_PERSONAL = 'vnsh_outsider_personal';
 const SERVICE_ACME = 'vnsh_service_acme';
 
+type FakeStripeSub = { id: string; status: string; customer: string };
+type FakeStripeSession = { id: string; url: string; status: string; expires_at: number; customer: string };
+
+class FakeStripe {
+  customers = new Map<string, { id: string; body: string }>();
+  subscriptions = new Map<string, FakeStripeSub>();
+  sessions: FakeStripeSession[] = [];
+  cancelledIds: string[] = [];
+  calls: Array<{ method: string; path: string; body: string }> = [];
+  private nextCustomer = 1;
+  private nextSession = 1;
+
+  addSubscription(sub: FakeStripeSub) {
+    this.subscriptions.set(sub.id, { ...sub });
+  }
+
+  addSession(session: FakeStripeSession) {
+    this.sessions.push({ ...session });
+  }
+
+  install() {
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      const method = (init?.method || 'GET').toUpperCase();
+      const path = parsed.pathname.replace(/^\/v1/, '') + parsed.search;
+      const body = String(init?.body || '');
+      this.calls.push({ method, path, body });
+
+      if (method === 'POST' && parsed.pathname === '/v1/customers') {
+        const id = `cus_fake_${this.nextCustomer++}`;
+        this.customers.set(id, { id, body });
+        return Response.json({ id });
+      }
+
+      if (method === 'POST' && parsed.pathname === '/v1/checkout/sessions') {
+        const params = new URLSearchParams(body);
+        const id = `cs_fake_${this.nextSession++}`;
+        const session: FakeStripeSession = {
+          id,
+          url: `https://stripe.test/checkout/${id}`,
+          status: 'open',
+          expires_at: Math.floor(Date.now() / 1000) + 1800,
+          customer: params.get('customer') || '',
+        };
+        this.sessions.push(session);
+        return Response.json({ id: session.id, url: session.url });
+      }
+
+      if (method === 'GET' && parsed.pathname === '/v1/checkout/sessions') {
+        const customer = parsed.searchParams.get('customer') || '';
+        const status = parsed.searchParams.get('status') || '';
+        const data = this.sessions.filter(
+          s => (!customer || s.customer === customer) && (!status || s.status === status),
+        );
+        return Response.json({ data });
+      }
+
+      if (method === 'POST' && parsed.pathname === '/v1/billing_portal/sessions') {
+        const params = new URLSearchParams(body);
+        return Response.json({ url: `https://stripe.test/portal/${params.get('customer')}` });
+      }
+
+      if (method === 'GET' && parsed.pathname === '/v1/subscriptions') {
+        const customer = parsed.searchParams.get('customer') || '';
+        const data = Array.from(this.subscriptions.values()).filter(s => !customer || s.customer === customer);
+        return Response.json({ data });
+      }
+
+      const subMatch = parsed.pathname.match(/^\/v1\/subscriptions\/([^/]+)$/);
+      if (subMatch) {
+        const id = decodeURIComponent(subMatch[1]);
+        const sub = this.subscriptions.get(id);
+        if (method === 'GET') {
+          if (!sub) {
+            return Response.json({ error: { message: `No such subscription: ${id}` } }, { status: 404 });
+          }
+          return Response.json(sub);
+        }
+        if (method === 'DELETE') {
+          this.cancelledIds.push(id);
+          if (sub) {
+            sub.status = 'canceled';
+          }
+          return Response.json({ id, status: 'canceled' });
+        }
+      }
+
+      throw new Error(`Unexpected Stripe API call: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+}
+
 describe('billing routes (organization billing)', () => {
   let sqlite: DatabaseSync;
   let env: Env;
+  let fakeStripe: FakeStripe;
 
   beforeEach(async () => {
     const db = createSqliteD1();
     sqlite = db.sqlite;
+    fakeStripe = new FakeStripe();
+    fakeStripe.install();
     env = {
       DB: db.d1,
       BUCKET: {} as R2Bucket,
@@ -56,41 +153,31 @@ describe('billing routes (organization billing)', () => {
     sqlite.close();
   });
 
-  it('creates an org Stripe customer with org_id metadata, starts checkout, and reuses the customer', async () => {
-    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const target = String(url);
-      const body = String(init?.body || '');
-      if (target.endsWith('/customers')) {
-        expect(body).toContain('metadata%5Borg_id%5D=org_acme');
-        expect(body).toContain('name=Acme+Corp');
-        expect(body).toContain('email=admin1%40example.com');
-        return Response.json({ id: 'cus_org_acme' });
-      }
-      if (target.endsWith('/checkout/sessions')) {
-        expect(body).toContain('customer=cus_org_acme');
-        expect(body).toContain('line_items%5B0%5D%5Bprice%5D=price_pro_eur_10');
-        expect(body).toContain('metadata%5Borg_id%5D=org_acme');
-        expect(body).toContain('subscription_data%5Bmetadata%5D%5Borg_id%5D=org_acme');
-        expect(body).toContain('metadata%5Bvanish_tier%5D=pro');
-        expect(body).toContain('subscription_data%5Bmetadata%5D%5Bvanish_tier%5D=pro');
-        expect(body).toContain('success_url=https%3A%2F%2Fvanish.sh%2Fbilling%2Fsuccess%3Ftier%3Dpro');
-        expect(body).toContain('cancel_url=https%3A%2F%2Fvanish.sh%2Fbilling%2Fcancel');
-        return Response.json({ id: 'cs_acme', url: 'https://stripe.test/acme-checkout' });
-      }
-      throw new Error(`Unexpected Stripe call: ${target}`);
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    // Admin can start checkout for the active org (POST JSON).
+  it('creates an org Stripe customer with org_id metadata, starts checkout, and reuses an open unexpired checkout session', async () => {
+    // Admin 1 starts checkout for the active org (POST JSON).
     const first = await request(env, '/billing/checkout?tier=pro', {
       method: 'POST',
       headers: { Authorization: `Bearer ${ADMIN_ACME}` },
     });
     expect(first.status).toBe(200);
-    expect(await first.json()).toEqual({ url: 'https://stripe.test/acme-checkout' });
-    expect(fetchMock).toHaveBeenCalledTimes(2); // POST /customers + POST /checkout/sessions
+    expect(await first.json()).toEqual({ url: 'https://stripe.test/checkout/cs_fake_1' });
 
-    expect(orgRow('org_acme')).toMatchObject({ stripe_customer_id: 'cus_org_acme', plan: 'free' });
+    const customerCall = fakeStripe.calls.find(c => c.method === 'POST' && c.path === '/customers');
+    expect(customerCall?.body).toContain('metadata%5Borg_id%5D=org_acme');
+    expect(customerCall?.body).toContain('name=Acme+Corp');
+    expect(customerCall?.body).toContain('email=admin1%40example.com');
+
+    const checkoutCall = fakeStripe.calls.find(c => c.method === 'POST' && c.path === '/checkout/sessions');
+    expect(checkoutCall?.body).toContain('customer=cus_fake_1');
+    expect(checkoutCall?.body).toContain('line_items%5B0%5D%5Bprice%5D=price_pro_eur_10');
+    expect(checkoutCall?.body).toContain('metadata%5Borg_id%5D=org_acme');
+    expect(checkoutCall?.body).toContain('subscription_data%5Bmetadata%5D%5Borg_id%5D=org_acme');
+    expect(checkoutCall?.body).toContain('metadata%5Bvanish_tier%5D=pro');
+    expect(checkoutCall?.body).toContain('subscription_data%5Bmetadata%5D%5Bvanish_tier%5D=pro');
+    expect(checkoutCall?.body).toContain('success_url=https%3A%2F%2Fvanish.sh%2Fbilling%2Fsuccess%3Ftier%3Dpro');
+    expect(checkoutCall?.body).toContain('cancel_url=https%3A%2F%2Fvanish.sh%2Fbilling%2Fcancel');
+
+    expect(orgRow('org_acme')).toMatchObject({ stripe_customer_id: 'cus_fake_1', plan: 'free' });
 
     const events = allEvents();
     expect(events).toEqual([
@@ -100,35 +187,244 @@ describe('billing routes (organization billing)', () => {
         properties: JSON.stringify({ tier: 'free', target_tier: 'pro', checkout_provider: 'stripe' }),
       }),
     ]);
-    expect(events[0].properties).not.toContain('cus_org_acme');
+    expect(events[0].properties).not.toContain('cus_fake_1');
     expect(events[0].properties).not.toContain('price_pro_eur_10');
 
-    // Second checkout reuses the stored org Stripe customer without calling /customers again (GET redirect).
+    // Second admin starting checkout while cs_fake_1 is still open gets the SAME checkout URL
+    // without creating a second Stripe customer or a second checkout session.
     const second = await request(env, '/billing/checkout?org=acme', {
       headers: { Authorization: `Bearer ${OWNER_PERSONAL}` },
     });
     expect(second.status).toBe(302);
-    expect(second.headers.get('Location')).toBe('https://stripe.test/acme-checkout');
-    expect(fetchMock).toHaveBeenCalledTimes(3); // Only one extra /checkout/sessions call
+    expect(second.headers.get('Location')).toBe('https://stripe.test/checkout/cs_fake_1');
+    expect(fakeStripe.calls.filter(c => c.method === 'POST' && c.path === '/customers')).toHaveLength(1);
+    expect(fakeStripe.calls.filter(c => c.method === 'POST' && c.path === '/checkout/sessions')).toHaveLength(1);
+
+    // Once cs_fake_1 expires, a new checkout session IS created reusing the same customer.
+    fakeStripe.sessions[0].expires_at = Math.floor(Date.now() / 1000) - 60;
+    const third = await request(env, '/billing/checkout?org=acme', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OWNER_PERSONAL}` },
+    });
+    expect(third.status).toBe(200);
+    expect(await third.json()).toEqual({ url: 'https://stripe.test/checkout/cs_fake_2' });
+    expect(fakeStripe.calls.filter(c => c.method === 'POST' && c.path === '/customers')).toHaveLength(1);
+    expect(fakeStripe.calls.filter(c => c.method === 'POST' && c.path === '/checkout/sessions')).toHaveLength(2);
+  });
+
+  it.each(['active', 'trialing', 'past_due'])(
+    'refuses checkout with 409 when Stripe already has a %s subscription for the org customer',
+    async (status) => {
+      sqlite.prepare("UPDATE orgs SET stripe_customer_id = 'cus_existing' WHERE id = 'org_acme'").run();
+      fakeStripe.addSubscription({ id: 'sub_in_stripe', status, customer: 'cus_existing' });
+
+      const res = await request(env, '/billing/checkout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ADMIN_ACME}` },
+      });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({
+        manageBilling: true,
+        org: 'acme',
+      });
+      expect(fakeStripe.calls.filter(c => c.method === 'POST' && c.path === '/checkout/sessions')).toHaveLength(0);
+    },
+  );
+
+  it('reproduces the two-admins double-purchase race: keeps sub_1, cancels duplicate sub_2, logs duplicate_subscription_cancelled, and ignores sub_2 cancellation', async () => {
+    sqlite.prepare("UPDATE orgs SET stripe_customer_id = 'cus_acme' WHERE id = 'org_acme'").run();
+    seedCustomDomain('acme.example.com', 'owner1', 'org_acme');
+    fakeStripe.addSubscription({ id: 'sub_1', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addSubscription({ id: 'sub_2', status: 'active', customer: 'cus_acme' });
+
+    // Admin 1's checkout completes first -> org_acme records sub_1.
+    const complete1 = JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+          customer: 'cus_acme',
+          subscription: 'sub_1',
+        },
+      },
+    });
+    expect((await sendSignedWebhook(env, complete1)).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'pro', stripe_subscription_id: 'sub_1' });
+
+    // Admin 2's checkout completes right after with sub_2 -> MUST NOT overwrite sub_1;
+    // cancels sub_2 immediately and logs duplicate_subscription_cancelled with both ids.
+    const complete2 = JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+          customer: 'cus_acme',
+          subscription: 'sub_2',
+        },
+      },
+    });
+    expect((await sendSignedWebhook(env, complete2)).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'pro', stripe_subscription_id: 'sub_1' });
+    expect(fakeStripe.cancelledIds).toEqual(['sub_2']);
+    expect(fakeStripe.subscriptions.get('sub_2')?.status).toBe('canceled');
+
+    const dupEvent = allEvents().find(e => e.name === 'duplicate_subscription_cancelled');
+    expect(dupEvent).toBeDefined();
+    expect(JSON.parse(dupEvent!.properties)).toMatchObject({
+      org_id: 'org_acme',
+      kept_subscription_id: 'sub_1',
+      cancelled_subscription_id: 'sub_2',
+    });
+
+    // Renewal for sub_1 keeps sub_1 and Pro.
+    const renew1 = JSON.stringify({
+      type: 'customer.subscription.updated',
+      data: {
+        object: {
+          id: 'sub_1',
+          status: 'active',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+        },
+      },
+    });
+    expect((await sendSignedWebhook(env, renew1)).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'pro', stripe_subscription_id: 'sub_1' });
+
+    // Unpaid and deleted events for duplicate sub_2 NEVER downgrade org_acme (which holds sub_1).
+    const unpaid2 = JSON.stringify({
+      type: 'customer.subscription.updated',
+      data: {
+        object: {
+          id: 'sub_2',
+          status: 'unpaid',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme' },
+        },
+      },
+    });
+    const deleted2 = JSON.stringify({
+      type: 'customer.subscription.deleted',
+      data: {
+        object: {
+          id: 'sub_2',
+          status: 'canceled',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme' },
+        },
+      },
+    });
+    expect((await sendSignedWebhook(env, unpaid2)).status).toBe(200);
+    expect((await sendSignedWebhook(env, deleted2)).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'pro', stripe_subscription_id: 'sub_1' });
+    expect(domainRow('acme.example.com').grace_expires_at).toBeNull();
+
+    // Also verify duplicate arrival via customer.subscription.created is cancelled the same way.
+    fakeStripe.addSubscription({ id: 'sub_3', status: 'active', customer: 'cus_acme' });
+    const created3 = JSON.stringify({
+      type: 'customer.subscription.created',
+      data: {
+        object: {
+          id: 'sub_3',
+          status: 'active',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+        },
+      },
+    });
+    expect((await sendSignedWebhook(env, created3)).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'pro', stripe_subscription_id: 'sub_1' });
+    expect(fakeStripe.cancelledIds).toEqual(['sub_2', 'sub_3']);
+  });
+
+  it('prevents late or out-of-order active webhooks after cancellation from re-upgrading the org, and never upgrades by customer id alone', async () => {
+    sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_old' WHERE id = 'org_acme'").run();
+    fakeStripe.addSubscription({ id: 'sub_old', status: 'canceled', customer: 'cus_acme' });
+
+    // 1) Subscription deleted arrives first -> org downgrades to free and records sub_old as cancelled.
+    const deletedOld = JSON.stringify({
+      type: 'customer.subscription.deleted',
+      data: {
+        object: {
+          id: 'sub_old',
+          status: 'canceled',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme' },
+        },
+      },
+    });
+    expect((await sendSignedWebhook(env, deletedOld)).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'free', stripe_subscription_id: null });
+    const cancelAudit = allEvents().find(e => e.name === 'subscription_cancelled');
+    expect(cancelAudit).toBeDefined();
+    expect(JSON.parse(cancelAudit!.properties)).toMatchObject({
+      org_id: 'org_acme',
+      subscription_id: 'sub_old',
+    });
+
+    // 2) Late/retried customer.subscription.updated(active) and checkout.session.completed for sub_old MUST be ignored.
+    const lateUpdated = JSON.stringify({
+      type: 'customer.subscription.updated',
+      data: {
+        object: {
+          id: 'sub_old',
+          status: 'active',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+        },
+      },
+    });
+    const lateCheckout = JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+          customer: 'cus_acme',
+          subscription: 'sub_old',
+        },
+      },
+    });
+    expect((await sendSignedWebhook(env, lateUpdated)).status).toBe(200);
+    expect((await sendSignedWebhook(env, lateCheckout)).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'free', stripe_subscription_id: null });
+
+    // 3) Out-of-order: active webhook for sub_already_dead arrives BEFORE deleted webhook,
+    //    but Stripe live GET /v1/subscriptions/sub_already_dead returns status='canceled' -> MUST NOT upgrade.
+    fakeStripe.addSubscription({ id: 'sub_already_dead', status: 'canceled', customer: 'cus_acme' });
+    const outOfOrderActive = JSON.stringify({
+      type: 'customer.subscription.updated',
+      data: {
+        object: {
+          id: 'sub_already_dead',
+          status: 'active',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+        },
+      },
+    });
+    expect((await sendSignedWebhook(env, outOfOrderActive)).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'free', stripe_subscription_id: null });
+
+    // 4) Active event with NO metadata and only customer='cus_acme' (not linked by stripe_subscription_id)
+    //    MUST NOT match org_acme by customer id alone.
+    fakeStripe.addSubscription({ id: 'sub_unlinked', status: 'active', customer: 'cus_acme' });
+    const customerOnlyEvent = JSON.stringify({
+      type: 'customer.subscription.updated',
+      data: {
+        object: {
+          id: 'sub_unlinked',
+          status: 'active',
+          customer: 'cus_acme',
+          metadata: {},
+        },
+      },
+    });
+    expect((await sendSignedWebhook(env, customerOnlyEvent)).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'free', stripe_subscription_id: null });
   });
 
   it('allows admins/owners to open checkout and portal while rejecting members, outsiders, and service keys', async () => {
     sqlite.prepare("UPDATE orgs SET stripe_customer_id = 'cus_acme_existing' WHERE id = 'org_acme'").run();
-    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const target = String(url);
-      const body = String(init?.body || '');
-      if (target.endsWith('/billing_portal/sessions')) {
-        expect(body).toContain('customer=cus_acme_existing');
-        expect(body).toContain('return_url=https%3A%2F%2Fvanish.sh%2Fdashboard%23billing');
-        expect(body).not.toContain('vnsh_');
-        return Response.json({ url: 'https://stripe.test/portal' });
-      }
-      if (target.endsWith('/checkout/sessions')) {
-        return Response.json({ id: 'cs_1', url: 'https://stripe.test/checkout' });
-      }
-      throw new Error(`Unexpected Stripe call: ${target}`);
-    });
-    vi.stubGlobal('fetch', fetchMock);
 
     // Non-admin member cannot open checkout or portal (via active org or explicit org param).
     for (const [path, method, body] of [
@@ -170,50 +466,78 @@ describe('billing routes (organization billing)', () => {
       headers: { Authorization: `Bearer ${SERVICE_ACME}` },
     })).status).toBe(403);
 
-    // Admin can open portal (POST JSON and GET redirect) and checkout.
+    // Admin can open portal (POST JSON and GET redirect) without leaking API keys in URL.
     const adminPortal = await request(env, '/billing/portal', {
       method: 'POST',
       headers: { Authorization: `Bearer ${ADMIN_ACME}` },
     });
     expect(adminPortal.status).toBe(200);
-    expect(await adminPortal.json()).toEqual({ url: 'https://stripe.test/portal' });
+    expect(await adminPortal.json()).toEqual({ url: 'https://stripe.test/portal/cus_acme_existing' });
+    const portalCall = fakeStripe.calls.find(c => c.method === 'POST' && c.path === '/billing_portal/sessions');
+    expect(portalCall?.body).toContain('customer=cus_acme_existing');
+    expect(portalCall?.body).toContain('return_url=https%3A%2F%2Fvanish.sh%2Fdashboard%23billing');
+    expect(portalCall?.body).not.toContain('vnsh_');
 
     const adminPortalGet = await request(env, '/billing/portal?org=acme', {
       headers: { Authorization: `Bearer ${OWNER_PERSONAL}` },
     });
     expect(adminPortalGet.status).toBe(302);
-    expect(adminPortalGet.headers.get('Location')).toBe('https://stripe.test/portal');
+    expect(adminPortalGet.headers.get('Location')).toBe('https://stripe.test/portal/cus_acme_existing');
 
     // /me reflects has_billing_account per org + role.
     const adminMe = await (await request(env, '/me', { headers: { Authorization: `Bearer ${ADMIN_ACME}` } })).json() as {
-      billing: { has_billing_account: boolean };
+      billing: { has_billing_account: boolean; can_manage: boolean; org: string };
     };
     const memberMe = await (await request(env, '/me', { headers: { Authorization: `Bearer ${MEMBER_ACME}` } })).json() as {
-      billing: { has_billing_account: boolean };
+      billing: { has_billing_account: boolean; can_manage: boolean; org: string };
     };
-    expect(adminMe.billing.has_billing_account).toBe(true);
-    expect(memberMe.billing.has_billing_account).toBe(false);
+    expect(adminMe.billing).toMatchObject({ has_billing_account: true, can_manage: true, org: 'acme' });
+    expect(memberMe.billing).toMatchObject({ has_billing_account: false, can_manage: false, org: 'acme' });
+  });
+
+  it('reports per-org billing in /me and lets a personal Pro subscriber open /billing/portal?org=personal while session is on a team org', async () => {
+    sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_personal_pro', stripe_subscription_id = 'sub_p' WHERE id = 'porg_owner1'").run();
+    sqlite.prepare("UPDATE users SET current_org_id = 'org_acme' WHERE id = 'owner1'").run();
+
+    // Dashboard session is on free team org (acme), while personal org is Pro with a Stripe customer.
+    const me = await (await request(env, '/me', {
+      headers: { Authorization: `Bearer ${OWNER_WEB}` },
+    })).json() as {
+      tier: Tier;
+      billing: {
+        has_billing_account: boolean;
+        can_manage: boolean;
+        org: string;
+        orgs: Array<{ slug: string; personal: boolean; plan: OrgPlan; can_manage: boolean; has_billing_account: boolean; current: boolean }>;
+      };
+    };
+
+    expect(me.tier).toBe('free');
+    expect(me.billing.has_billing_account).toBe(false);
+    expect(me.billing.org).toBe('acme');
+    expect(me.billing.orgs).toEqual([
+      { slug: '~owner1', personal: true, plan: 'pro', can_manage: true, has_billing_account: true, current: false },
+      { slug: 'acme', personal: false, plan: 'free', can_manage: true, has_billing_account: false, current: true },
+    ]);
+
+    // Portal with ?org=personal reaches the personal Stripe customer even while the session is on acme.
+    const portalPost = await request(env, '/billing/portal?org=personal', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OWNER_WEB}` },
+    });
+    expect(portalPost.status).toBe(200);
+    expect(await portalPost.json()).toEqual({ url: 'https://stripe.test/portal/cus_personal_pro' });
+
+    const portalGet = await request(env, '/billing/portal?org=personal', {
+      headers: { Authorization: `Bearer ${OWNER_WEB}` },
+    });
+    expect(portalGet.status).toBe(302);
+    expect(portalGet.headers.get('Location')).toBe('https://stripe.test/portal/cus_personal_pro');
   });
 
   it('checks the target org plan (not active org) so a free user on a Pro team org can upgrade their personal org', async () => {
-    // Switch owner1's web session onto a Pro team org while their personal org is still Free.
     sqlite.prepare("UPDATE orgs SET plan = 'pro' WHERE id = 'org_acme'").run();
     sqlite.prepare("UPDATE users SET current_org_id = 'org_acme' WHERE id = 'owner1'").run();
-
-    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const target = String(url);
-      const body = String(init?.body || '');
-      if (target.endsWith('/customers')) {
-        expect(body).toContain('metadata%5Borg_id%5D=porg_owner1');
-        return Response.json({ id: 'cus_porg_owner1' });
-      }
-      if (target.endsWith('/checkout/sessions')) {
-        expect(body).toContain('metadata%5Borg_id%5D=porg_owner1');
-        return Response.json({ id: 'cs_personal', url: 'https://stripe.test/personal-checkout' });
-      }
-      throw new Error(`Unexpected Stripe call: ${target}`);
-    });
-    vi.stubGlobal('fetch', fetchMock);
 
     // Checkout targeting the active Pro team org is rejected as already on Pro.
     const activePro = await request(env, '/billing/checkout', {
@@ -223,22 +547,21 @@ describe('billing routes (organization billing)', () => {
     expect(activePro.status).toBe(400);
     expect(await activePro.json()).toMatchObject({ error: 'Already on Pro tier', tier: 'pro', org: 'acme' });
 
-    // Checkout explicitly targeting personal succeeds even while the session is on Pro team org!
+    // Checkout explicitly targeting personal succeeds even while the session is on Pro team org.
     const personalCheckout = await request(env, '/billing/checkout', {
       method: 'POST',
       headers: { Authorization: `Bearer ${OWNER_WEB}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ org: 'personal' }),
     });
     expect(personalCheckout.status).toBe(200);
-    expect(await personalCheckout.json()).toEqual({ url: 'https://stripe.test/personal-checkout' });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(await personalCheckout.json()).toEqual({ url: 'https://stripe.test/checkout/cs_fake_1' });
+    const customerCall = fakeStripe.calls.find(c => c.method === 'POST' && c.path === '/customers');
+    expect(customerCall?.body).toContain('metadata%5Borg_id%5D=porg_owner1');
   });
 
   it('refuses checkout for unlimited orgs (by plan column or UNLIMITED_ORG_SLUGS) without calling Stripe', async () => {
     seedOrg('org_tvc', 'tvc', 'The Vibe Company', 'free', [['owner1', 'owner']]);
     seedOrg('org_vip', 'vip', 'VIP Org', 'unlimited', [['owner1', 'owner']]);
-    const fetchMock = vi.fn();
-    vi.stubGlobal('fetch', fetchMock);
 
     for (const slug of ['tvc', 'vip']) {
       const res = await request(env, `/billing/checkout?org=${slug}`, {
@@ -251,11 +574,12 @@ describe('billing routes (organization billing)', () => {
         error: expect.stringMatching(/unlimited/i),
       });
     }
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fakeStripe.calls).toHaveLength(0);
   });
 
   it('activates an org subscription via signed webhook, upgrades every member to Pro, and handles duplicate delivery idempotently', async () => {
-    // Before upgrade, every member resolves to free.
+    fakeStripe.addSubscription({ id: 'sub_acme_1', status: 'active', customer: 'cus_acme_1' });
+
     for (const key of [OWNER_ACME, ADMIN_ACME, MEMBER_ACME, SERVICE_ACME]) {
       const me = await (await request(env, '/me', { headers: { Authorization: `Bearer ${key}` } })).json() as {
         tier: Tier;
@@ -285,7 +609,6 @@ describe('billing routes (organization billing)', () => {
       stripe_subscription_id: 'sub_acme_1',
     });
 
-    // Every member (owner, admin, member, service key) now resolves to Pro with Pro limits.
     for (const key of [OWNER_ACME, ADMIN_ACME, MEMBER_ACME, SERVICE_ACME]) {
       const me = await (await request(env, '/me', { headers: { Authorization: `Bearer ${key}` } })).json() as {
         tier: Tier;
@@ -299,13 +622,11 @@ describe('billing routes (organization billing)', () => {
       });
     }
 
-    // Personal orgs stay free.
     const ownerPersonalMe = await (await request(env, '/me', {
       headers: { Authorization: `Bearer ${OWNER_PERSONAL}` },
     })).json() as { tier: Tier };
     expect(ownerPersonalMe.tier).toBe('free');
 
-    // Exactly one upgrade_completed event without leaking Stripe IDs.
     const events = allEvents();
     expect(events).toEqual([
       expect.objectContaining({
@@ -339,6 +660,9 @@ describe('billing routes (organization billing)', () => {
   });
 
   it('supports legacy user-metadata webhooks by resolving that user personal org', async () => {
+    fakeStripe.addSubscription({ id: 'sub_legacy_1', status: 'active', customer: 'cus_legacy_1' });
+    fakeStripe.addSubscription({ id: 'sub_legacy_admin', status: 'active', customer: 'cus_legacy_admin' });
+
     const checkoutBody = JSON.stringify({
       type: 'checkout.session.completed',
       data: {
@@ -362,7 +686,6 @@ describe('billing routes (organization billing)', () => {
     expect(me.tier).toBe('pro');
     expect(me.billing.has_billing_account).toBe(true);
 
-    // Also accepts plain `user_id` metadata on subscription.created.
     const subCreated = JSON.stringify({
       type: 'customer.subscription.created',
       data: {
@@ -383,11 +706,11 @@ describe('billing routes (organization billing)', () => {
   });
 
   it('downgrades an org on cancellation, applies domain grace per org, and resumes on reactivation', async () => {
-    // Set org_acme and porg_owner1 both on Pro, each with an active custom domain.
     sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_acme' WHERE id = 'org_acme'").run();
     sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_own', stripe_subscription_id = 'sub_own' WHERE id = 'porg_owner1'").run();
     seedCustomDomain('acme.example.com', 'owner1', 'org_acme');
     seedCustomDomain('personal.example.com', 'owner1', 'porg_owner1');
+    fakeStripe.addSubscription({ id: 'sub_acme', status: 'active', customer: 'cus_acme' });
 
     // Recoverable unpaid status downgrades org_acme, keeps subscription link, sets grace on org_acme only.
     const unpaidBody = JSON.stringify({
@@ -407,12 +730,9 @@ describe('billing routes (organization billing)', () => {
       stripe_customer_id: 'cus_acme',
       stripe_subscription_id: 'sub_acme',
     });
-    const acmeDomainAfterUnpaid = domainRow('acme.example.com');
-    expect(acmeDomainAfterUnpaid.grace_expires_at).not.toBeNull();
-    // Personal org domain is untouched!
+    expect(domainRow('acme.example.com').grace_expires_at).not.toBeNull();
     expect(domainRow('personal.example.com').grace_expires_at).toBeNull();
 
-    // Every member of org_acme now resolves to free.
     for (const key of [OWNER_ACME, ADMIN_ACME, MEMBER_ACME]) {
       const me = await (await request(env, '/me', { headers: { Authorization: `Bearer ${key}` } })).json() as { tier: Tier };
       expect(me.tier).toBe('free');
@@ -435,6 +755,7 @@ describe('billing routes (organization billing)', () => {
     expect(domainRow('acme.example.com').grace_expires_at).toBeNull();
 
     // Full cancellation clears stripe_subscription_id, downgrades to free, and applies domain grace.
+    fakeStripe.subscriptions.get('sub_acme')!.status = 'canceled';
     const deletedBody = JSON.stringify({
       type: 'customer.subscription.deleted',
       data: {
@@ -541,6 +862,7 @@ describe('billing routes (organization billing)', () => {
     expect(domainRow('tvc.example.com').grace_expires_at).toBeNull();
     expect(domainRow('vip.example.com').grace_expires_at).toBeNull();
     expect(allEvents()).toHaveLength(0);
+    expect(fakeStripe.calls).toHaveLength(0);
   });
 
   it('rejects missing or invalid webhook signatures and unconfigured webhook secret', async () => {

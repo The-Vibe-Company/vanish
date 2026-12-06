@@ -101,4 +101,34 @@ describe('StripeClient.createCustomer', () => {
     expect(customer).toEqual({ id: 'cus_created_123' });
     expect(fetchMock).toHaveBeenCalledOnce();
   });
+
+  it('lists customer subscriptions, open checkout sessions, and cancels subscriptions', async () => {
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target === 'https://api.stripe.com/v1/subscriptions?customer=cus_1&status=all&limit=10') {
+        expect(init?.method).toBe('GET');
+        return Response.json({ data: [{ id: 'sub_1', status: 'active', customer: 'cus_1' }] });
+      }
+      if (target === 'https://api.stripe.com/v1/checkout/sessions?customer=cus_1&status=open&limit=10') {
+        expect(init?.method).toBe('GET');
+        return Response.json({ data: [{ id: 'cs_1', url: 'https://stripe.test/cs_1', status: 'open', expires_at: 9999999999 }] });
+      }
+      if (target === 'https://api.stripe.com/v1/subscriptions/sub_dup') {
+        expect(init?.method).toBe('DELETE');
+        return Response.json({ id: 'sub_dup', status: 'canceled' });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new StripeClient('sk_test_fake');
+    expect(await client.listCustomerSubscriptions('cus_1')).toEqual([
+      { id: 'sub_1', status: 'active', customer: 'cus_1' },
+    ]);
+    expect(await client.listOpenCheckoutSessions('cus_1')).toEqual([
+      { id: 'cs_1', url: 'https://stripe.test/cs_1', status: 'open', expires_at: 9999999999 },
+    ]);
+    expect(await client.cancelSubscription('sub_dup')).toEqual({ id: 'sub_dup', status: 'canceled' });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 });

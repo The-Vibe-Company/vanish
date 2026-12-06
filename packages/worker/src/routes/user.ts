@@ -2,8 +2,8 @@ import { Hono } from 'hono';
 import type { Env, Upload } from '../types.js';
 import { TIER_LIMITS } from '../types.js';
 import { getOrgVersionsBytes } from '../lib/site-versions.js';
-import { canManageOrg, orgToJson, requestOrgId } from '../lib/orgs.js';
-import { listMemberOrgsJson } from './orgs.js';
+import { orgToJson, requestOrgId } from '../lib/orgs.js';
+import { listMemberOrgsWithBilling } from './orgs.js';
 
 const user = new Hono<{ Bindings: Env }>();
 
@@ -76,12 +76,10 @@ user.get('/me', async (c) => {
 
   // Service keys act for the org, not for the person who created them.
   const isServiceKey = c.get('apiKeyKind') === 'service';
-  const orgBilling = !isServiceKey && canManageOrg(org.role)
-    ? await c.env.DB.prepare('SELECT stripe_customer_id FROM orgs WHERE id = ?')
-      .bind(org.id)
-      .first<{ stripe_customer_id: string | null }>()
-    : null;
-  const hasBillingAccount = !isServiceKey && canManageOrg(org.role) && Boolean(orgBilling?.stripe_customer_id);
+  const memberOrgs = isServiceKey
+    ? { orgs: [], billingOrgs: [] }
+    : await listMemberOrgsWithBilling(c.env, currentUser.id, org.id);
+  const activeBilling = memberOrgs.billingOrgs.find(item => item.current) ?? null;
   return c.json({
     id: isServiceKey ? null : currentUser.id,
     username: isServiceKey ? null : currentUser.github_username,
@@ -89,10 +87,13 @@ user.get('/me', async (c) => {
     tier: c.get('tier'),
     created_at: isServiceKey ? null : currentUser.created_at,
     org: orgToJson(org),
-    orgs: isServiceKey ? [] : await listMemberOrgsJson(c.env, currentUser.id, org.id),
+    orgs: memberOrgs.orgs,
     key_kind: isServiceKey ? 'service' : 'personal',
     billing: {
-      has_billing_account: hasBillingAccount,
+      has_billing_account: activeBilling?.has_billing_account ?? false,
+      can_manage: activeBilling?.can_manage ?? false,
+      org: org.slug,
+      orgs: memberOrgs.billingOrgs,
     },
     stats: {
       total_uploads: uploadStats?.total_uploads || 0,

@@ -483,6 +483,23 @@ export async function listMemberOrgsJson(env: Env, userId: string, currentOrgId:
   return rows.map(org => ({ ...memberOrgJson(env, org), current: org.id === currentOrgId }));
 }
 
+export async function listMemberOrgsWithBilling(env: Env, userId: string, currentOrgId: string | null) {
+  const rows = await listMemberOrgs(env, userId);
+  const orgs = rows.map(org => ({ ...memberOrgJson(env, org), current: org.id === currentOrgId }));
+  const billingOrgs = rows.map(org => {
+    const canManage = canManageOrg(org.role);
+    return {
+      slug: org.slug,
+      personal: org.personal === 1,
+      plan: effectiveOrgPlan(env, org),
+      can_manage: canManage,
+      has_billing_account: canManage && org.stripe_customer_id !== null,
+      current: org.id === currentOrgId,
+    };
+  });
+  return { orgs, billingOrgs };
+}
+
 async function listMembers(env: Env, orgId: string): Promise<MemberRow[]> {
   const result = await env.DB.prepare(`
     SELECT m.user_id, u.github_username, u.email, m.role, m.created_at
