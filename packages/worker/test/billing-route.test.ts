@@ -15,18 +15,57 @@ const SERVICE_ACME = 'vnsh_service_acme';
 
 type FakeStripeSub = { id: string; status: string; customer: string };
 type FakeStripeSession = { id: string; url: string; status: string; expires_at: number; customer: string };
+type FakeStripeInvoice = {
+  id: string;
+  subscription: string;
+  status: string;
+  amount_paid: number;
+  currency: string;
+  payment_intent?: string | null;
+  charge?: string | null;
+};
+type FakeStripeRefund = {
+  id: string;
+  amount: number;
+  currency: string;
+  status: string;
+  payment_intent: string | null;
+  charge: string | null;
+  reason: string | null;
+  idempotencyKey: string | null;
+};
+type CapturedEmail = {
+  from: string;
+  to: string[];
+  subject: string;
+  text: string;
+  idempotencyKey: string | null;
+};
 
 class FakeStripe {
   customers = new Map<string, { id: string; body: string }>();
   subscriptions = new Map<string, FakeStripeSub>();
+  invoices: FakeStripeInvoice[] = [];
+  refunds: FakeStripeRefund[] = [];
+  refundsByIdempotencyKey = new Map<string, FakeStripeRefund>();
   sessions: FakeStripeSession[] = [];
+  emails: CapturedEmail[] = [];
   cancelledIds: string[] = [];
-  calls: Array<{ method: string; path: string; body: string }> = [];
+  calls: Array<{ method: string; path: string; body: string; headers: Record<string, string> }> = [];
+  failCancelAfterMutate = new Set<string>();
+  failNextRefundCount = 0;
+  failSubscriptionGetStatus = new Map<string, number>();
+  failResend = false;
   private nextCustomer = 1;
   private nextSession = 1;
+  private nextRefund = 1;
 
   addSubscription(sub: FakeStripeSub) {
     this.subscriptions.set(sub.id, { ...sub });
+  }
+
+  addInvoice(invoice: FakeStripeInvoice) {
+    this.invoices.push({ ...invoice });
   }
 
   addSession(session: FakeStripeSession) {
@@ -37,9 +76,39 @@ class FakeStripe {
     const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const parsed = new URL(String(url));
       const method = (init?.method || 'GET').toUpperCase();
+      const rawHeaders = init?.headers;
+      const headers: Record<string, string> = {};
+      if (rawHeaders instanceof Headers) {
+        rawHeaders.forEach((v, k) => { headers[k] = v; });
+      } else if (Array.isArray(rawHeaders)) {
+        for (const [k, v] of rawHeaders) { headers[k] = v; }
+      } else if (rawHeaders) {
+        Object.assign(headers, rawHeaders);
+      }
+
+      if (parsed.hostname === 'api.resend.com' && method === 'POST' && parsed.pathname === '/emails') {
+        if (this.failResend) {
+          return Response.json({ message: 'Resend outage' }, { status: 503 });
+        }
+        const payload = JSON.parse(String(init?.body || '{}')) as {
+          from: string;
+          to: string[];
+          subject: string;
+          text: string;
+        };
+        this.emails.push({
+          from: payload.from,
+          to: payload.to,
+          subject: payload.subject,
+          text: payload.text,
+          idempotencyKey: headers['Idempotency-Key'] ?? null,
+        });
+        return Response.json({ id: `em_fake_${this.emails.length}` });
+      }
+
       const path = parsed.pathname.replace(/^\/v1/, '') + parsed.search;
       const body = String(init?.body || '');
-      this.calls.push({ method, path, body });
+      this.calls.push({ method, path, body, headers });
 
       if (method === 'POST' && parsed.pathname === '/v1/customers') {
         const id = `cus_fake_${this.nextCustomer++}`;
@@ -77,8 +146,17 @@ class FakeStripe {
 
       if (method === 'GET' && parsed.pathname === '/v1/subscriptions') {
         const customer = parsed.searchParams.get('customer') || '';
-        const data = Array.from(this.subscriptions.values()).filter(s => !customer || s.customer === customer);
-        return Response.json({ data });
+        const limit = Number(parsed.searchParams.get('limit') || '10');
+        const startingAfter = parsed.searchParams.get('starting_after') || '';
+        const matching = Array.from(this.subscriptions.values()).filter(s => !customer || s.customer === customer);
+        let startIndex = 0;
+        if (startingAfter) {
+          const found = matching.findIndex(s => s.id === startingAfter);
+          startIndex = found >= 0 ? found + 1 : matching.length;
+        }
+        const page = matching.slice(startIndex, startIndex + limit);
+        const has_more = startIndex + limit < matching.length;
+        return Response.json({ data: page, has_more });
       }
 
       const subMatch = parsed.pathname.match(/^\/v1\/subscriptions\/([^/]+)$/);
@@ -86,8 +164,15 @@ class FakeStripe {
         const id = decodeURIComponent(subMatch[1]);
         const sub = this.subscriptions.get(id);
         if (method === 'GET') {
+          const forcedStatus = this.failSubscriptionGetStatus.get(id);
+          if (forcedStatus) {
+            return Response.json({ error: { message: `Forced Stripe error ${forcedStatus}` } }, { status: forcedStatus });
+          }
           if (!sub) {
-            return Response.json({ error: { message: `No such subscription: ${id}` } }, { status: 404 });
+            return Response.json(
+              { error: { message: `No such subscription: ${id}`, code: 'resource_missing' } },
+              { status: 404 },
+            );
           }
           return Response.json(sub);
         }
@@ -96,8 +181,53 @@ class FakeStripe {
           if (sub) {
             sub.status = 'canceled';
           }
+          if (this.failCancelAfterMutate.has(id)) {
+            this.failCancelAfterMutate.delete(id);
+            return Response.json({ error: { message: 'Simulated response drop after cancel' } }, { status: 500 });
+          }
           return Response.json({ id, status: 'canceled' });
         }
+      }
+
+      if (method === 'GET' && parsed.pathname === '/v1/invoices') {
+        const subscription = parsed.searchParams.get('subscription') || '';
+        const status = parsed.searchParams.get('status') || '';
+        const data = this.invoices.filter(
+          inv => (!subscription || inv.subscription === subscription) && (!status || inv.status === status),
+        );
+        return Response.json({ data });
+      }
+
+      if (method === 'POST' && parsed.pathname === '/v1/refunds') {
+        if (this.failNextRefundCount > 0) {
+          this.failNextRefundCount--;
+          return Response.json({ error: { message: 'Temporary refund error' } }, { status: 500 });
+        }
+        const idempotencyKey = headers['Idempotency-Key'] ?? null;
+        if (idempotencyKey && this.refundsByIdempotencyKey.has(idempotencyKey)) {
+          return Response.json(this.refundsByIdempotencyKey.get(idempotencyKey));
+        }
+        const params = new URLSearchParams(body);
+        const paymentIntent = params.get('payment_intent');
+        const charge = params.get('charge');
+        const matchedInvoice = this.invoices.find(
+          inv => (paymentIntent && inv.payment_intent === paymentIntent) || (charge && inv.charge === charge),
+        );
+        const refund: FakeStripeRefund = {
+          id: `re_fake_${this.nextRefund++}`,
+          amount: matchedInvoice?.amount_paid ?? 1000,
+          currency: matchedInvoice?.currency ?? 'eur',
+          status: 'succeeded',
+          payment_intent: paymentIntent,
+          charge,
+          reason: params.get('reason'),
+          idempotencyKey,
+        };
+        this.refunds.push(refund);
+        if (idempotencyKey) {
+          this.refundsByIdempotencyKey.set(idempotencyKey, refund);
+        }
+        return Response.json(refund);
       }
 
       throw new Error(`Unexpected Stripe API call: ${method} ${url}`);
@@ -883,6 +1013,487 @@ describe('billing routes (organization billing)', () => {
       body,
     });
     expect(noSecret.status).toBe(503);
+  });
+
+  // --- Hardening findings 1–5 ----------------------------------------------
+
+  it('refunds a duplicate subscription paid invoice in full with idempotency key, logs both audit events, and sends one plain-text alert email to owners/admins + OPS_ALERT_EMAIL', async () => {
+    const alertEnv: Env = {
+      ...env,
+      RESEND_API_KEY: 're_test_key',
+      ACCESS_EMAIL_FROM: 'Vanish <access@vanish.sh>',
+      OPS_ALERT_EMAIL: 'ops@vanish.sh',
+    };
+    sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_1' WHERE id = 'org_acme'").run();
+    fakeStripe.addSubscription({ id: 'sub_1', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addSubscription({ id: 'sub_2', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addInvoice({
+      id: 'in_dup_2',
+      subscription: 'sub_2',
+      status: 'paid',
+      amount_paid: 1000,
+      currency: 'eur',
+      payment_intent: 'pi_dup_2',
+      charge: 'ch_dup_2',
+    });
+
+    const dupCheckout = JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+          customer: 'cus_acme',
+          subscription: 'sub_2',
+        },
+      },
+    });
+    const res = await sendSignedWebhook(alertEnv, dupCheckout);
+    expect(res.status).toBe(200);
+
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'pro', stripe_subscription_id: 'sub_1' });
+    expect(fakeStripe.cancelledIds).toEqual(['sub_2']);
+    expect(fakeStripe.refunds).toEqual([
+      expect.objectContaining({
+        id: 're_fake_1',
+        amount: 1000,
+        currency: 'eur',
+        payment_intent: 'pi_dup_2',
+        reason: 'duplicate',
+        idempotencyKey: 'refund:sub_2',
+      }),
+    ]);
+
+    const cancelEvent = allEvents().find(e => e.name === 'duplicate_subscription_cancelled');
+    expect(cancelEvent).toBeDefined();
+    expect(JSON.parse(cancelEvent!.properties)).toMatchObject({
+      org_id: 'org_acme',
+      kept_subscription_id: 'sub_1',
+      cancelled_subscription_id: 'sub_2',
+      amount: 1000,
+      currency: 'eur',
+    });
+
+    const refundEvent = allEvents().find(e => e.name === 'duplicate_subscription_refunded');
+    expect(refundEvent).toBeDefined();
+    expect(JSON.parse(refundEvent!.properties)).toMatchObject({
+      org_id: 'org_acme',
+      kept_subscription_id: 'sub_1',
+      cancelled_subscription_id: 'sub_2',
+      invoice_id: 'in_dup_2',
+      refund_id: 're_fake_1',
+      amount: 1000,
+      currency: 'eur',
+    });
+
+    // Exactly one plain-text email sent to owners/admins + OPS_ALERT_EMAIL (never regular members).
+    expect(fakeStripe.emails).toHaveLength(1);
+    expect(fakeStripe.emails[0]).toMatchObject({
+      from: 'Vanish <access@vanish.sh>',
+      to: ['admin1@example.com', 'owner1@example.com', 'ops@vanish.sh'],
+      idempotencyKey: 'duplicate-sub-alert:org_acme:sub_2',
+    });
+    expect(fakeStripe.emails[0].to).not.toContain('member1@example.com');
+    expect(fakeStripe.emails[0].subject).toMatch(/cancelled and refunded/i);
+    expect(fakeStripe.emails[0].text).toContain('charged twice');
+    expect(fakeStripe.emails[0].text).toContain('10.00 EUR');
+    expect(fakeStripe.emails[0].text).toContain('sub_1');
+    expect(fakeStripe.emails[0].text).toContain('sub_2');
+    expect(fakeStripe.emails[0].text).toContain('re_fake_1');
+
+    // Duplicate delivery after completion is a no-op (no second refund or email).
+    expect((await sendSignedWebhook(alertEnv, dupCheckout)).status).toBe(200);
+    expect(fakeStripe.refunds).toHaveLength(1);
+    expect(fakeStripe.emails).toHaveLength(1);
+  });
+
+  it('refunds charge-only paid invoices and handles unset OPS_ALERT_EMAIL or Resend outages without crashing', async () => {
+    const noOpsEnv: Env = {
+      ...env,
+      RESEND_API_KEY: 're_test_key',
+      ACCESS_EMAIL_FROM: 'Vanish <access@vanish.sh>',
+      OPS_ALERT_EMAIL: undefined,
+    };
+    sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_1' WHERE id = 'org_acme'").run();
+    fakeStripe.addSubscription({ id: 'sub_1', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addSubscription({ id: 'sub_charge_only', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addInvoice({
+      id: 'in_charge_only',
+      subscription: 'sub_charge_only',
+      status: 'paid',
+      amount_paid: 1000,
+      currency: 'eur',
+      payment_intent: null,
+      charge: 'ch_only_1',
+    });
+
+    const res = await sendSignedWebhook(noOpsEnv, JSON.stringify({
+      type: 'customer.subscription.created',
+      data: {
+        object: {
+          id: 'sub_charge_only',
+          status: 'active',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+        },
+      },
+    }));
+    expect(res.status).toBe(200);
+    expect(fakeStripe.refunds).toEqual([
+      expect.objectContaining({
+        charge: 'ch_only_1',
+        payment_intent: null,
+        idempotencyKey: 'refund:sub_charge_only',
+      }),
+    ]);
+    expect(fakeStripe.emails).toHaveLength(1);
+    expect(fakeStripe.emails[0].to).toEqual(['admin1@example.com', 'owner1@example.com']);
+
+    // Resend outage does not fail the webhook after cancel + refund succeed.
+    fakeStripe.failResend = true;
+    fakeStripe.addSubscription({ id: 'sub_resend_down', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addInvoice({
+      id: 'in_resend_down',
+      subscription: 'sub_resend_down',
+      status: 'paid',
+      amount_paid: 1000,
+      currency: 'eur',
+      payment_intent: 'pi_resend_down',
+    });
+    const res2 = await sendSignedWebhook(noOpsEnv, JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+          customer: 'cus_acme',
+          subscription: 'sub_resend_down',
+        },
+      },
+    }));
+    expect(res2.status).toBe(200);
+    expect(fakeStripe.refunds).toHaveLength(2);
+    expect(allEvents().some(e => e.id === 'dup_refund:org_acme:sub_resend_down')).toBe(true);
+  });
+
+  it('completes duplicate cancel logging, idempotent refund, and alerting on retry when cancel succeeded in Stripe before response failed (even if deleted webhook interleaved)', async () => {
+    const alertEnv: Env = {
+      ...env,
+      RESEND_API_KEY: 're_test_key',
+      ACCESS_EMAIL_FROM: 'Vanish <access@vanish.sh>',
+      OPS_ALERT_EMAIL: 'ops@vanish.sh',
+    };
+    sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_1' WHERE id = 'org_acme'").run();
+    fakeStripe.addSubscription({ id: 'sub_1', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addSubscription({ id: 'sub_retry_cancel', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addInvoice({
+      id: 'in_retry_cancel',
+      subscription: 'sub_retry_cancel',
+      status: 'paid',
+      amount_paid: 1000,
+      currency: 'eur',
+      payment_intent: 'pi_retry_cancel',
+    });
+    // Stripe executes the cancel (setting status='canceled') then drops the response (500).
+    fakeStripe.failCancelAfterMutate.add('sub_retry_cancel');
+
+    const dupWebhook = JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+          customer: 'cus_acme',
+          subscription: 'sub_retry_cancel',
+        },
+      },
+    });
+
+    // Attempt 1 fails with 500 after Stripe already cancelled sub_retry_cancel.
+    const attempt1 = await sendSignedWebhook(alertEnv, dupWebhook);
+    expect(attempt1.status).toBe(500);
+    expect(fakeStripe.subscriptions.get('sub_retry_cancel')?.status).toBe('canceled');
+    expect(fakeStripe.refunds).toHaveLength(0);
+    expect(allEvents().filter(e => e.name === 'duplicate_subscription_cancelled')).toHaveLength(0);
+
+    // Even if Stripe delivers customer.subscription.deleted before the retry arrives,
+    // org_acme keeps sub_1 and the pending cleanup survives for the retry.
+    const interleavedDeleted = await sendSignedWebhook(alertEnv, JSON.stringify({
+      type: 'customer.subscription.deleted',
+      data: {
+        object: {
+          id: 'sub_retry_cancel',
+          status: 'canceled',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme' },
+        },
+      },
+    }));
+    expect(interleavedDeleted.status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'pro', stripe_subscription_id: 'sub_1' });
+
+    // Attempt 2 (Stripe retry): MUST log duplicate_subscription_cancelled, refund idempotently,
+    // log duplicate_subscription_refunded, and send the alert email without calling DELETE again.
+    const attempt2 = await sendSignedWebhook(alertEnv, dupWebhook);
+    expect(attempt2.status).toBe(200);
+    expect(fakeStripe.cancelledIds).toEqual(['sub_retry_cancel']);
+    expect(fakeStripe.refunds).toEqual([
+      expect.objectContaining({
+        payment_intent: 'pi_retry_cancel',
+        amount: 1000,
+        idempotencyKey: 'refund:sub_retry_cancel',
+      }),
+    ]);
+    expect(allEvents().find(e => e.id === 'dup_cancel:org_acme:sub_retry_cancel')).toBeDefined();
+    expect(allEvents().find(e => e.id === 'dup_refund:org_acme:sub_retry_cancel')).toBeDefined();
+    expect(fakeStripe.emails).toHaveLength(1);
+
+    // Attempt 3: clean no-op.
+    expect((await sendSignedWebhook(alertEnv, dupWebhook)).status).toBe(200);
+    expect(fakeStripe.refunds).toHaveLength(1);
+    expect(fakeStripe.emails).toHaveLength(1);
+  });
+
+  it('retries refund idempotently when refund fails on first attempt, and also recovers when duplicate is already canceled in Stripe without a prior pending record', async () => {
+    const alertEnv: Env = {
+      ...env,
+      RESEND_API_KEY: 're_test_key',
+      ACCESS_EMAIL_FROM: 'Vanish <access@vanish.sh>',
+    };
+    sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_1' WHERE id = 'org_acme'").run();
+    fakeStripe.addSubscription({ id: 'sub_1', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addSubscription({ id: 'sub_refund_retry', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addInvoice({
+      id: 'in_refund_retry',
+      subscription: 'sub_refund_retry',
+      status: 'paid',
+      amount_paid: 1000,
+      currency: 'eur',
+      payment_intent: 'pi_refund_retry',
+    });
+    fakeStripe.failNextRefundCount = 1;
+
+    const retryBody = JSON.stringify({
+      type: 'customer.subscription.created',
+      data: {
+        object: {
+          id: 'sub_refund_retry',
+          status: 'active',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+        },
+      },
+    });
+    expect((await sendSignedWebhook(alertEnv, retryBody)).status).toBe(500);
+    expect(fakeStripe.refunds).toHaveLength(0);
+    expect(allEvents().find(e => e.id === 'dup_cancel:org_acme:sub_refund_retry')).toBeDefined();
+
+    // Retry completes refund and alert.
+    expect((await sendSignedWebhook(alertEnv, retryBody)).status).toBe(200);
+    expect(fakeStripe.refunds).toEqual([
+      expect.objectContaining({
+        payment_intent: 'pi_refund_retry',
+        idempotencyKey: 'refund:sub_refund_retry',
+      }),
+    ]);
+    expect(allEvents().find(e => e.id === 'dup_refund:org_acme:sub_refund_retry')).toBeDefined();
+    expect(fakeStripe.emails).toHaveLength(1);
+
+    // Direct post-cancel retry state (sub_precanceled is already canceled in Stripe with no pending D1 row).
+    fakeStripe.addSubscription({ id: 'sub_precanceled', status: 'canceled', customer: 'cus_acme' });
+    fakeStripe.addInvoice({
+      id: 'in_precanceled',
+      subscription: 'sub_precanceled',
+      status: 'paid',
+      amount_paid: 1000,
+      currency: 'eur',
+      payment_intent: 'pi_precanceled',
+    });
+    const precanceledBody = JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+          customer: 'cus_acme',
+          subscription: 'sub_precanceled',
+        },
+      },
+    });
+    expect((await sendSignedWebhook(alertEnv, precanceledBody)).status).toBe(200);
+    expect(fakeStripe.refunds).toHaveLength(2);
+    expect(fakeStripe.refunds[1]).toMatchObject({
+      payment_intent: 'pi_precanceled',
+      idempotencyKey: 'refund:sub_precanceled',
+    });
+    expect(allEvents().find(e => e.id === 'dup_cancel:org_acme:sub_precanceled')).toBeDefined();
+    expect(allEvents().find(e => e.id === 'dup_refund:org_acme:sub_precanceled')).toBeDefined();
+    expect(fakeStripe.emails).toHaveLength(2);
+  });
+
+  it('keeps a past_due stored subscription when a raced duplicate arrives, cancels and refunds the duplicate, and restores Pro when the overdue invoice is paid', async () => {
+    const alertEnv: Env = {
+      ...env,
+      RESEND_API_KEY: 're_test_key',
+      ACCESS_EMAIL_FROM: 'Vanish <access@vanish.sh>',
+    };
+    sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_past_due' WHERE id = 'org_acme'").run();
+    seedCustomDomain('acme.example.com', 'owner1', 'org_acme');
+    fakeStripe.addSubscription({ id: 'sub_past_due', status: 'past_due', customer: 'cus_acme' });
+    fakeStripe.addSubscription({ id: 'sub_raced_dup', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addInvoice({
+      id: 'in_raced_dup',
+      subscription: 'sub_raced_dup',
+      status: 'paid',
+      amount_paid: 1000,
+      currency: 'eur',
+      payment_intent: 'pi_raced_dup',
+    });
+
+    // 1) Original subscription goes past_due -> downgraded to free, keeps stripe_subscription_id='sub_past_due'.
+    expect((await sendSignedWebhook(alertEnv, JSON.stringify({
+      type: 'customer.subscription.updated',
+      data: {
+        object: {
+          id: 'sub_past_due',
+          status: 'past_due',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme' },
+        },
+      },
+    }))).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'free', stripe_subscription_id: 'sub_past_due' });
+    expect(domainRow('acme.example.com').grace_expires_at).not.toBeNull();
+
+    // 2) Raced duplicate completes -> MUST NOT replace sub_past_due; cancels & refunds sub_raced_dup instead.
+    expect((await sendSignedWebhook(alertEnv, JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+          customer: 'cus_acme',
+          subscription: 'sub_raced_dup',
+        },
+      },
+    }))).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'free', stripe_subscription_id: 'sub_past_due' });
+    expect(fakeStripe.cancelledIds).toEqual(['sub_raced_dup']);
+    expect(fakeStripe.refunds).toEqual([
+      expect.objectContaining({
+        payment_intent: 'pi_raced_dup',
+        idempotencyKey: 'refund:sub_raced_dup',
+      }),
+    ]);
+
+    // 3) Customer pays overdue invoice on sub_past_due -> returns to active, org restored to Pro, NOT cancelled.
+    fakeStripe.subscriptions.get('sub_past_due')!.status = 'active';
+    expect((await sendSignedWebhook(alertEnv, JSON.stringify({
+      type: 'customer.subscription.updated',
+      data: {
+        object: {
+          id: 'sub_past_due',
+          status: 'active',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+        },
+      },
+    }))).status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'pro', stripe_subscription_id: 'sub_past_due' });
+    expect(domainRow('acme.example.com').grace_expires_at).toBeNull();
+    expect(fakeStripe.cancelledIds).toEqual(['sub_raced_dup']);
+  });
+
+  it('recovers from a stored subscription id that returns 404 in Stripe on both active webhooks and checkout', async () => {
+    // 1) Org holds stale sub_missing (not in Stripe -> 404) while on free plan.
+    sqlite.prepare("UPDATE orgs SET plan = 'free', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_missing' WHERE id = 'org_acme'").run();
+
+    // Checkout MUST verify sub_missing, see 404, clear the stale subscription id, and create a checkout session (200, not 409).
+    const checkoutRes = await request(env, '/billing/checkout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ADMIN_ACME}` },
+    });
+    expect(checkoutRes.status).toBe(200);
+    expect(await checkoutRes.json()).toEqual({ url: 'https://stripe.test/checkout/cs_fake_1' });
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'free', stripe_subscription_id: null });
+
+    // Checkout still blocks with 409 when stored subscription exists and is past_due/active, and fails closed on 500.
+    sqlite.prepare("UPDATE orgs SET plan = 'free', stripe_subscription_id = 'sub_still_past_due' WHERE id = 'org_acme'").run();
+    fakeStripe.addSubscription({ id: 'sub_still_past_due', status: 'past_due', customer: 'cus_acme' });
+    expect((await request(env, '/billing/checkout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ADMIN_ACME}` },
+    })).status).toBe(409);
+
+    fakeStripe.failSubscriptionGetStatus.set('sub_still_past_due', 500);
+    expect((await request(env, '/billing/checkout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ADMIN_ACME}` },
+    })).status).toBe(500);
+    expect(orgRow('org_acme').stripe_subscription_id).toBe('sub_still_past_due');
+    fakeStripe.failSubscriptionGetStatus.delete('sub_still_past_due');
+
+    // 2) Active webhook for a new subscription when stored sub is 404 -> returns 200 (not 500) and activates new sub.
+    sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_gone_in_stripe' WHERE id = 'org_acme'").run();
+    fakeStripe.addSubscription({ id: 'sub_fresh', status: 'active', customer: 'cus_acme' });
+
+    const activeFresh = await sendSignedWebhook(env, JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+          customer: 'cus_acme',
+          subscription: 'sub_fresh',
+        },
+      },
+    }));
+    expect(activeFresh.status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'pro', stripe_subscription_id: 'sub_fresh' });
+
+    // 3) Active webhook for a subscription id that itself is 404 in Stripe -> returns 200 (not 500) and clears stale link.
+    sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_self_404' WHERE id = 'org_acme'").run();
+    const self404 = await sendSignedWebhook(env, JSON.stringify({
+      type: 'customer.subscription.updated',
+      data: {
+        object: {
+          id: 'sub_self_404',
+          status: 'active',
+          customer: 'cus_acme',
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+        },
+      },
+    }));
+    expect(self404.status).toBe(200);
+    expect(orgRow('org_acme')).toMatchObject({ plan: 'free', stripe_subscription_id: null });
+  });
+
+  it('paginates customer subscriptions beyond 10 (and beyond 100) in the checkout guard', async () => {
+    sqlite.prepare("UPDATE orgs SET stripe_customer_id = 'cus_many_subs' WHERE id = 'org_acme'").run();
+    for (let i = 1; i <= 105; i++) {
+      fakeStripe.addSubscription({
+        id: `sub_hist_${String(i).padStart(3, '0')}`,
+        status: 'canceled',
+        customer: 'cus_many_subs',
+      });
+    }
+    fakeStripe.addSubscription({
+      id: 'sub_live_106',
+      status: 'active',
+      customer: 'cus_many_subs',
+    });
+
+    const blocked = await request(env, '/billing/checkout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ADMIN_ACME}` },
+    });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ manageBilling: true, org: 'acme' });
+    expect(fakeStripe.calls.filter(c => c.method === 'POST' && c.path === '/checkout/sessions')).toHaveLength(0);
+    expect(fakeStripe.calls.filter(c => c.method === 'GET' && c.path.startsWith('/subscriptions?'))).toHaveLength(2);
+
+    // Once the 106th subscription is canceled too, checkout succeeds.
+    fakeStripe.subscriptions.get('sub_live_106')!.status = 'canceled';
+    const allowed = await request(env, '/billing/checkout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ADMIN_ACME}` },
+    });
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toEqual({ url: 'https://stripe.test/checkout/cs_fake_1' });
   });
 
   // --- helpers -------------------------------------------------------------

@@ -20,6 +20,8 @@ export interface Env {
   ACCESS_SESSION_SECRET?: string;
   RESEND_API_KEY?: string;
   ACCESS_EMAIL_FROM?: string;
+  /** Optional ops alert email address for billing incidents (e.g. duplicate subscriptions). */
+  OPS_ALERT_EMAIL?: string;
   /** Comma-separated org slugs forced to the unlimited plan at resolution time. */
   UNLIMITED_ORG_SLUGS?: string;
 }
