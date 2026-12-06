@@ -363,6 +363,28 @@ curl -X PATCH https://vanish.sh/sites/<id-or-slug>/settings \
 
 Unknown keys or invalid values are rejected with HTTP `400` and a stable error `code` (`unknown_settings_key`, `invalid_settings`, `invalid_presentation`, `invalid_clean_urls`, `invalid_spa_fallback`, `invalid_rewrites`, `invalid_not_found_path`, `invalid_keep_until`). Tier-gated settings (`presentation` other than `"none"` on anonymous sites, or `keepUntil` beyond the tier's maximum retention of 24 hours / 48 hours / 365 days) are rejected at write time with HTTP `403` (`presentation_not_available`, `keep_until_exceeds_retention`). Passing `settings` to `PATCH /sites/:id` or `POST /sites/:id/replacements` returns HTTP `400` (`use_settings_endpoint`). Sites without a settings row return the defaults above.
 
+### Collections
+
+Compare several owned mini-sites side by side on a single gallery URL with live scaled thumbnails, labels, per-site device framing, and a keyboard-navigable compare view (`←`/`→`, `1`–`9`, `Esc`):
+
+```bash
+vanish collection create "Directions FT" siteA siteB siteC --label "Editorial" --label "Minimal" --label "Swiss"
+# https://amber-atlas-k9.vanish.sh/
+
+# Pro custom slug (shared slug namespace with sites)
+vanish collection create "Directions FT" siteA siteB --slug directions-ft --json
+
+# Manage collections
+vanish collection ls --json
+vanish collection add directions-ft siteD --label "Bold"
+vanish collection rm directions-ft siteB
+vanish collection delete directions-ft
+```
+
+Collections require authentication, belong to the active organization, and can only include published sites owned by that organization (up to 24 sites per collection; up to 3 active collections on Free, 50 on Pro, and 1,000 on Unlimited). Protected member sites appear as locked cards linking to each site's own gate, expired member sites render as expired cards, empty collections expire after 24 hours, and non-empty collections expire (`410`) when their last site expires. Deleted or expired collection slugs remain tombstoned for other organizations for 30 days.
+
+API endpoints: `POST /collections`, `GET /collections`, `GET /collections/:id`, `PATCH /collections/:id` (`title`, `slug`, `sites`, `add`, `remove`, `reorder`, `labels`), and `DELETE /collections/:id`.
+
 ## File Uploads
 
 ```bash

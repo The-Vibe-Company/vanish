@@ -11,6 +11,7 @@ type Value = string | number | bigint | null | Uint8Array;
  */
 export function createSqliteD1(): { d1: D1Database; sqlite: DatabaseSync } {
   const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec('PRAGMA foreign_keys = ON;');
   sqlite.exec(SCHEMA);
   return { d1: wrapSqliteD1(sqlite), sqlite };
 }

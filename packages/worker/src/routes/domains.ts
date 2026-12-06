@@ -2,8 +2,8 @@ import { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { CustomDomain, DomainReservation, Env, Site, Tier } from '../types.js';
 import { DOMAIN_LIMITS, isPaidTier } from '../types.js';
-import { requestOrgId } from '../lib/orgs.js';
-import { normalizeSiteSlug } from '../lib/site-path.js';
+import { PERSONAL_ORG_PREFIX, requestOrgId } from '../lib/orgs.js';
+import { checkSlugAvailability, validateChildDomainLabel } from '../lib/slug-namespace.js';
 import {
   adoptOrCreateProviderHostname,
   customDomainsConfigured,
@@ -221,32 +221,45 @@ domains.post('/domains/reservation', async (c) => {
     }, 403);
   }
   const payload = await c.req.json<{ slug?: string }>().catch(() => null);
-  const slug = payload?.slug ? normalizeSiteSlug(payload.slug) : null;
-  if (!slug) {
+  const rawSlug = typeof payload?.slug === 'string' ? payload.slug : '';
+  const availability = await checkSlugAvailability(c.env, rawSlug, { actorOrgId: orgId });
+  if (!availability.available) {
+    if (availability.reason === 'invalid' || availability.reason === 'reserved') {
+      return c.json({
+        error: 'Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names',
+        code: 'invalid_namespace',
+      }, 400);
+    }
+    const targetName = availability.reason === 'site'
+      ? 'a site'
+      : availability.reason === 'collection'
+        ? 'a collection'
+        : availability.reason === 'tombstone'
+          ? 'a recently deleted resource'
+          : 'another reservation';
     return c.json({
-      error: 'Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names',
-      code: 'invalid_namespace',
-    }, 400);
-  }
-  const baseHostname = canonicalBaseHostname(c.env.BASE_URL);
-  const hostname = `${slug}.${baseHostname}`;
-  const siteConflict = await c.env.DB.prepare(`
-    SELECT id FROM sites
-    WHERE (id = ? OR slug = ?) AND deleted_at IS NULL
-    LIMIT 1
-  `).bind(slug, slug).first<{ id: string }>();
-  if (siteConflict) {
-    return c.json({
-      error: `The namespace "${slug}" is already used by a site`,
+      error: `The namespace "${availability.slug}" is already used by ${targetName}`,
       code: 'namespace_already_exists',
     }, 409);
   }
+  const slug = availability.slug;
+  const baseHostname = canonicalBaseHostname(c.env.BASE_URL);
+  const hostname = `${slug}.${baseHostname}`;
   const now = new Date().toISOString();
   try {
     const inserted = await c.env.DB.prepare(`
       INSERT INTO domain_reservations (hostname, slug, user_id, org_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).bind(hostname, slug, user.id, orgId, now, now).run();
+      SELECT ?, ?, ?, ?, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM sites
+        WHERE deleted_at IS NULL AND (id = ? OR slug = ?)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM collections
+        WHERE (deleted_at IS NULL AND (id = ? OR slug = ?))
+           OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
+      )
+    `).bind(hostname, slug, user.id, orgId, now, now, slug, slug, slug, slug, slug, orgId).run();
     if (inserted?.meta && inserted.meta.changes !== 1) {
       return c.json({
         error: `The namespace "${slug}" was claimed concurrently`,
@@ -497,11 +510,18 @@ async function resolveDomainTarget(env: Env, orgId: string, input: string): Prom
   if (hostname.endsWith(`.${baseHostname}`)) {
     const relativeLabels = hostname.slice(0, -(baseHostname.length + 1)).split('.');
     if (relativeLabels.length !== 2) return null;
-    const parentHostname = `${relativeLabels[1]}.${baseHostname}`;
+    const [childLabel, parentSlug] = relativeLabels;
+    if (!validateChildDomainLabel(childLabel).ok) return null;
+    const parentHostname = `${parentSlug}.${baseHostname}`;
     const reservation = await env.DB.prepare(`
       SELECT hostname FROM domain_reservations WHERE org_id = ? AND hostname = ?
     `).bind(orgId, parentHostname).first<Pick<DomainReservation, 'hostname'>>();
-    return reservation ? { hostname, parentHostname, managedDns: true } : null;
+    if (!reservation) return null;
+    const parentAvailability = await checkSlugAvailability(env, parentSlug, {
+      actorOrgId: orgId,
+      allowOwnedReservationOrgId: orgId,
+    });
+    return parentAvailability.available ? { hostname, parentHostname, managedDns: true } : null;
   }
 
   if (!normalizeCustomHostname(hostname, env.BASE_URL)) return null;
@@ -510,6 +530,10 @@ async function resolveDomainTarget(env: Env, orgId: string, input: string): Prom
     SELECT hostname FROM custom_domains
     WHERE org_id = ? AND hostname = ? AND parent_hostname IS NULL AND status != 'deleting'
   `).bind(orgId, parentHostname).first<Pick<CustomDomain, 'hostname'>>();
+  if (ownedParent) {
+    const childLabel = hostname.split('.')[0] || '';
+    if (!validateChildDomainLabel(childLabel).ok) return null;
+  }
   return {
     hostname,
     parentHostname: ownedParent?.hostname || null,
