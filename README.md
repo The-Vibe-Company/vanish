@@ -226,8 +226,9 @@ timestamps cover the lifetime of the site. The `GET /sites` list includes a
 Anonymous sites have no visit reporting.
 
 Each qualifying request can count again when someone reloads. Cached opens
-may be missed, and device classes are inferred. Visit counts exclude all iframe
-embeds. Filters also exclude recognized bots, link previews, mail scanners,
+may be missed, and device classes are inferred. Visit counts require the
+browser's `Sec-Fetch-Dest: document` header, which excludes iframe embeds.
+Filters also exclude recognized bots, link previews, mail scanners,
 prefetch and prerender requests, requests without a user agent, raw showcase
 requests, probes marked with `X-Vanish-Probe: 1`, and requests carrying the
 owner's API key. Visit statistics store only aggregate counts and first/last
