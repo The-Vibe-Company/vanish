@@ -22,7 +22,11 @@ type Renderers = {
   isPaidPlan(tier: string): boolean;
   planLabel(tier: string): string;
   dxSite(id: string): Record<string, unknown>;
+  dxEmpty(text: string, command?: string, after?: string): string;
+  DX_ACTIONS: Record<string, (el: unknown) => void>;
+  DX_FORMS: Record<string, (form: unknown) => void>;
   fetched: string[];
+  requests: Array<{ path: string; method: string; body: any }>;
 };
 
 /**
@@ -32,6 +36,7 @@ type Renderers = {
 function loadModules(me: Record<string, unknown>, sites: Array<Record<string, unknown>> = []): Renderers {
   const host = `
     var fetched = [];
+    var requests = [];
     var SELF_HOSTED = false;
     var TIER_LIMITS = ${JSON.stringify(TIER_LIMITS)};
     var state = { me: me, sites: sites, section: 'sites', sitesOpen: {} };
@@ -40,7 +45,12 @@ function loadModules(me: Record<string, unknown>, sites: Array<Record<string, un
     var window = { addEventListener: function() {} };
     function MutationObserver() { this.observe = function() {}; }
     function setTimeout(fn) { fn(); }
-    function apiFetch(path) { fetched.push(path); return new Promise(function() {}); }
+    function apiFetch(path, opts) {
+      fetched.push(path);
+      requests.push({ path: path, method: (opts && opts.method) || 'GET', body: opts && opts.body ? JSON.parse(opts.body) : null });
+      return new Promise(function() {});
+    }
+    function siteStatus(s) { return s.hasExpiry && s.expires - Date.now() < 6 * 3600 * 1000 ? 'expiring' : 'live'; }
     function escapeHtml(s) { return s == null ? '' : String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
     function attr(s) { return escapeHtml(s); }
     function fmtBytes(b) { return b + ' B'; }
@@ -61,6 +71,7 @@ function loadModules(me: Record<string, unknown>, sites: Array<Record<string, un
     'state', 'dx', 'renderSiteDrawer', 'renderPresentationSection', 'renderVersionsSection', 'renderVisitsSection',
     'renderExpirySection', 'renderRoutingSection', 'renderCollectionsPage', 'renderMembersPage', 'renderOrgSwitcher',
     'renderOrgBillingNotice', 'dxBillingOrgParam', 'dxCanManageBilling', 'isPaidPlan', 'planLabel', 'dxSite', 'fetched',
+    'dxEmpty', 'DX_ACTIONS', 'DX_FORMS', 'requests',
   ];
   const factory = new Function('me', 'sites', host + dashboardModulesScript + `return { ${exported.map(n => `${n}: ${n}`).join(', ')} };`);
   return factory(me, sites) as Renderers;
@@ -117,6 +128,21 @@ describe('dashboard modules', () => {
     expect(html).toContain('renderSiteDrawer(s) +');
     expect(html).toContain('renderOrgBillingNotice() +');
     expect(html).not.toContain('${');
+  });
+
+  it('styles every module with defined Half-life tokens only', async () => {
+    const html = await fetchDashboardHtml();
+    const css = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? '';
+    const defined = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/g)].map(m => m[1]));
+    const used = new Set([...css.matchAll(/var\((--[a-z0-9-]+)/g)].map(m => m[1]));
+    // --dx-s is the preview scale, set inline by the client with a fallback.
+    const undefinedTokens = [...used].filter(name => !defined.has(name) && name !== '--dx-s');
+
+    expect(undefinedTokens).toEqual([]);
+    expect(css).toContain('--paper: #f3efe7');
+    expect(css).not.toMatch(/var\(--(foreground|muted-foreground|border|muted|input|primary|shadow-sm|shadow-md|destructive-text|sidebar-border)\)/);
+    // Vermilion stays for time: no visits series reuses an orange.
+    expect(html).not.toContain('#eb6834');
   });
 
   it('bills the org selected in the switcher and hides upgrades on the unlimited plan', async () => {
@@ -263,6 +289,97 @@ describe('dashboard modules', () => {
     expect(html).toContain('On · unknown paths serve the root file');
     expect(html).toContain('<code>/docs/*</code> → <code>/index.html</code>');
     expect(html).toContain('<code>404.html</code>');
+  });
+
+  it('escapes every part of an inline empty state', () => {
+    const m = loadModules(PRO_ME, [SITE]);
+    const html = m.dxEmpty('<img src=x onerror=alert(1)>', 'vanish site "<b>"', '& done');
+    expect(html).toBe('<div class="dx-inline-empty">&lt;img src=x onerror=alert(1)&gt; <code>vanish site &quot;&lt;b&gt;&quot;</code> &amp; done</div>');
+
+    const entry = m.dxSite('site1');
+    entry.versions = { currentVersion: null, versionsKept: 20, versions: [] };
+    const hostile = { ...SITE, id: '<script>x</script>' };
+    const empty = m.renderVersionsSection(hostile, entry);
+    expect(empty).toContain('<code>vanish site ./demo --update &lt;script&gt;x&lt;/script&gt;</code>');
+    expect(empty).not.toContain('<script>');
+  });
+
+  it('only warns that plan changes reach everyone in a team organization', () => {
+    const personal = loadModules(PRO_ME);
+    expect(personal.renderOrgBillingNotice()).toBe('');
+
+    const teamMe = {
+      ...PRO_ME,
+      tier: 'pro',
+      org: { slug: 'acme', name: 'Acme', plan: 'pro', personal: false },
+      orgs: [...PRO_ME.orgs, { slug: 'acme', name: 'Acme', plan: 'pro', personal: false, role: 'owner', current: true }],
+      billing: { ...PRO_ME.billing, org: 'acme', orgs: [...PRO_ME.billing.orgs, { slug: 'acme', personal: false, plan: 'pro', can_manage: true, has_billing_account: true, current: true }] },
+    };
+    const team = loadModules(teamMe);
+    expect(team.renderOrgBillingNotice()).toContain('Billing for <strong>Acme</strong>');
+    expect(team.renderOrgBillingNotice()).toContain('Changes here apply to everyone in this organization.');
+
+    const unlimitedPersonal = loadModules({ ...PRO_ME, tier: 'unlimited' });
+    expect(unlimitedPersonal.renderOrgBillingNotice()).toContain('This plan is assigned by Vanish.');
+    expect(unlimitedPersonal.renderOrgBillingNotice()).not.toContain('everyone in this organization');
+  });
+
+  it('reorders collection sites and edits their labels through PATCH /collections/:id', () => {
+    const m = loadModules(PRO_ME, [SITE]);
+    const col = {
+      id: 'col1', slug: 'review', title: 'Review <b>', url: 'https://review.vanish.sh', createdAt: '2026-12-01 10:00:00',
+      expiresAt: null, expired: false, siteCount: 3, liveSiteCount: 2,
+      sites: [
+        { siteId: 's1', slug: 'alpha', name: 'a', label: 'Home page', expired: false, deleted: false },
+        { siteId: 's2', slug: 'beta', name: 'b', label: null, expired: false, deleted: false },
+        { siteId: 's3', slug: '<img src=x onerror=alert(1)>', name: 'c', label: null, expired: true, deleted: false },
+      ],
+    };
+    m.dx.collections = { loading: false, loaded: true, error: '', list: [col], createPending: false, createError: '', draft: { title: '', sites: [] }, pending: {}, errors: {}, editing: null };
+    const html = m.renderCollectionsPage();
+
+    expect(html).toContain('aria-label="Sites in Review &lt;b&gt;, in gallery order"');
+    expect(html).toMatch(/data-dx="collection-move" data-dir="up" data-id="col1" data-site="s1" aria-label="Move Home page up" disabled>/);
+    expect(html).toMatch(/data-dx="collection-move" data-dir="down" data-id="col1" data-site="s3"[^>]* disabled>/);
+    expect(html).toMatch(/data-dx="collection-move" data-dir="up" data-id="col1" data-site="s2" aria-label="Move beta up">/);
+    expect(html).toContain('<code>alpha</code>');
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(html).toContain('no longer live');
+    expect(html).not.toContain('<img');
+
+    const attrs = (values: Record<string, string>) => ({ getAttribute: (name: string) => values[name] ?? null, disabled: false });
+    m.DX_ACTIONS['collection-move'](attrs({ 'data-id': 'col1', 'data-site': 's3', 'data-dir': 'up' }));
+    expect(m.requests.at(-1)).toEqual({ path: '/collections/col1', method: 'PATCH', body: { reorder: ['s1', 's3', 's2'] } });
+    expect(m.dx.collections.pending.col1).toBe(true);
+    expect(m.renderCollectionsPage()).toMatch(/data-dx="collection-move" data-dir="down" data-id="col1" data-site="s1"[^>]* disabled>/);
+
+    m.dx.collections.pending = {};
+    m.DX_ACTIONS['collection-label-edit'](attrs({ 'data-id': 'col1', 'data-site': 's1' }));
+    const editing = m.renderCollectionsPage();
+    expect(editing).toContain('data-dx-form="collection-label" data-id="col1" data-site="s1"');
+    expect(editing).toContain('placeholder="alpha" value="Home page"');
+
+    const form = (label: string) => ({
+      getAttribute: (name: string) => ({ 'data-id': 'col1', 'data-site': 's1' } as Record<string, string>)[name] ?? null,
+      querySelector: () => ({ value: label }),
+    });
+    m.DX_FORMS['collection-label'](form('  Landing  '));
+    expect(m.requests.at(-1)).toEqual({ path: '/collections/col1', method: 'PATCH', body: { labels: { s1: 'Landing' } } });
+
+    m.dx.collections.pending = {};
+    m.DX_FORMS['collection-label'](form('   '));
+    expect(m.requests.at(-1)).toEqual({ path: '/collections/col1', method: 'PATCH', body: { labels: { s1: null } } });
+
+    m.DX_ACTIONS['collection-label-cancel'](attrs({}));
+    expect(m.dx.collections.editing).toBeNull();
+  });
+
+  it('keys the drawer and the preview so in-place re-renders keep the iframe', () => {
+    const m = loadModules(PRO_ME, [SITE]);
+    const html = m.renderSiteDrawer(SITE);
+    expect(html).toContain('class="dx-drawer" data-key="drawer-site1"');
+    expect(html).toContain('data-dx-preview data-key="preview-site1"');
+    expect(html).toContain('<iframe data-dx-preview-site="site1" src="https://launch-deck.vanish.sh?frame=0"');
   });
 
   it('loads collections for the current org and renders empty, list and error states', () => {
