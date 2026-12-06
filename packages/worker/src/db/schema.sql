@@ -73,22 +73,6 @@ BEGIN
   VALUES ('porg_' || NEW.id, NEW.id, 'owner');
 END;
 
--- Billing still writes users.tier; mirror it onto the personal org.
-CREATE TRIGGER IF NOT EXISTS trg_users_personal_org_plan
-AFTER UPDATE OF tier, stripe_customer_id, stripe_subscription_id ON users
-BEGIN
-  UPDATE orgs
-  SET plan = CASE
-        WHEN plan = 'unlimited' THEN plan
-        WHEN NEW.tier IN ('free', 'pro', 'unlimited') THEN NEW.tier
-        ELSE 'free'
-      END,
-      stripe_customer_id = NEW.stripe_customer_id,
-      stripe_subscription_id = NEW.stripe_subscription_id,
-      updated_at = datetime('now')
-  WHERE id = 'porg_' || NEW.id;
-END;
-
 CREATE TABLE IF NOT EXISTS api_keys (
   key_hash TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -299,6 +283,92 @@ WHEN NEW.deleted_at IS NULL
   )
 BEGIN
   SELECT RAISE(ABORT, 'site_namespace_claim_conflict');
+END;
+
+-- Prevent live sites from claiming a label held by a live collection (or a
+-- cross-column id/slug label held by another live site).
+CREATE TRIGGER IF NOT EXISTS trg_sites_collection_claim_insert
+BEFORE INSERT ON sites
+WHEN NEW.deleted_at IS NULL
+  AND (
+    EXISTS (
+      SELECT 1
+      FROM collections
+      WHERE deleted_at IS NULL
+        AND (
+          id = NEW.id
+          OR slug = NEW.id
+          OR (NEW.slug IS NOT NULL AND (id = NEW.slug OR slug = NEW.slug))
+        )
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM sites
+      WHERE deleted_at IS NULL
+        AND (
+          slug = NEW.id
+          OR (NEW.slug IS NOT NULL AND id = NEW.slug)
+        )
+    )
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'vanish_slug_claim_conflict');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_sites_collection_claim_update
+BEFORE UPDATE OF id, slug, deleted_at ON sites
+WHEN NEW.deleted_at IS NULL
+  AND (OLD.deleted_at IS NOT NULL OR NEW.id != OLD.id OR NEW.slug IS NOT OLD.slug)
+  AND (
+    EXISTS (
+      SELECT 1
+      FROM collections
+      WHERE deleted_at IS NULL
+        AND (
+          id = NEW.id
+          OR slug = NEW.id
+          OR (NEW.slug IS NOT NULL AND (id = NEW.slug OR slug = NEW.slug))
+        )
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM sites
+      WHERE deleted_at IS NULL
+        AND id != OLD.id
+        AND (
+          slug = NEW.id
+          OR (NEW.slug IS NOT NULL AND id = NEW.slug)
+        )
+    )
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'vanish_slug_claim_conflict');
+END;
+
+-- Prevent domain reservations from claiming a label held by a live collection.
+CREATE TRIGGER IF NOT EXISTS trg_domain_reservations_collection_claim_insert
+BEFORE INSERT ON domain_reservations
+WHEN EXISTS (
+  SELECT 1
+  FROM collections
+  WHERE deleted_at IS NULL
+    AND (id = NEW.slug OR slug = NEW.slug)
+)
+BEGIN
+  SELECT RAISE(ABORT, 'vanish_slug_claim_conflict');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_domain_reservations_collection_claim_update
+BEFORE UPDATE OF slug ON domain_reservations
+WHEN NEW.slug != OLD.slug
+  AND EXISTS (
+    SELECT 1
+    FROM collections
+    WHERE deleted_at IS NULL
+      AND (id = NEW.slug OR slug = NEW.slug)
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'vanish_slug_claim_conflict');
 END;
 
 -- Child routes must still have a parent owned by the same org when their
@@ -548,6 +618,80 @@ CREATE INDEX IF NOT EXISTS idx_collections_org
 CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_active_slug
   ON collections(slug)
   WHERE slug IS NOT NULL AND deleted_at IS NULL;
+
+-- Collections share the same <label>.vanish.sh namespace with live sites and
+-- domain reservations. Keep every new or updated claim exclusive at the DB level.
+CREATE TRIGGER IF NOT EXISTS trg_collections_slug_claim_insert
+BEFORE INSERT ON collections
+WHEN NEW.deleted_at IS NULL
+  AND (
+    EXISTS (
+      SELECT 1
+      FROM sites
+      WHERE deleted_at IS NULL
+        AND (
+          id = NEW.id
+          OR slug = NEW.id
+          OR (NEW.slug IS NOT NULL AND (id = NEW.slug OR slug = NEW.slug))
+        )
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM domain_reservations
+      WHERE slug = NEW.id
+         OR (NEW.slug IS NOT NULL AND slug = NEW.slug)
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM collections
+      WHERE deleted_at IS NULL
+        AND (
+          id = NEW.id
+          OR slug = NEW.id
+          OR (NEW.slug IS NOT NULL AND (id = NEW.slug OR slug = NEW.slug))
+        )
+    )
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'vanish_slug_claim_conflict');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_collections_slug_claim_update
+BEFORE UPDATE OF id, slug, deleted_at ON collections
+WHEN NEW.deleted_at IS NULL
+  AND (OLD.deleted_at IS NOT NULL OR NEW.id != OLD.id OR NEW.slug IS NOT OLD.slug)
+  AND (
+    EXISTS (
+      SELECT 1
+      FROM sites
+      WHERE deleted_at IS NULL
+        AND (
+          id = NEW.id
+          OR slug = NEW.id
+          OR (NEW.slug IS NOT NULL AND (id = NEW.slug OR slug = NEW.slug))
+        )
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM domain_reservations
+      WHERE slug = NEW.id
+         OR (NEW.slug IS NOT NULL AND slug = NEW.slug)
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM collections
+      WHERE deleted_at IS NULL
+        AND id != OLD.id
+        AND (
+          id = NEW.id
+          OR slug = NEW.id
+          OR (NEW.slug IS NOT NULL AND (id = NEW.slug OR slug = NEW.slug))
+        )
+    )
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'vanish_slug_claim_conflict');
+END;
 
 CREATE TABLE IF NOT EXISTS collection_sites (
   collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
