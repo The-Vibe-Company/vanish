@@ -1,4 +1,5 @@
 import type { Env } from '../types.js';
+import { cleanSiteVisits } from '../lib/visits.js';
 import { maintainCustomDomains } from '../lib/custom-domains.js';
 import { cleanupDeletedSiteVersions, deleteSiteVersionsAndObjects } from '../lib/site-versions.js';
 
@@ -226,6 +227,8 @@ export async function handleCleanup(env: Env): Promise<void> {
       break;
     }
   }
+
+  await cleanSiteVisits(env.DB);
 
   console.log(
     `Cleanup complete: ${totalDeleted} expired uploads deleted, ` +

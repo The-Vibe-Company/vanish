@@ -42,6 +42,7 @@ import {
   serializeSiteVersion,
   validateVersionLabel,
 } from '../lib/site-versions.js';
+import { utcDay, visitDayLimit } from '../lib/visits.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
 import {
   getIdempotencyKey,
@@ -1065,6 +1066,10 @@ sites.get('/sites', async (c) => {
     SELECT s.id, s.user_id, s.name, s.root_path, s.slug, s.upload_token, s.size_bytes,
            s.file_count, s.expected_file_count, s.expires_at, s.published_at, s.created_at,
            s.last_activity_at, s.deleted_at,
+           COALESCE((SELECT SUM(v.visits) FROM site_visits v
+                     WHERE v.site_id = s.id AND v.day >= ? AND s.deleted_at IS NULL), 0) AS visit_total,
+           (SELECT m.last_visit_at FROM site_visit_marks m
+            WHERE m.site_id = s.id AND s.deleted_at IS NULL) AS visit_last_at,
            COALESCE((SELECT sa.mode FROM site_access sa WHERE sa.site_id = s.id), 'link') AS access_mode
     FROM sites s
     WHERE s.user_id = ?
@@ -1074,12 +1079,15 @@ sites.get('/sites', async (c) => {
   }
   query += ` ORDER BY s.created_at DESC LIMIT ? OFFSET ?`;
 
-  const result = await c.env.DB.prepare(query).bind(user.id, limit, offset).all<Site>();
+  const since = utcDay(visitDayLimit(c.get('tier')) - 1);
+  const result = await c.env.DB.prepare(query).bind(since, user.id, limit, offset)
+    .all<Site & { visit_total: number; visit_last_at: string | null }>();
   const rows = result.results || [];
   const settingsMap = await getSiteSettingsMap(c.env.DB, rows.map(site => site.id));
-  const listedSites = rows.map(site =>
-    siteToJson(c.env.BASE_URL)({ ...site, settings: settingsMap.get(site.id) ?? defaultSiteSettings() })
-  );
+  const listedSites = rows.map(site => ({
+    ...siteToJson(c.env.BASE_URL)({ ...site, settings: settingsMap.get(site.id) ?? defaultSiteSettings() }),
+    visits: { total: site.visit_total, lastVisitAt: site.visit_last_at },
+  }));
 
   return c.json({ sites: listedSites, limit, offset });
 });

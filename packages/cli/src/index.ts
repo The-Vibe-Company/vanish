@@ -11,6 +11,7 @@ import { lsCommand } from './commands/ls.js';
 import { rmCommand } from './commands/rm.js';
 import { statusCommand } from './commands/status.js';
 import { updateCommand } from './commands/update.js';
+import { siteVisitsCommand } from './commands/site-visits.js';
 import { sitesListCommand, siteInfoCommand, siteRmCommand, siteExtendCommand, siteVerifyCommand, siteAccessCommand, fileAccessCommand } from './commands/sites.js';
 import { siteRollbackCommand, siteVersionsCommand } from './commands/site-versions.js';
 import { collectEmail } from './lib/access-options.js';
@@ -89,6 +90,14 @@ sites
   .argument('<site>', 'site ID or slug')
   .option('--json', 'Output as JSON')
   .action(siteInfoCommand);
+
+sites
+  .command('visits')
+  .description('Show approximate daily visits to an owned mini-site')
+  .argument('<site>', 'site ID or channel')
+  .option('--days <days>', 'Days of visit history', '30')
+  .option('--json', 'Output as JSON')
+  .action(siteVisitsCommand);
 
 sites
   .command('rm')
