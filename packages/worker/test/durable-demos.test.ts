@@ -575,7 +575,9 @@ describe('durable demo public seams', () => {
       try {
         const attempt = await call(path, {
           method: 'POST', key: OTHER,
-          body: { ...DEMO, slug: 'concurrent-retirement', channel: 'takeover', title: 'Takeover' },
+          body: path === '/sites' ? { ...DEMO, slug: 'concurrent-retirement', channel: 'takeover' }
+            : path === '/collections' ? { slug: 'concurrent-retirement', title: 'Takeover' }
+              : { slug: 'concurrent-retirement' },
         });
         expect(attempt.status).toBe(409);
         expect(await attempt.json()).toMatchObject({ code: path === '/collections' ? 'slug_already_taken' : 'slug_tombstoned' });
@@ -602,7 +604,9 @@ describe('durable demo public seams', () => {
     }
 
     for (const path of ['/sites', '/collections', '/domains/reservation']) {
-      const denied = await call(path, { method: 'POST', key: OTHER, body: { ...DEMO, slug, title: 'Other org' } });
+      const body = path === '/sites' ? { ...DEMO, slug }
+        : path === '/collections' ? { slug, title: 'Other org' } : { slug };
+      const denied = await call(path, { method: 'POST', key: OTHER, body });
       expect(denied.status, path).toBe(409);
     }
 
@@ -610,7 +614,9 @@ describe('durable demo public seams', () => {
     expect(ownReservation.status).toBe(201);
     expect((await call('/domains/reservation', { method: 'DELETE', key: PRO })).status).toBe(200);
     const reclaimPath = resource === 'site' ? '/collections' : '/sites';
-    const reclaimed = await call(reclaimPath, { method: 'POST', key: PRO, body: { ...DEMO, slug, title: 'Reclaimed' } });
+    const reclaimed = await call(reclaimPath, {
+      method: 'POST', key: PRO, body: resource === 'site' ? { slug, title: 'Reclaimed' } : { ...DEMO, slug },
+    });
     expect(reclaimed.status).toBe(201);
   });
 
@@ -635,6 +641,7 @@ describe('durable demo public seams', () => {
     const after = await call(hostProbe);
     expect(after.status).toBe(410);
     expect(await after.json()).toEqual(retiredBody);
+    expect(await (await call('/sites/retired-health/health')).json()).toEqual(retiredBody);
     const byDraftId = await call(`/sites/${unpublished.id}/health`);
     expect(byDraftId.status).toBe(404);
     expect(await byDraftId.json()).toEqual(await (await call('/sites/unknown/health')).json());

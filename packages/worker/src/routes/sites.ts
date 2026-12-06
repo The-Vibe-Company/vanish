@@ -452,7 +452,7 @@ sites.patch('/sites/:id', async (c) => {
   }
 
   try {
-    await c.env.DB.batch(buildSiteConfigUpdate(c.env.DB, site.id, requestOrgId(c), siteSlugActorId(c), patch, payload.days !== undefined));
+    await c.env.DB.batch(buildSiteConfigUpdate(c.env.DB, site, requestOrgId(c), siteSlugActorId(c), patch, payload.days !== undefined));
     const updated = await getSite(c.env, site.id);
     if (!updated || isExpired(updated.expires_at)) {
       return c.json({ error: 'This site has expired or was deleted', code: 'site_unavailable' }, 410);
@@ -1065,12 +1065,13 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       })
     : null;
 
+  const newSlug = patch.slug === target.slug ? undefined : patch.slug;
   const replacementStatements: D1PreparedStatement[] = [];
-  if (patch.slug && patch.slug !== target.slug) {
+  if (newSlug) {
     // First-statement transaction guard: aborts the ENTIRE batch before any
     // routing/file/version/draft/access change commits if a collection claimed patch.slug.
     replacementStatements.push(buildAssertSlugAvailableForSiteStatement(c.env.DB, {
-      slug: patch.slug,
+      slug: newSlug,
       actorOrgId: requestOrgId(c),
       actorUserId: siteSlugActorId(c),
       excludeSiteId: target.id,
@@ -1103,7 +1104,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     `).bind(
       stripReplacementName(freshDraft.name),
       freshDraft.root_path,
-      patch.slug ?? null,
+      newSlug ?? null,
       freshDraft.size_bytes,
       freshDraft.file_count,
       freshDraft.expected_file_count,
@@ -1130,7 +1131,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     replacementStatements.push(...buildPruneSiteVersionsStatements(c.env.DB, target.id, versionsKept));
   }
   if (preparedAccess.statement) replacementStatements.push(preparedAccess.statement);
-  if (patch.slug) replacementStatements.push(markCustomSiteSlug(c.env.DB, target.id));
+  if (newSlug) replacementStatements.push(markCustomSiteSlug(c.env.DB, target.id));
   if (payload.days !== undefined && settingsPatch?.keepUntil === undefined) {
     replacementStatements.push(preserveRelativeKeepUntil(c.env.DB, target.id));
   }

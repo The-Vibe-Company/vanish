@@ -1,5 +1,5 @@
 import { buildAssertSlugAvailableForSiteStatement } from './slug-namespace.js';
-import type { Tier } from '../types.js';
+import type { Site, Tier } from '../types.js';
 import { TIER_LIMITS } from '../types.js';
 import { calculateExpiry, DAY_MS, validateSiteDateExpiry } from './expiry.js';
 import { buildUpsertSiteSettingsStatement, type SiteSettingsInput } from './site-settings.js';
@@ -61,23 +61,25 @@ interface SiteConfigPatch {
 }
 
 export function buildSiteConfigUpdate(
-  db: D1Database, siteId: string, orgId: string | null, actorId: string | null, patch: SiteConfigPatch, relativeExpiry: boolean,
+  db: D1Database, site: Pick<Site, 'id' | 'slug'>, orgId: string | null, actorId: string | null, patch: SiteConfigPatch, relativeExpiry: boolean,
 ): D1PreparedStatement[] {
-  const statements = patch.slug ? [buildAssertSlugAvailableForSiteStatement(db, {
-    slug: patch.slug, actorOrgId: orgId, actorUserId: actorId, excludeSiteId: siteId,
+  const newSlug = patch.slug === site.slug ? undefined : patch.slug;
+  const siteId = site.id;
+  const statements = newSlug ? [buildAssertSlugAvailableForSiteStatement(db, {
+    slug: newSlug, actorOrgId: orgId, actorUserId: actorId, excludeSiteId: siteId,
   })] : [];
   statements.push(db.prepare(`
     UPDATE sites
     SET root_path = COALESCE(?, root_path), slug = COALESCE(?, slug),
         expires_at = CASE WHEN ? THEN ? ELSE expires_at END
     WHERE id = ? AND deleted_at IS NULL AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
-  `).bind(patch.rootPath ?? null, patch.slug ?? null, Number(patch.expiresAt !== undefined), patch.expiresAt ?? null, siteId));
+  `).bind(patch.rootPath ?? null, newSlug ?? null, Number(patch.expiresAt !== undefined), patch.expiresAt ?? null, siteId));
   if (patch.keepUntil !== undefined) {
     statements.push(buildUpsertSiteSettingsStatement(db, siteId, { keepUntil: patch.keepUntil }, { requirePreviousChange: true }));
   } else if (relativeExpiry) {
     statements.push(preserveRelativeKeepUntil(db, siteId, true));
   }
-  if (patch.slug) statements.push(markCustomSiteSlug(db, siteId));
+  if (newSlug) statements.push(markCustomSiteSlug(db, siteId));
   return statements;
 }
 
