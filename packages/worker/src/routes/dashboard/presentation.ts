@@ -18,6 +18,8 @@ const PREVIEW_SPECS = {
 export const presentationCss = `
 .dx-pres { display: grid; grid-template-columns: minmax(0, 15rem) minmax(0, 1fr); gap: 1.25rem; align-items: start; }
 .dx-pres-controls { display: flex; flex-direction: column; gap: .7rem; min-width: 0; }
+.dx-pres-controls .dx-seg { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.dx-pres-controls .dx-seg button { padding: .25rem .3rem; }
 .dx-pv-stage { position: relative; height: 340px; border-radius: var(--radius-sm); background: var(--muted); border: 1px solid var(--border); overflow: hidden; }
 .dx-pv-device { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%) scale(var(--dx-s, .3)); transform-origin: 50% 50%; background: #0b0b0c; }
 .dx-pv-screen { position: relative; overflow: hidden; background: #fff; }

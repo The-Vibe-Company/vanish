@@ -20,6 +20,7 @@ export const collectionsCss = `
 .dx-pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: .35rem .9rem; max-height: 12rem; overflow-y: auto; padding: .2rem 0; width: 100%; }
 .dx-pick label { display: flex; align-items: center; gap: .45rem; font-size: .82rem; min-width: 0; }
 .dx-pick label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+form[data-dx-form="collection-create"] .dx-field { flex: none; }
 @media (pointer: coarse) { .dx-chip button { width: 36px; height: 36px; } }
 `;
 

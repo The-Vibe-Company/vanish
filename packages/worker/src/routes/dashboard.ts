@@ -1979,7 +1979,7 @@ ${dashboardModulesCss}
 
     var planCards = planCard();
     var currentName = planLabel(me.tier);
-    var currentPrice = me.tier === 'unlimited' ? 'assigned by Vanish · no limits' : me.tier === 'pro'
+    var currentPrice = me.tier === 'unlimited' ? 'no limits' : me.tier === 'pro'
       ? (dxHasBillingAccount() ? 'billing managed in Stripe' : 'included')
       : '€0';
 

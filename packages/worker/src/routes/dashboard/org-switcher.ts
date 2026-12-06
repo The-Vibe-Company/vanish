@@ -38,7 +38,7 @@ export const orgSwitcherScript = String.raw`
       return '<div class="sb-org"><span class="sb-org-label">Organization</span><div class="sb-org-static" title="' + attr(dxOrgName(current)) + '">' + escapeHtml(dxOrgName(current)) + '</div></div>';
     }
     var options = orgs.map(function(o) {
-      return '<option value="' + attr(o.slug) + '"' + (o.slug === current.slug ? ' selected' : '') + '>' + escapeHtml(dxOrgName(o)) + (isPaidPlan(o.plan) ? ' (' + escapeHtml(planLabel(o.plan)) + ')' : '') + '</option>';
+      return '<option value="' + attr(o.slug) + '"' + (o.slug === current.slug ? ' selected' : '') + '>' + escapeHtml(dxOrgName(o)) + '</option>';
     }).join('');
     return '<div class="sb-org">' +
       '<label class="sb-org-label" for="dx-org-select">Organization</label>' +
