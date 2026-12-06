@@ -49,7 +49,7 @@ export async function resolveSiteRoute(
   const rewrite = settings.rewrites.find(rule => matchesRewrite(rule.source, pathname));
   if (rewrite) {
     const file = await findSiteFile(db, site.id, rewriteDestination(rewrite, site.root_path));
-    if (file) return { file };
+    if (file) return rewrite.source === '/*' ? { file, fallback: true } : { file };
   }
 
   if (path) {

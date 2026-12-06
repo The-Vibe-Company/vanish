@@ -739,6 +739,7 @@ describe('site settings contract and serveSite extraction', () => {
       const draft = await uploadRoutingFixture({
         'index.html': 'root', 'exact': 'exact', 'routed/index.html': 'shadowed index',
         'docs/index.html': 'directory', 'docs.html': 'shadowed clean URL', 'incident.html': 'incident',
+        'evil.com/index.html': 'same-site directory',
         '404.html': '<h1>Custom missing</h1>', 'vanish.json': '{"secretExample":"config"}', 'vercel.json': '{}',
         'café.html': 'encoded', '日本語.html': 'UTF-8 filename', 'preserve%20.html': 'literal percent',
       }, {
@@ -796,6 +797,7 @@ describe('site settings contract and serveSite extraction', () => {
       const head = await request('/incident', { method: 'HEAD' }, origin);
       expect(head.headers.get('Content-Length')).toBe(String('incident'.length));
       expect(head.headers.get('Content-Type')).toContain('text/html');
+      expect((await request('/evil.com', undefined, origin)).headers.get('Location')).toBe('/evil.com/');
 
       const blocked = [
         '/vanish.json', '/%76anish.json', '/vercel.json', '/%76ercel.json',
@@ -828,6 +830,15 @@ describe('site settings contract and serveSite extraction', () => {
       expect(fallback.status).toBe(200);
       expect(fallback.headers.get('Cache-Control')).toBe('no-store');
       expect(await fallback.text()).toBe('root');
+
+      const catchAll = await uploadRoutingFixture(files, {
+        rewrites: [{ source: '/*', destination: '/index.html' }],
+      });
+      expect(catchAll.publish.status).toBe(200);
+      const rewritten = await request(`/s/${catchAll.id}/app/deep/link`);
+      expect(rewritten.status).toBe(200);
+      expect(rewritten.headers.get('Cache-Control')).toBe('no-store');
+      expect(await rewritten.text()).toBe('root');
     });
 
     it('keeps legacy exact routes, and returns a minimal HTML 404 without a site error file', async () => {
