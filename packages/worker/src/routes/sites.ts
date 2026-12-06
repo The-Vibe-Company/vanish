@@ -1693,8 +1693,8 @@ function getExtension(path: string): string {
 }
 
 async function deleteSiteAndVersions(env: Env, siteId: string): Promise<void> {
-  await deleteSiteObjectsAndMarkDeleted(env, siteId);
   await deleteSiteVersionsAndObjects(env, siteId);
+  await deleteSiteObjectsAndMarkDeleted(env, siteId);
 }
 
 function isNamespaceClaimConflict(error: unknown): boolean {

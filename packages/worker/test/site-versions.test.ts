@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index.js';
 import { handleCleanup } from '../src/cron/cleanup.js';
 import { hashApiKey } from '../src/lib/api-key.js';
@@ -7,6 +7,7 @@ import { getActiveStorageBytes } from '../src/lib/storage.js';
 import {
   buildRollbackSiteVersionStatements,
   buildSnapshotSiteVersionStatements,
+  deleteSiteVersionsAndObjects,
   getSiteVersionById,
   validateVersionLabel,
 } from '../src/lib/site-versions.js';
@@ -726,6 +727,239 @@ describe('site deploy history and rollback', () => {
     expect(await getSiteVersionById(env.DB, dup.versionId)).toBeNull();
     expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(p1.id)).toEqual({ c: 1 });
   });
+
+  it('deduplicates and bulk-deletes R2 keys across multi-version sites without re-deleting live keys', async () => {
+    const { published: p1 } = await publishNewSite(PRO_KEY, {
+      'index.html': '<h1>v1</h1>',
+      'a.txt': 'a1',
+      'b.txt': 'b1',
+    });
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': '<h1>v2</h1>', 'a.txt': 'a2', 'b.txt': 'b2' });
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': '<h1>v3</h1>', 'a.txt': 'a3', 'b.txt': 'b3' });
+    // Roll back to v1 (v4 shares v1's keys) and then back to v2 (v5 shares v2's keys, which are also live!)
+    expect((await fetchWorker(`/sites/${p1.id}/versions/1/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    })).status).toBe(200);
+    expect((await fetchWorker(`/sites/${p1.id}/versions/2/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    })).status).toBe(200);
+
+    // 5 versions * 3 files = 15 version-file rows, but only 9 unique R2 objects (3 live + 6 non-live).
+    expect(bucket.objects.size).toBe(9);
+    const liveKeys = new Set(
+      (sqlite.prepare('SELECT r2_key FROM site_files WHERE site_id = ?').all(p1.id) as Array<{ r2_key: string }>)
+        .map(row => row.r2_key),
+    );
+    expect(liveKeys.size).toBe(3);
+
+    bucket.deleteCalls = [];
+    const delRes = await fetchWorker(`/sites/${p1.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    });
+    expect(delRes.status).toBe(200);
+
+    // First delete call comes from deleteSiteVersionsAndObjects: 1 bulk call with ONLY the 6 distinct non-live keys!
+    expect(bucket.deleteCalls[0]).toHaveLength(6);
+    for (const key of bucket.deleteCalls[0]) {
+      expect(liveKeys.has(key)).toBe(false);
+    }
+
+    // No R2 key was deleted more than once across the entire site deletion.
+    const allDeletedKeys = bucket.deleteCalls.flat();
+    expect(allDeletedKeys).toHaveLength(9);
+    expect(new Set(allDeletedKeys).size).toBe(9);
+
+    expect(bucket.objects.size).toBe(0);
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(p1.id)).toEqual({ c: 0 });
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM pending_r2_deletions').get()).toEqual({ c: 0 });
+  });
+
+  it('chunks bulk R2 deletes up to 1000 keys, bounds work per invocation, and resumes via pending_r2_deletions', async () => {
+    const { published: p1 } = await publishNewSite(PRO_KEY, { 'index.html': '<h1>live</h1>', 'live.js': 'ok' });
+
+    // Seed 2,500 distinct non-live objects across 5 versions (with overlapping keys across versions).
+    const insertVersion = sqlite.prepare(
+      'INSERT INTO site_versions (id, site_id, number, root_path, size_bytes, file_count) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    const insertVersionFile = sqlite.prepare(
+      'INSERT INTO site_version_files (version_id, path, r2_key, size_bytes, content_type) VALUES (?, ?, ?, ?, ?)',
+    );
+    const payload = new TextEncoder().encode('x').buffer;
+    for (let v = 2; v <= 6; v++) {
+      const vid = `bulk-v${v}`;
+      insertVersion.run(vid, p1.id, v, 'index.html', 600, 600);
+      for (let i = 0; i < 500; i++) {
+        const key = `sites/${p1.id}/objects/v${v}-f${String(i).padStart(4, '0')}`;
+        insertVersionFile.run(vid, `f${i}.txt`, key, 1, 'text/plain');
+        bucket.objects.set(key, { body: payload, contentType: 'text/plain' });
+      }
+      // Also add 100 shared keys duplicated across versions to verify DISTINCT deduplication
+      for (let i = 0; i < 100; i++) {
+        const sharedKey = `sites/${p1.id}/objects/v2-f${String(i).padStart(4, '0')}`;
+        insertVersionFile.run(vid, `dup${i}.txt`, sharedKey, 1, 'text/plain');
+      }
+    }
+    expect(bucket.objects.size).toBe(2502); // 2500 non-live + 2 live
+
+    bucket.deleteCalls = [];
+    // Bound immediate R2 deletes to 2 batches (= 2,000 keys); remaining 500 stay in pending_r2_deletions.
+    await deleteSiteVersionsAndObjects(env, p1.id, { maxDeleteBatches: 2 });
+
+    expect(bucket.deleteCalls.map(call => call.length)).toEqual([1000, 1000]);
+    expect(bucket.objects.size).toBe(502); // 500 queued + 2 live untouched
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM pending_r2_deletions').get()).toEqual({ c: 500 });
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(p1.id)).toEqual({ c: 0 });
+
+    // Next cron run drains the remaining 500 keys in 1 bulk R2 delete call.
+    bucket.deleteCalls = [];
+    await handleCleanup(env);
+    expect(bucket.deleteCalls.map(call => call.length)).toEqual([500]);
+    expect(bucket.objects.size).toBe(2); // Live keys still intact since site did not expire
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM pending_r2_deletions').get()).toEqual({ c: 0 });
+  });
+
+  it('uses a single bulk R2 delete call for a multi-version expired site in handleCleanup', async () => {
+    const { published: p1 } = await publishNewSite(PRO_KEY, { 'index.html': 'v1', 'a.txt': '1' });
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': 'v2', 'a.txt': '2' });
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': 'v3', 'a.txt': '3' });
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': 'v4', 'a.txt': '4' });
+    expect(bucket.objects.size).toBe(8);
+
+    sqlite.prepare("UPDATE sites SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(p1.id);
+    bucket.deleteCalls = [];
+
+    await handleCleanup(env);
+
+    expect(bucket.deleteCalls).toHaveLength(1);
+    expect(bucket.deleteCalls[0]).toHaveLength(8);
+    expect(bucket.objects.size).toBe(0);
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(p1.id)).toEqual({ c: 0 });
+  });
+
+  it('isolates a throwing site cleanup so remaining expired sites and cleanup jobs still complete', async () => {
+    const { published: badSite } = await publishNewSite(FREE_KEY, { 'index.html': '<h1>bad</h1>' });
+    await replaceSite(FREE_KEY, badSite.id, { 'index.html': '<h1>bad-v2</h1>' });
+    const { published: goodSite } = await publishNewSite(FREE_KEY, { 'index.html': '<h1>good</h1>' });
+    await replaceSite(FREE_KEY, goodSite.id, { 'index.html': '<h1>good-v2</h1>' });
+
+    // Expire both sites, plus seed an expired auth session and an old visit row (>400 days)
+    sqlite.prepare("UPDATE sites SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id IN (?, ?)").run(badSite.id, goodSite.id);
+    sqlite.prepare("INSERT INTO auth_sessions (session_id, expires_at) VALUES ('old-sess', '2000-01-01T00:00:00.000Z')").run();
+    sqlite.prepare("INSERT INTO site_visits (site_id, day, device, visits) VALUES (?, '2020-01-01', 'desktop', 5)").run(goodSite.id);
+
+    // Inject a D1 failure ONLY when deleting versions for badSite
+    const baseDb = env.DB;
+    const faultyDb: D1Database = {
+      ...baseDb,
+      prepare(sql: string) {
+        const stmt = baseDb.prepare(sql);
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args: unknown[]) => {
+          const bound = origBind(...args);
+          if (sql.includes('FROM site_versions') && args.includes(badSite.id)) {
+            bound.first = async () => {
+              throw new Error('simulated D1 failure on badSite');
+            };
+          }
+          return bound;
+        };
+        return stmt;
+      },
+      batch: baseDb.batch.bind(baseDb),
+      exec: baseDb.exec.bind(baseDb),
+    } as unknown as D1Database;
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await expect(handleCleanup({ ...env, DB: faultyDb })).resolves.toBeUndefined();
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining(`Failed to clean up expired site ${badSite.id}`),
+      expect.any(Error),
+    );
+    errorSpy.mockRestore();
+
+    // badSite remains unmarked for retry; goodSite + auth_sessions + old site_visits are all cleaned!
+    expect(sqlite.prepare('SELECT deleted_at FROM sites WHERE id = ?').get(badSite.id)).toEqual({ deleted_at: null });
+    expect((sqlite.prepare('SELECT deleted_at FROM sites WHERE id = ?').get(goodSite.id) as { deleted_at: string | null }).deleted_at).not.toBeNull();
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(goodSite.id)).toEqual({ c: 0 });
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM auth_sessions').get()).toEqual({ c: 0 });
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_visits').get()).toEqual({ c: 0 });
+    // goodSite's 2 R2 objects were deleted, while badSite's 2 objects remain untouched for retry
+    expect(bucket.objects.size).toBe(2);
+  });
+
+  it('handles tier downgrade from Pro (20 kept) to Free (3 kept) on replace and rollback without deleting referenced objects', async () => {
+    // Publish 6 versions as Pro (all 6 retained since Pro keeps 20)
+    const { published: p1 } = await publishNewSite(PRO_KEY, {
+      'index.html': '<h1>v1</h1>',
+      'shared-with-v5.txt': 'shared-payload',
+    });
+    const v1Rows = sqlite.prepare('SELECT path, r2_key FROM site_files WHERE site_id = ?').all(p1.id) as Array<{
+      path: string;
+      r2_key: string;
+    }>;
+    const v1OnlyKey = v1Rows.find(r => r.path === 'index.html')!.r2_key;
+    const sharedWithV5Key = v1Rows.find(r => r.path === 'shared-with-v5.txt')!.r2_key;
+
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': '<h1>v2</h1>' });
+    const v2Key = (sqlite.prepare('SELECT r2_key FROM site_files WHERE site_id = ? AND path = ?').get(p1.id, 'index.html') as { r2_key: string }).r2_key;
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': '<h1>v3</h1>' });
+    const v3Key = (sqlite.prepare('SELECT r2_key FROM site_files WHERE site_id = ? AND path = ?').get(p1.id, 'index.html') as { r2_key: string }).r2_key;
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': '<h1>v4</h1>' });
+    const v4Key = (sqlite.prepare('SELECT r2_key FROM site_files WHERE site_id = ? AND path = ?').get(p1.id, 'index.html') as { r2_key: string }).r2_key;
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': '<h1>v5</h1>', 'shared-with-v5.txt': 'shared-payload' });
+    const v5 = sqlite.prepare('SELECT id FROM site_versions WHERE site_id = ? AND number = 5').get(p1.id) as { id: string };
+    const v5DupSharedKey = (sqlite.prepare(
+      'SELECT r2_key FROM site_version_files WHERE version_id = ? AND path = ?',
+    ).get(v5.id, 'shared-with-v5.txt') as { r2_key: string }).r2_key;
+    // Share the exact R2 object between v1 (will be pruned) and v5 (will be retained after downgrade)
+    sqlite.prepare('UPDATE site_version_files SET r2_key = ? WHERE version_id = ? AND path = ?')
+      .run(sharedWithV5Key, v5.id, 'shared-with-v5.txt');
+    sqlite.prepare('UPDATE site_files SET r2_key = ? WHERE site_id = ? AND path = ?')
+      .run(sharedWithV5Key, p1.id, 'shared-with-v5.txt');
+    bucket.objects.delete(v5DupSharedKey);
+
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': '<h1>v6</h1>' });
+    const v6Key = (sqlite.prepare('SELECT r2_key FROM site_files WHERE site_id = ? AND path = ?').get(p1.id, 'index.html') as { r2_key: string }).r2_key;
+
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(p1.id)).toEqual({ c: 6 });
+
+    // Downgrade user from Pro (20 kept) to Free (3 kept)
+    sqlite.prepare("UPDATE users SET tier = 'free' WHERE id = 'pro-user'").run();
+
+    // Next replace (v7) prunes v1..v4 down to 3 kept versions: [7, 6, 5]
+    await replaceSite(PRO_KEY, p1.id, { 'index.html': '<h1>v7</h1>' });
+    const v7Key = (sqlite.prepare('SELECT r2_key FROM site_files WHERE site_id = ? AND path = ?').get(p1.id, 'index.html') as { r2_key: string }).r2_key;
+
+    const versionsAfterDowngrade = await (await fetchWorker(`/sites/${p1.id}/versions`, {
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    })).json() as { versionsKept: number; versions: Array<{ number: number }> };
+    expect(versionsAfterDowngrade.versionsKept).toBe(3);
+    expect(versionsAfterDowngrade.versions.map(v => v.number)).toEqual([7, 6, 5]);
+
+    // Unreferenced objects from pruned v1..v4 are deleted
+    expect(bucket.objects.has(v1OnlyKey)).toBe(false);
+    expect(bucket.objects.has(v2Key)).toBe(false);
+    expect(bucket.objects.has(v3Key)).toBe(false);
+    expect(bucket.objects.has(v4Key)).toBe(false);
+
+    // Shared object referenced by retained v5 AND all objects of v5, v6, v7 remain untouched
+    expect(bucket.objects.has(sharedWithV5Key)).toBe(true);
+    expect(bucket.objects.has(v6Key)).toBe(true);
+    expect(bucket.objects.has(v7Key)).toBe(true);
+
+    // Rolling back to v5 (while on Free) creates v8, prunes v5, yet keeps v5's objects alive via v8 + live!
+    const rbToV5 = await fetchWorker(`/sites/${p1.id}/versions/5/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${PRO_KEY}` },
+    });
+    expect(rbToV5.status).toBe(200);
+    expect(bucket.objects.has(sharedWithV5Key)).toBe(true);
+    expect(await (await fetchWorker(`/s/${p1.id}/shared-with-v5.txt`)).text()).toBe('shared-payload');
+    expect(await (await fetchWorker(`/s/${p1.id}/`)).text()).toBe('<h1>v5</h1>');
+  });
 });
 
 function withContentLength(init?: RequestInit): RequestInit | undefined {
@@ -752,6 +986,7 @@ function withContentLength(init?: RequestInit): RequestInit | undefined {
 
 class MemoryBucket {
   objects = new Map<string, { body: ArrayBuffer; contentType?: string }>();
+  deleteCalls: string[][] = [];
 
   async put(key: string, body: ArrayBuffer | ReadableStream<Uint8Array>, options?: R2PutOptions): Promise<void> {
     this.objects.set(key, {
@@ -768,6 +1003,7 @@ class MemoryBucket {
 
   async delete(keyOrKeys: string | string[]): Promise<void> {
     const keys = Array.isArray(keyOrKeys) ? keyOrKeys : [keyOrKeys];
+    this.deleteCalls.push([...keys]);
     for (const key of keys) {
       this.objects.delete(key);
     }

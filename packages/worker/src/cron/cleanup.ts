@@ -1,9 +1,16 @@
 import type { Env } from '../types.js';
 import { cleanSiteVisits } from '../lib/visits.js';
 import { maintainCustomDomains } from '../lib/custom-domains.js';
-import { cleanupDeletedSiteVersions, deleteSiteVersionsAndObjects } from '../lib/site-versions.js';
+import {
+  DEFAULT_MAX_R2_DELETE_BATCHES,
+  R2_BULK_DELETE_CHUNK_SIZE,
+  cleanupDeletedSiteVersions,
+  deletePendingR2KeyRows,
+  deleteSiteVersionsAndObjects,
+} from '../lib/site-versions.js';
 
 const BATCH_SIZE = 100;
+const MAX_EXPIRED_SITES_PER_RUN = 100;
 
 /**
  * Cron handler: deletes expired files from R2 and marks them deleted in D1.
@@ -52,40 +59,29 @@ export async function handleCleanup(env: Env): Promise<void> {
     }
   }
 
-  while (true) {
-    const expiredSites = await env.DB.prepare(`
-      SELECT id FROM sites
-      WHERE expires_at IS NOT NULL
-        AND datetime(expires_at) < datetime('now')
-        AND deleted_at IS NULL
-      LIMIT ?
-    `).bind(BATCH_SIZE).all<{ id: string }>();
+  const expiredSites = await env.DB.prepare(`
+    SELECT id FROM sites
+    WHERE expires_at IS NOT NULL
+      AND datetime(expires_at) < datetime('now')
+      AND deleted_at IS NULL
+    LIMIT ?
+  `).bind(MAX_EXPIRED_SITES_PER_RUN).all<{ id: string }>();
 
-    if (!expiredSites.results || expiredSites.results.length === 0) {
-      break;
-    }
-
-    const siteIds = expiredSites.results.map(r => r.id);
-    for (const siteId of siteIds) {
-      await deleteSiteFiles(env, siteId);
-      await deleteSiteVersionsAndObjects(env, siteId);
-    }
-
-    const stmts = siteIds.map(siteId =>
-      env.DB.prepare('UPDATE sites SET deleted_at = datetime(\'now\') WHERE id = ?').bind(siteId)
-    );
-    await env.DB.batch(stmts);
-
-    totalSitesDeleted += siteIds.length;
-
-    if (siteIds.length < BATCH_SIZE) {
-      break;
+  for (const { id: siteId } of expiredSites.results || []) {
+    try {
+      // Queue distinct non-live version keys BEFORE removing live site_files so live keys are not re-deleted.
+      await deleteSiteVersionsAndObjects(env, siteId, { deferR2Delete: true });
+      await queueAndDeleteSiteFiles(env, siteId);
+      await env.DB.prepare("UPDATE sites SET deleted_at = datetime('now') WHERE id = ?").bind(siteId).run();
+      totalSitesDeleted++;
+    } catch (err) {
+      console.error(`Failed to clean up expired site ${siteId}:`, err);
     }
   }
 
   // Clean up any remaining version snapshots belonging to soft-deleted sites
   // (e.g. expired sites marked deleted on read by serveSite).
-  await cleanupDeletedSiteVersions(env);
+  await cleanupDeletedSiteVersions(env, { maxSites: MAX_EXPIRED_SITES_PER_RUN });
 
   // Drafts are temporary upload workspaces. A failed or interrupted publish
   // should not consume a user's quota for the full retention period.
@@ -206,24 +202,27 @@ export async function handleCleanup(env: Env): Promise<void> {
     DELETE FROM access_codes WHERE datetime(expires_at) < datetime('now') OR attempts >= 5
   `).run();
 
-  while (true) {
+  for (let batchIndex = 0; batchIndex < DEFAULT_MAX_R2_DELETE_BATCHES; batchIndex++) {
     const pendingObjects = await env.DB.prepare(`
       SELECT r2_key FROM pending_r2_deletions
       LIMIT ?
-    `).bind(BATCH_SIZE).all<{ r2_key: string }>();
+    `).bind(R2_BULK_DELETE_CHUNK_SIZE).all<{ r2_key: string }>();
 
-    const keys = pendingObjects.results || [];
+    const keys = (pendingObjects.results || []).map(row => row.r2_key);
     if (keys.length === 0) {
       break;
     }
 
-    for (const { r2_key: key } of keys) {
-      await env.BUCKET.delete(key);
-      await env.DB.prepare('DELETE FROM pending_r2_deletions WHERE r2_key = ?').bind(key).run();
-      totalPendingObjectsDeleted++;
+    try {
+      await env.BUCKET.delete(keys);
+      await deletePendingR2KeyRows(env.DB, keys);
+      totalPendingObjectsDeleted += keys.length;
+    } catch (err) {
+      console.error(`Failed to delete ${keys.length} pending R2 object(s):`, err);
+      break;
     }
 
-    if (keys.length < BATCH_SIZE) {
+    if (keys.length < R2_BULK_DELETE_CHUNK_SIZE) {
       break;
     }
   }
@@ -238,24 +237,14 @@ export async function handleCleanup(env: Env): Promise<void> {
   );
 }
 
-async function deleteSiteFiles(env: Env, siteId: string): Promise<void> {
-  while (true) {
-    const files = await env.DB.prepare(`
-      SELECT r2_key FROM site_files WHERE site_id = ? LIMIT ?
-    `).bind(siteId, BATCH_SIZE).all<{ r2_key: string }>();
-
-    const keys = files.results || [];
-    if (keys.length === 0) {
-      break;
-    }
-
-    await Promise.all(keys.map(file => env.BUCKET.delete(file.r2_key)));
-
-    const placeholders = keys.map(() => '?').join(',');
-    await env.DB.prepare(`
-      DELETE FROM site_files WHERE site_id = ? AND r2_key IN (${placeholders})
-    `).bind(siteId, ...keys.map(file => file.r2_key)).run();
-  }
+async function queueAndDeleteSiteFiles(env: Env, siteId: string): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare(`
+      INSERT OR IGNORE INTO pending_r2_deletions (r2_key)
+      SELECT r2_key FROM site_files WHERE site_id = ?
+    `).bind(siteId),
+    env.DB.prepare('DELETE FROM site_files WHERE site_id = ?').bind(siteId),
+  ]);
 }
 
 async function deleteBundleFiles(env: Env, bundleId: string): Promise<void> {

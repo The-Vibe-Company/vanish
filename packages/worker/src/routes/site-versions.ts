@@ -35,8 +35,8 @@ siteVersionRoutes.get('/sites/:id/versions', async (c) => {
     return c.json(structuredError('forbidden', 'Not authorized', 403), 403);
   }
   if (isExpired(site.expires_at)) {
-    await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
     await deleteSiteVersionsAndObjects(c.env, site.id);
+    await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
     return c.json(structuredError('site_expired', 'This site has expired', 410), 410);
   }
 
@@ -74,8 +74,8 @@ siteVersionRoutes.post('/sites/:id/versions/:number/rollback', async (c) => {
     return c.json(structuredError('site_not_published', 'Only published sites can be rolled back', 409), 409);
   }
   if (isExpired(site.expires_at)) {
-    await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
     await deleteSiteVersionsAndObjects(c.env, site.id);
+    await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
     return c.json(structuredError('site_expired', 'This site has expired', 410), 410);
   }
 

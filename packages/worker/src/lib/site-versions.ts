@@ -6,6 +6,8 @@ const MAX_LABEL_LENGTH = 200;
 const D1_IN_CHUNK_SIZE = 50;
 const PAGE_SIZE = 500;
 const CLEANUP_BATCH_SIZE = 100;
+export const R2_BULK_DELETE_CHUNK_SIZE = 1000;
+export const DEFAULT_MAX_R2_DELETE_BATCHES = 10;
 
 export interface SerializedSiteVersion {
   id: string;
@@ -448,18 +450,83 @@ export async function listPrunableVersionObjectKeys(
 }
 
 /**
- * Given candidate R2 keys, filter to those actually present in `pending_r2_deletions`
- * and attempt to delete them from R2 immediately (leaving failures queued for cron).
+ * Delete rows from `pending_r2_deletions` in D1-safe IN chunks batched together.
  */
-export async function drainPendingR2Candidates(env: Env, candidateKeys: string[]): Promise<void> {
-  if (candidateKeys.length === 0) {
+export async function deletePendingR2KeyRows(db: D1Database, keys: string[]): Promise<void> {
+  if (keys.length === 0) {
+    return;
+  }
+  const maxStatementsPerBatch = 20;
+  let statements: D1PreparedStatement[] = [];
+  for (let offset = 0; offset < keys.length; offset += D1_IN_CHUNK_SIZE) {
+    const chunk = keys.slice(offset, offset + D1_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(',');
+    statements.push(
+      db.prepare(`DELETE FROM pending_r2_deletions WHERE r2_key IN (${placeholders})`).bind(...chunk),
+    );
+    if (statements.length >= maxStatementsPerBatch) {
+      await db.batch(statements);
+      statements = [];
+    }
+  }
+  if (statements.length > 0) {
+    await db.batch(statements);
+  }
+}
+
+/**
+ * Delete already-queued R2 keys in bulk chunks of up to 1,000 keys per R2 call,
+ * bounded to `maxDeleteBatches` calls. Any remaining keys stay safely in
+ * `pending_r2_deletions` for the next cleanup run.
+ */
+async function deleteQueuedR2KeysInChunks(
+  env: Env,
+  keys: string[],
+  maxDeleteBatches: number,
+): Promise<number> {
+  const uniqueKeys = Array.from(new Set(keys));
+  let batchesUsed = 0;
+  let deletedCount = 0;
+
+  for (
+    let offset = 0;
+    offset < uniqueKeys.length && batchesUsed < maxDeleteBatches;
+    offset += R2_BULK_DELETE_CHUNK_SIZE
+  ) {
+    const chunk = uniqueKeys.slice(offset, offset + R2_BULK_DELETE_CHUNK_SIZE);
+    batchesUsed++;
+    try {
+      await env.BUCKET.delete(chunk);
+      await deletePendingR2KeyRows(env.DB, chunk);
+      deletedCount += chunk.length;
+    } catch (err) {
+      console.error(`Failed to delete ${chunk.length} pending R2 object(s):`, err);
+      break;
+    }
+  }
+
+  return deletedCount;
+}
+
+/**
+ * Given candidate R2 keys, filter to those actually present in `pending_r2_deletions`
+ * and attempt to delete them from R2 in bulk chunks (leaving failures or overflow
+ * queued for cron).
+ */
+export async function drainPendingR2Candidates(
+  env: Env,
+  candidateKeys: string[],
+  maxDeleteBatches = DEFAULT_MAX_R2_DELETE_BATCHES,
+): Promise<void> {
+  if (candidateKeys.length === 0 || maxDeleteBatches <= 0) {
     return;
   }
 
+  const maxKeys = maxDeleteBatches * R2_BULK_DELETE_CHUNK_SIZE;
   const uniqueKeys = Array.from(new Set(candidateKeys));
   const queuedKeys: string[] = [];
 
-  for (let offset = 0; offset < uniqueKeys.length; offset += D1_IN_CHUNK_SIZE) {
+  for (let offset = 0; offset < uniqueKeys.length && queuedKeys.length < maxKeys; offset += D1_IN_CHUNK_SIZE) {
     const chunk = uniqueKeys.slice(offset, offset + D1_IN_CHUNK_SIZE);
     const placeholders = chunk.map(() => '?').join(',');
     const rows = await env.DB.prepare(`
@@ -470,20 +537,13 @@ export async function drainPendingR2Candidates(env: Env, candidateKeys: string[]
 
     for (const row of rows.results || []) {
       queuedKeys.push(row.r2_key);
+      if (queuedKeys.length >= maxKeys) {
+        break;
+      }
     }
   }
 
-  for (let offset = 0; offset < queuedKeys.length; offset += D1_IN_CHUNK_SIZE) {
-    const chunk = queuedKeys.slice(offset, offset + D1_IN_CHUNK_SIZE);
-    try {
-      await env.BUCKET.delete(chunk);
-      await env.DB.batch(chunk.map(key =>
-        env.DB.prepare('DELETE FROM pending_r2_deletions WHERE r2_key = ?').bind(key)
-      ));
-    } catch (err) {
-      console.error(`Failed to delete ${chunk.length} pending R2 object(s):`, err);
-    }
-  }
+  await deleteQueuedR2KeysInChunks(env, queuedKeys, maxDeleteBatches);
 }
 
 /**
@@ -644,49 +704,101 @@ export function buildLegacyBackfillVersionStatements(
 }
 
 /**
- * Delete all retained `site_versions`, `site_version_files`, and their R2 objects
- * for a site that is being deleted or expired.
+ * Delete all retained `site_versions` and `site_version_files` for a site and
+ * queue their DISTINCT non-live R2 objects for bulk deletion (skipping keys
+ * still present in live `site_files` or in `skipKeys` so live objects are not
+ * deleted twice). When `deferR2Delete` is false (default), deletes up to
+ * `maxDeleteBatches` chunks of 1,000 keys immediately via `BUCKET.delete(keys)`
+ * and leaves any overflow safely in `pending_r2_deletions` for cron.
  */
-export async function deleteSiteVersionsAndObjects(env: Env, siteId: string): Promise<void> {
+export async function deleteSiteVersionsAndObjects(
+  env: Env,
+  siteId: string,
+  options: {
+    skipKeys?: ReadonlySet<string>;
+    maxDeleteBatches?: number;
+    deferR2Delete?: boolean;
+  } = {},
+): Promise<void> {
   try {
-    while (true) {
-      const versions = await env.DB.prepare(`
-        SELECT id
-        FROM site_versions
-        WHERE site_id = ?
-        LIMIT ?
-      `).bind(siteId, CLEANUP_BATCH_SIZE).all<{ id: string }>();
+    const hasVersion = await env.DB.prepare(`
+      SELECT 1 AS ok
+      FROM site_versions
+      WHERE site_id = ?
+      LIMIT 1
+    `).bind(siteId).first<{ ok: number }>();
+    if (!hasVersion) {
+      return;
+    }
 
-      const versionRows = versions.results || [];
-      if (versionRows.length === 0) {
-        return;
-      }
+    const deferR2Delete = options.deferR2Delete ?? false;
+    const maxDeleteBatches = Math.max(0, Math.floor(options.maxDeleteBatches ?? DEFAULT_MAX_R2_DELETE_BATCHES));
+    const maxImmediateKeys = deferR2Delete ? 0 : maxDeleteBatches * R2_BULK_DELETE_CHUNK_SIZE;
 
-      for (const { id: versionId } of versionRows) {
-        while (true) {
-          const files = await env.DB.prepare(`
-            SELECT DISTINCT r2_key
-            FROM site_version_files
-            WHERE version_id = ?
-            LIMIT ?
-          `).bind(versionId, D1_IN_CHUNK_SIZE).all<{ r2_key: string }>();
+    const immediateKeys: string[] = [];
+    if (maxImmediateKeys > 0) {
+      let after = '';
+      while (immediateKeys.length < maxImmediateKeys) {
+        const remaining = maxImmediateKeys - immediateKeys.length;
+        const pageLimit = Math.min(PAGE_SIZE, remaining);
+        const page = await env.DB.prepare(`
+          SELECT DISTINCT svf.r2_key AS r2_key
+          FROM site_version_files svf
+          JOIN site_versions sv ON sv.id = svf.version_id
+          WHERE sv.site_id = ?
+            AND NOT EXISTS (
+              SELECT 1
+              FROM site_files sf
+              WHERE sf.site_id = ?
+                AND sf.r2_key = svf.r2_key
+            )
+            AND svf.r2_key > ?
+          ORDER BY svf.r2_key ASC
+          LIMIT ?
+        `).bind(siteId, siteId, after, pageLimit).all<{ r2_key: string }>();
 
-          const keys = (files.results || []).map(row => row.r2_key);
-          if (keys.length === 0) {
-            break;
+        const rows = page.results || [];
+        for (const row of rows) {
+          if (!options.skipKeys?.has(row.r2_key)) {
+            immediateKeys.push(row.r2_key);
           }
-
-          await Promise.all(keys.map(key => env.BUCKET.delete(key)));
-
-          const placeholders = keys.map(() => '?').join(',');
-          await env.DB.prepare(`
-            DELETE FROM site_version_files
-            WHERE version_id = ? AND r2_key IN (${placeholders})
-          `).bind(versionId, ...keys).run();
         }
-
-        await env.DB.prepare('DELETE FROM site_versions WHERE id = ?').bind(versionId).run();
+        if (rows.length < pageLimit) {
+          break;
+        }
+        after = rows[rows.length - 1].r2_key;
       }
+    }
+
+    await env.DB.batch([
+      env.DB.prepare(`
+        INSERT OR IGNORE INTO pending_r2_deletions (r2_key)
+        SELECT DISTINCT svf.r2_key
+        FROM site_version_files svf
+        JOIN site_versions sv ON sv.id = svf.version_id
+        WHERE sv.site_id = ?
+          AND NOT EXISTS (
+            SELECT 1
+            FROM site_files sf
+            WHERE sf.site_id = ?
+              AND sf.r2_key = svf.r2_key
+          )
+      `).bind(siteId, siteId),
+      env.DB.prepare(`
+        DELETE FROM site_version_files
+        WHERE version_id IN (
+          SELECT id FROM site_versions WHERE site_id = ?
+        )
+      `).bind(siteId),
+      env.DB.prepare('DELETE FROM site_versions WHERE site_id = ?').bind(siteId),
+    ]);
+
+    if (options.skipKeys && options.skipKeys.size > 0) {
+      await deletePendingR2KeyRows(env.DB, Array.from(options.skipKeys));
+    }
+
+    if (immediateKeys.length > 0) {
+      await deleteQueuedR2KeysInChunks(env, immediateKeys, maxDeleteBatches);
     }
   } catch (err) {
     if (isMissingTableError(err, 'site_versions') || isMissingTableError(err, 'site_version_files')) {
@@ -698,34 +810,34 @@ export async function deleteSiteVersionsAndObjects(env: Env, siteId: string): Pr
 
 /**
  * Sweep orphaned versions belonging to sites that were soft-deleted outside the
- * direct delete route (for example, expired on read in `serveSite`).
+ * direct delete route (for example, expired on read in `serveSite`). Bounded per
+ * cron invocation and isolated per site so one failure cannot abort other jobs.
  */
-export async function cleanupDeletedSiteVersions(env: Env): Promise<number> {
+export async function cleanupDeletedSiteVersions(
+  env: Env,
+  options: { maxSites?: number } = {},
+): Promise<number> {
+  const maxSites = Math.max(1, Math.floor(options.maxSites ?? CLEANUP_BATCH_SIZE));
   let cleanedSites = 0;
   try {
-    while (true) {
-      const rows = await env.DB.prepare(`
-        SELECT DISTINCT sv.site_id AS site_id
-        FROM site_versions sv
-        JOIN sites s ON s.id = sv.site_id
-        WHERE s.deleted_at IS NOT NULL
-        LIMIT ?
-      `).bind(CLEANUP_BATCH_SIZE).all<{ site_id: string }>();
+    const rows = await env.DB.prepare(`
+      SELECT DISTINCT sv.site_id AS site_id
+      FROM site_versions sv
+      JOIN sites s ON s.id = sv.site_id
+      WHERE s.deleted_at IS NOT NULL
+      LIMIT ?
+    `).bind(maxSites).all<{ site_id: string }>();
 
-      const siteIds = (rows.results || []).map(row => row.site_id);
-      if (siteIds.length === 0) {
-        return cleanedSites;
-      }
-
-      for (const siteId of siteIds) {
-        await deleteSiteVersionsAndObjects(env, siteId);
+    for (const { site_id: siteId } of rows.results || []) {
+      try {
+        await deleteSiteVersionsAndObjects(env, siteId, { deferR2Delete: true });
         cleanedSites++;
-      }
-
-      if (siteIds.length < CLEANUP_BATCH_SIZE) {
-        return cleanedSites;
+      } catch (err) {
+        console.error(`Failed to clean up versions for deleted site ${siteId}:`, err);
       }
     }
+
+    return cleanedSites;
   } catch (err) {
     if (isMissingTableError(err, 'site_versions') || isMissingTableError(err, 'site_version_files')) {
       return cleanedSites;

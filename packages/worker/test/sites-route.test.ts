@@ -936,6 +936,12 @@ class FakeStatement {
       return { count } as T;
     }
 
+    if (sql.includes('SELECT 1 AS ok FROM site_versions WHERE site_id = ? LIMIT 1')) {
+      const [siteId] = this.args as [string];
+      const has = Array.from(this.db.siteVersions.values()).some(v => v.site_id === siteId);
+      return (has ? { ok: 1 } : null) as T | null;
+    }
+
     if (sql.includes('FROM site_versions WHERE id = ?')) {
       const [id] = this.args as [string];
       return (this.db.siteVersions.get(id) || null) as T | null;
@@ -1067,6 +1073,26 @@ class FakeStatement {
           .sort((a, b) => a.r2_key.localeCompare(b.r2_key))
           .slice(0, limit) as T[],
       };
+    }
+
+    if (sql.includes('SELECT DISTINCT svf.r2_key AS r2_key FROM site_version_files svf JOIN site_versions sv')) {
+      const [siteId, , after, limit] = this.args as [string, string, string, number];
+      const versionIds = new Set(
+        Array.from(this.db.siteVersions.values())
+          .filter(v => v.site_id === siteId)
+          .map(v => v.id),
+      );
+      const liveKeys = new Set(
+        Array.from(this.db.siteFiles.values())
+          .filter(f => f.site_id === siteId)
+          .map(f => f.r2_key),
+      );
+      const keys = Array.from(new Set(
+        this.db.siteVersionFiles
+          .filter(f => versionIds.has(f.version_id) && !liveKeys.has(f.r2_key) && f.r2_key > after)
+          .map(f => f.r2_key),
+      )).sort().slice(0, limit);
+      return { results: keys.map(r2_key => ({ r2_key })) as T[] };
     }
 
     if (sql.includes('SELECT DISTINCT svf.r2_key AS r2_key FROM site_version_files svf')) {
@@ -1246,6 +1272,26 @@ class FakeStatement {
       return;
     }
 
+    if (sql.includes('INSERT OR IGNORE INTO pending_r2_deletions') && sql.includes('FROM site_version_files svf JOIN site_versions sv')) {
+      const [siteId] = this.args as [string];
+      const versionIds = new Set(
+        Array.from(this.db.siteVersions.values())
+          .filter(v => v.site_id === siteId)
+          .map(v => v.id),
+      );
+      const liveKeys = new Set(
+        Array.from(this.db.siteFiles.values())
+          .filter(f => f.site_id === siteId)
+          .map(f => f.r2_key),
+      );
+      for (const f of this.db.siteVersionFiles) {
+        if (versionIds.has(f.version_id) && !liveKeys.has(f.r2_key)) {
+          this.db.pendingR2Deletions.add(f.r2_key);
+        }
+      }
+      return;
+    }
+
     if (sql.includes('INSERT OR IGNORE INTO pending_r2_deletions') && sql.includes('FROM site_version_files svf')) {
       const [siteId, keep] = this.args as [string, number];
       const prunableIds = new Set(
@@ -1264,6 +1310,27 @@ class FakeStatement {
       for (const f of this.db.siteVersionFiles) {
         if (prunableIds.has(f.version_id) && !liveKeys.has(f.r2_key) && !keptVersionKeys.has(f.r2_key)) {
           this.db.pendingR2Deletions.add(f.r2_key);
+        }
+      }
+      return;
+    }
+
+    if (sql.includes('DELETE FROM site_version_files WHERE version_id IN ( SELECT id FROM site_versions WHERE site_id = ? )')) {
+      const [siteId] = this.args as [string];
+      const versionIds = new Set(
+        Array.from(this.db.siteVersions.values())
+          .filter(v => v.site_id === siteId)
+          .map(v => v.id),
+      );
+      this.db.siteVersionFiles = this.db.siteVersionFiles.filter(f => !versionIds.has(f.version_id));
+      return;
+    }
+
+    if (sql === 'DELETE FROM site_versions WHERE site_id = ?') {
+      const [siteId] = this.args as [string];
+      for (const v of Array.from(this.db.siteVersions.values())) {
+        if (v.site_id === siteId) {
+          this.db.siteVersions.delete(v.id);
         }
       }
       return;
@@ -1512,6 +1579,13 @@ class FakeStatement {
         site.expected_file_count = expectedFileCount;
         site.expires_at = expiresAt;
         site.upload_token = null;
+      }
+      return;
+    }
+
+    if (sql.includes('DELETE FROM pending_r2_deletions WHERE r2_key IN')) {
+      for (const key of this.args as string[]) {
+        this.db.pendingR2Deletions.delete(key);
       }
       return;
     }
