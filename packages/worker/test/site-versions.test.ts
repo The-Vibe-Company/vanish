@@ -4,7 +4,12 @@ import worker from '../src/index.js';
 import { handleCleanup } from '../src/cron/cleanup.js';
 import { hashApiKey } from '../src/lib/api-key.js';
 import { getActiveStorageBytes } from '../src/lib/storage.js';
-import { validateVersionLabel } from '../src/lib/site-versions.js';
+import {
+  buildRollbackSiteVersionStatements,
+  buildSnapshotSiteVersionStatements,
+  getSiteVersionById,
+  validateVersionLabel,
+} from '../src/lib/site-versions.js';
 import type { Env, Tier } from '../src/types.js';
 import { createSqliteD1 } from './helpers/sqlite-d1.js';
 
@@ -662,6 +667,64 @@ describe('site deploy history and rollback', () => {
     });
     expect(expiredVersions.status).toBe(410);
     expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(p1.id)).toEqual({ c: 0 });
+  });
+
+  it('guards rollback batch against concurrent pruning so live site_files are never wiped', async () => {
+    const { published: p1 } = await publishNewSite(FREE_KEY, { 'index.html': '<h1>v1</h1>' });
+    await replaceSite(FREE_KEY, p1.id, { 'index.html': '<h1>v2-live</h1>' });
+
+    const v1 = sqlite.prepare(
+      'SELECT id, site_id, number, root_path, size_bytes, file_count, created_at, created_by, label FROM site_versions WHERE site_id = ? AND number = 1',
+    ).get(p1.id) as {
+      id: string;
+      site_id: string;
+      number: number;
+      root_path: string;
+      size_bytes: number;
+      file_count: number;
+      created_at: string;
+      created_by: string | null;
+      label: string | null;
+    };
+
+    // Simulate v1 being pruned concurrently right before the rollback batch executes.
+    sqlite.prepare('DELETE FROM site_version_files WHERE version_id = ?').run(v1.id);
+    sqlite.prepare('DELETE FROM site_versions WHERE id = ?').run(v1.id);
+
+    const rollback = buildRollbackSiteVersionStatements(env.DB, {
+      siteId: p1.id,
+      targetVersion: v1,
+      createdAt: new Date().toISOString(),
+      createdBy: 'free-user',
+      versionsKept: 3,
+    });
+    await env.DB.batch(rollback.statements);
+
+    // No new version created AND live site remains 100% intact!
+    expect(await getSiteVersionById(env.DB, rollback.versionId)).toBeNull();
+    const live = await fetchWorker(`/s/${p1.id}/`);
+    expect(live.status).toBe(200);
+    expect(await live.text()).toBe('<h1>v2-live</h1>');
+  });
+
+  it('guards initialOnly publish snapshot against duplicate v1 creation', async () => {
+    const { published: p1 } = await publishNewSite(FREE_KEY, { 'index.html': '<h1>v1</h1>' });
+
+    // Running a second initialOnly snapshot for the same site is a safe no-op.
+    const dup = buildSnapshotSiteVersionStatements(env.DB, {
+      siteId: p1.id,
+      rootPath: 'index.html',
+      sizeBytes: 11,
+      fileCount: 1,
+      createdAt: new Date().toISOString(),
+      createdBy: 'free-user',
+      label: 'duplicate',
+      initialOnly: true,
+    });
+    await env.DB.batch(dup.statements);
+
+    expect(await getSiteVersionById(env.DB, dup.versionId)).toBeNull();
+    expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(p1.id)).toEqual({ c: 1 });
   });
 });
 

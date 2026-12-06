@@ -92,9 +92,44 @@ export function buildSnapshotSiteVersionStatements(
     createdAt: string;
     createdBy: string | null;
     label: string | null;
+    initialOnly?: boolean;
   },
 ): { versionId: string; statements: D1PreparedStatement[] } {
   const versionId = nanoid(VERSION_ID_LENGTH);
+  if (input.initialOnly) {
+    return {
+      versionId,
+      statements: [
+        db.prepare(`
+          INSERT INTO site_versions (id, site_id, number, root_path, size_bytes, file_count, created_at, created_by, label)
+          SELECT ?, ?, 1, ?, ?, ?, ?, ?, ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM site_versions WHERE site_id = ?
+          )
+        `).bind(
+          versionId,
+          input.siteId,
+          input.rootPath,
+          input.sizeBytes,
+          input.fileCount,
+          input.createdAt,
+          input.createdBy,
+          input.label,
+          input.siteId,
+        ),
+        db.prepare(`
+          INSERT INTO site_version_files (version_id, path, r2_key, size_bytes, content_type)
+          SELECT ?, path, r2_key, size_bytes, content_type
+          FROM site_files
+          WHERE site_id = ?
+            AND EXISTS (
+              SELECT 1 FROM site_versions WHERE id = ?
+            )
+        `).bind(versionId, input.siteId, versionId),
+      ],
+    };
+  }
+
   return {
     versionId,
     statements: [
@@ -210,27 +245,49 @@ export function buildRollbackSiteVersionStatements(
   const label = `rollback of ${input.targetVersion.number}`;
 
   const statements: D1PreparedStatement[] = [
-    db.prepare('DELETE FROM site_files WHERE site_id = ?').bind(input.siteId),
+    db.prepare(`
+      DELETE FROM site_files
+      WHERE site_id = ?
+        AND EXISTS (
+          SELECT 1 FROM site_versions WHERE id = ? AND site_id = ?
+        )
+        AND EXISTS (
+          SELECT 1 FROM site_version_files WHERE version_id = ?
+        )
+    `).bind(input.siteId, input.targetVersion.id, input.siteId, input.targetVersion.id),
     db.prepare(`
       INSERT INTO site_files (site_id, path, content_type, size_bytes, r2_key)
       SELECT ?, path, content_type, size_bytes, r2_key
       FROM site_version_files
       WHERE version_id = ?
-    `).bind(input.siteId, input.targetVersion.id),
+        AND EXISTS (
+          SELECT 1 FROM site_versions WHERE id = ? AND site_id = ?
+        )
+    `).bind(input.siteId, input.targetVersion.id, input.targetVersion.id, input.siteId),
     db.prepare(`
       UPDATE sites
       SET root_path = ?, size_bytes = ?, file_count = ?, expected_file_count = ?
-      WHERE id = ? AND deleted_at IS NULL
+      WHERE id = ?
+        AND deleted_at IS NULL
+        AND EXISTS (
+          SELECT 1 FROM site_versions WHERE id = ? AND site_id = ?
+        )
+        AND EXISTS (
+          SELECT 1 FROM site_version_files WHERE version_id = ?
+        )
     `).bind(
       input.targetVersion.root_path,
       input.targetVersion.size_bytes,
       input.targetVersion.file_count,
       input.targetVersion.file_count,
       input.siteId,
+      input.targetVersion.id,
+      input.siteId,
+      input.targetVersion.id,
     ),
     db.prepare(`
       INSERT INTO site_versions (id, site_id, number, root_path, size_bytes, file_count, created_at, created_by, label)
-      VALUES (
+      SELECT
         ?,
         ?,
         COALESCE((SELECT MAX(number) FROM site_versions WHERE site_id = ?), 0) + 1,
@@ -240,7 +297,12 @@ export function buildRollbackSiteVersionStatements(
         ?,
         ?,
         ?
+      WHERE EXISTS (
+        SELECT 1 FROM site_versions WHERE id = ? AND site_id = ?
       )
+        AND EXISTS (
+          SELECT 1 FROM site_version_files WHERE version_id = ?
+        )
     `).bind(
       versionId,
       input.siteId,
@@ -251,13 +313,19 @@ export function buildRollbackSiteVersionStatements(
       input.createdAt,
       input.createdBy,
       label,
+      input.targetVersion.id,
+      input.siteId,
+      input.targetVersion.id,
     ),
     db.prepare(`
       INSERT INTO site_version_files (version_id, path, r2_key, size_bytes, content_type)
       SELECT ?, path, r2_key, size_bytes, content_type
       FROM site_version_files
       WHERE version_id = ?
-    `).bind(versionId, input.targetVersion.id),
+        AND EXISTS (
+          SELECT 1 FROM site_versions WHERE id = ?
+        )
+    `).bind(versionId, input.targetVersion.id, versionId),
   ];
 
   if (input.versionsKept > 0) {
@@ -549,7 +617,10 @@ export function buildLegacyBackfillVersionStatements(
   return [
     db.prepare(`
       INSERT INTO site_versions (id, site_id, number, root_path, size_bytes, file_count, created_at, created_by, label)
-      VALUES (?, ?, 1, ?, ?, ?, ?, ?, NULL)
+      SELECT ?, ?, 1, ?, ?, ?, ?, ?, NULL
+      WHERE NOT EXISTS (
+        SELECT 1 FROM site_versions WHERE site_id = ?
+      )
     `).bind(
       versionId,
       site.id,
@@ -558,13 +629,17 @@ export function buildLegacyBackfillVersionStatements(
       site.file_count,
       site.published_at || site.created_at,
       site.user_id,
+      site.id,
     ),
     db.prepare(`
       INSERT INTO site_version_files (version_id, path, r2_key, size_bytes, content_type)
       SELECT ?, path, r2_key, size_bytes, content_type
       FROM site_files
       WHERE site_id = ?
-    `).bind(versionId, site.id),
+        AND EXISTS (
+          SELECT 1 FROM site_versions WHERE id = ?
+        )
+    `).bind(versionId, site.id, versionId),
   ];
 }
 

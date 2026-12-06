@@ -804,6 +804,7 @@ sites.post('/sites/:id/publish', async (c) => {
         createdAt: publishedAt,
         createdBy: auth.userId,
         label: validatedLabel.value,
+        initialOnly: true,
       })
     : null;
   const publishStatements = [

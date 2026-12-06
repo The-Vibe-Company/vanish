@@ -1205,26 +1205,33 @@ class FakeStatement {
           label,
         });
       } else {
-        const [id, siteId, rootPath, sizeBytes, fileCount, createdAt, createdBy] = this.args as [
-          string, string, string, number, number, string, string | null,
+        const [id, siteId, rootPath, sizeBytes, fileCount, createdAt, createdBy, maybeLabel] = this.args as [
+          string, string, string, number, number, string, string | null, string | null,
         ];
-        this.db.siteVersions.set(id, {
-          id,
-          site_id: siteId,
-          number: 1,
-          root_path: rootPath,
-          size_bytes: sizeBytes,
-          file_count: fileCount,
-          created_at: createdAt,
-          created_by: createdBy,
-          label: null,
-        });
+        const hasExisting = Array.from(this.db.siteVersions.values()).some(v => v.site_id === siteId);
+        if (!hasExisting) {
+          const label = sql.includes('NULL WHERE NOT EXISTS') ? null : (maybeLabel ?? null);
+          this.db.siteVersions.set(id, {
+            id,
+            site_id: siteId,
+            number: 1,
+            root_path: rootPath,
+            size_bytes: sizeBytes,
+            file_count: fileCount,
+            created_at: createdAt,
+            created_by: createdBy,
+            label,
+          });
+        }
       }
       return;
     }
 
     if (sql.includes('INSERT INTO site_version_files')) {
       const [versionId, siteId] = this.args as [string, string];
+      if (sql.includes('EXISTS ( SELECT 1 FROM site_versions WHERE id = ? )') && !this.db.siteVersions.has(versionId)) {
+        return;
+      }
       for (const file of this.db.siteFiles.values()) {
         if (file.site_id === siteId) {
           this.db.siteVersionFiles.push({

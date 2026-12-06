@@ -109,9 +109,16 @@ siteVersionRoutes.post('/sites/:id/versions/:number/rollback', async (c) => {
   });
 
   await c.env.DB.batch(rollback.statements);
+  const createdVersion = await getSiteVersionById(c.env.DB, rollback.versionId);
+  if (!createdVersion) {
+    return c.json(
+      structuredError('version_not_found', `Version ${versionNumber} is no longer available`, 404),
+      404,
+    );
+  }
+
   await drainPendingR2Candidates(c.env, prunableCandidates);
 
-  const createdVersion = await getSiteVersionById(c.env.DB, rollback.versionId);
   const identifier = site.slug || site.id;
 
   return c.json({
@@ -122,19 +129,7 @@ siteVersionRoutes.post('/sites/:id/versions/:number/rollback', async (c) => {
     size: targetVersion.size_bytes,
     fileCount: targetVersion.file_count,
     rolledBackTo: targetVersion.number,
-    version: createdVersion
-      ? serializeSiteVersion(createdVersion, createdVersion.number)
-      : {
-          id: rollback.versionId,
-          number: targetVersion.number + 1,
-          rootPath: targetVersion.root_path,
-          sizeBytes: targetVersion.size_bytes,
-          fileCount: targetVersion.file_count,
-          createdAt: rolledBackAt,
-          createdBy: user.id,
-          label: rollback.label,
-          current: true,
-        },
+    version: serializeSiteVersion(createdVersion, createdVersion.number),
   });
 });
 
