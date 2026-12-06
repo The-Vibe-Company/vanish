@@ -3,6 +3,7 @@ import type { Env, Site, SiteFile } from '../types.js';
 import { isExpired } from './expiry.js';
 import { guessContentType } from './content-type.js';
 import { recordSiteVisit } from './visits.js';
+import { serveShowcase } from './showcase.js';
 import { getActiveSiteRouting } from './site-settings.js';
 import { decodeRoutingPath, findSiteFile, resolveSiteRoute } from './site-routing.js';
 import { hasProductEvent, logProductEvent, productEventsEnabled } from './events.js';
@@ -83,9 +84,6 @@ async function serveFile(
   status: 200 | 404,
   fallback = false,
 ): Promise<Response | null> {
-  const object = await c.env.BUCKET.get(file.r2_key);
-  if (!object) return null;
-
   const headers = siteHeaders(protectedSite);
   headers.set('Content-Type', file.content_type || guessContentType(file.path));
   headers.set('Content-Length', String(file.size_bytes));
@@ -93,6 +91,17 @@ async function serveFile(
   headers.set('Content-Disposition', inlineFilename(filename));
   if (status === 404) headers.set('Vary', 'Accept');
   if (status === 404 || fallback) headers.set('Cache-Control', 'no-store');
+
+  const showcase = status === 200 ? await serveShowcase(c, site.id, headers) : null;
+  if (showcase) {
+    // The shell is the top-level visit; the framed page load is not counted again.
+    recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, showcase, site, c.get('user')?.id);
+    return showcase;
+  }
+
+  const object = await c.env.BUCKET.get(file.r2_key);
+  if (!object) return null;
+
   const response = new Response(object.body, { status, headers });
   if (status === 200) {
     c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));

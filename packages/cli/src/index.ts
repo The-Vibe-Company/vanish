@@ -28,6 +28,8 @@ import {
 } from './commands/domains.js';
 import { printVersionNoticeIfNeeded } from './lib/version-check.js';
 import { CliExit } from './lib/output.js';
+import { sitePresentCommand } from './commands/site-present.js';
+import { PRESENTATION_HELP } from './lib/presentation.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf-8'));
@@ -71,6 +73,7 @@ program
   .option('--not-found <path>', 'File to serve for missing routes')
   .option('--dry-run', 'Inspect and print the site manifest without uploading')
   .option('--verify', 'Fetch the published root and referenced assets after publish')
+  .option('--present <mode>', PRESENTATION_HELP)
   .option('--idempotency-key <key>', 'Stable key for safe agent retries')
   .option('--json', 'Output as JSON')
   .option('--no-clipboard', 'Do not copy URL to clipboard')
@@ -149,6 +152,14 @@ sites
   .option('--to <number>', 'Version number to roll back to (defaults to previous)')
   .option('--json', 'Output as JSON')
   .action(siteRollbackCommand);
+
+sites
+  .command('present')
+  .description('Change how an owned mini-site is presented, without republishing')
+  .argument('<site>', 'site ID, slug, or channel')
+  .argument('<mode>', 'none, mobile, tablet, or desktop')
+  .option('--json', 'Output as JSON')
+  .action(sitePresentCommand);
 
 const files = program
   .command('files')
