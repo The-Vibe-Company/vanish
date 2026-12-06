@@ -702,7 +702,8 @@ describe('site settings contract and serveSite extraction', () => {
       expect(rootResponse.headers.get('Content-Disposition')).toBe('inline; filename="index.html"');
       expect(rootResponse.headers.get('Access-Control-Allow-Origin')).toBe('*');
       expect(rootResponse.headers.get('Link')).toBe('<mailto:abuse@vanish.sh>; rel="abuse"');
-      expect(rootResponse.headers.get('Vary')).toBeNull();
+      // presentation=mobile: HTML varies on Sec-Fetch-Dest (showcase shell for navigations).
+      expect(rootResponse.headers.get('Vary')).toBe('Sec-Fetch-Dest');
 
       const assetResponse = await request(`/s/${draft.id}/assets/app.js`);
       expect(assetResponse.status).toBe(200);

@@ -120,6 +120,7 @@ export async function siteInfoCommand(id: string, options: JsonOptions): Promise
     console.log(`Files: ${site.file_count}`);
     console.log(`Size: ${formatBytes(site.size_bytes)}`);
     console.log(`Expires: ${site.expires_at || 'never'}`);
+    console.log(`Presentation: ${site.settings?.presentation ?? 'none'}`);
   } catch (err) {
     failWithUnknownError(err, options, 'Failed to get site');
   }

@@ -18,6 +18,14 @@ import { collectEmail } from './lib/access-options.js';
 import { keysCreateCommand, keysListCommand, keysRevokeCommand } from './commands/keys.js';
 import { bundleCommand } from './commands/bundle.js';
 import {
+  collectLabel,
+  collectionAddCommand,
+  collectionCreateCommand,
+  collectionDeleteCommand,
+  collectionListCommand,
+  collectionRmCommand,
+} from './commands/collection.js';
+import {
   domainAddCommand,
   domainAttachCommand,
   domainReleaseCommand,
@@ -28,6 +36,8 @@ import {
 } from './commands/domains.js';
 import { printVersionNoticeIfNeeded } from './lib/version-check.js';
 import { CliExit } from './lib/output.js';
+import { sitePresentCommand } from './commands/site-present.js';
+import { PRESENTATION_HELP } from './lib/presentation.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf-8'));
@@ -71,6 +81,7 @@ program
   .option('--not-found <path>', 'File to serve for missing routes')
   .option('--dry-run', 'Inspect and print the site manifest without uploading')
   .option('--verify', 'Fetch the published root and referenced assets after publish')
+  .option('--present <mode>', PRESENTATION_HELP)
   .option('--idempotency-key <key>', 'Stable key for safe agent retries')
   .option('--json', 'Output as JSON')
   .option('--no-clipboard', 'Do not copy URL to clipboard')
@@ -150,6 +161,14 @@ sites
   .option('--json', 'Output as JSON')
   .action(siteRollbackCommand);
 
+sites
+  .command('present')
+  .description('Change how an owned mini-site is presented, without republishing')
+  .argument('<site>', 'site ID, slug, or channel')
+  .argument('<mode>', 'none, mobile, tablet, or desktop')
+  .option('--json', 'Output as JSON')
+  .action(sitePresentCommand);
+
 const files = program
   .command('files')
   .description('Manage uploaded files');
@@ -216,6 +235,53 @@ domains
   .argument('<hostname>', 'custom hostname')
   .option('--json', 'Output as JSON')
   .action(domainRemoveCommand);
+
+const collection = program
+  .command('collection')
+  .alias('collections')
+  .description('Compare several mini-sites on one gallery page');
+
+collection
+  .command('create')
+  .description('Create a gallery collection of owned mini-sites')
+  .argument('<title>', 'Collection title')
+  .argument('[sites...]', 'Site IDs, slugs, or URLs to include')
+  .option('--slug <slug>', 'Custom vanish.sh subdomain slug (paid plans)')
+  .option('--label <label>', 'Display label for each site in order (repeatable)', collectLabel)
+  .option('--json', 'Output as JSON')
+  .option('--no-clipboard', 'Do not copy URL to clipboard')
+  .action(collectionCreateCommand);
+
+collection
+  .command('ls')
+  .description('List your collections')
+  .option('--json', 'Output as JSON')
+  .option('--all', 'Include expired collections')
+  .action((options) => collectionListCommand({ json: options.json, active: !options.all }));
+
+collection
+  .command('add')
+  .description('Add site(s) to an existing collection')
+  .argument('<collection>', 'Collection ID, slug, or URL')
+  .argument('<sites...>', 'Site IDs, slugs, or URLs to add')
+  .option('--label <label>', 'Display label for each added site in order (repeatable)', collectLabel)
+  .option('--json', 'Output as JSON')
+  .action(collectionAddCommand);
+
+collection
+  .command('rm')
+  .description('Remove site(s) from a collection')
+  .argument('<collection>', 'Collection ID, slug, or URL')
+  .argument('<sites...>', 'Site IDs, slugs, or URLs to remove')
+  .option('--json', 'Output as JSON')
+  .action(collectionRmCommand);
+
+collection
+  .command('delete')
+  .description('Delete a collection')
+  .argument('<collection>', 'Collection ID, slug, or URL')
+  .option('--json', 'Output as JSON')
+  .action(collectionDeleteCommand);
 
 program
   .command('bundle')
@@ -379,7 +445,7 @@ if (args[0] === 'site' && siteLifecycleSubcommands.includes(args[1] || '') && (!
   args.splice(0, 2, 'sites', args[1]);
 }
 
-if (args.length > 0 && !args[0].startsWith('-') && !['upload', 'up', 'site', 'sites', 'files', 'domains', 'bundle', 'keys', 'login', 'logout', 'upgrade', 'whoami', 'ls', 'rm', 'status', 'update', 'help', 'mcp-serve'].includes(args[0])) {
+if (args.length > 0 && !args[0].startsWith('-') && !['upload', 'up', 'site', 'sites', 'collection', 'collections', 'files', 'domains', 'bundle', 'keys', 'login', 'logout', 'upgrade', 'whoami', 'ls', 'rm', 'status', 'update', 'help', 'mcp-serve'].includes(args[0])) {
   // Shorthand: `vanish file.png` = `vanish upload file.png`
   process.argv.splice(2, 0, 'upload');
 }

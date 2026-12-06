@@ -3,6 +3,7 @@ import type { Env, Site, SiteFile } from '../types.js';
 import { isExpired } from './expiry.js';
 import { guessContentType } from './content-type.js';
 import { recordSiteVisit } from './visits.js';
+import { serveShowcase } from './showcase.js';
 import { getActiveSiteRouting } from './site-settings.js';
 import { decodeRoutingPath, findSiteFile, resolveSiteRoute } from './site-routing.js';
 import { hasProductEvent, logProductEvent, productEventsEnabled } from './events.js';
@@ -14,6 +15,8 @@ import {
 } from './site-access.js';
 
 type AppContext = Context<{ Bindings: Env }>;
+/** Published site plus its presentation, read in the same query (no extra round trip). */
+type ServedSite = Site & { presentation?: string | null };
 
 export async function serveSite(
   c: AppContext,
@@ -21,10 +24,26 @@ export async function serveSite(
   pathname: string,
   browserReturnPath = pathname,
 ): Promise<Response> {
+  return (await serveSiteIfFound(c, identifier, pathname, browserReturnPath))
+    ?? notFound(c, false, 'Site not found');
+}
+
+/**
+ * Resolves and serves a published site if `identifier` matches one; returns
+ * `null` ONLY when no published site owns `identifier`. An existing site's
+ * 404/410/access-gate response is returned directly so callers never perform
+ * an extra D1 read or fall through to a collection on the site hot path.
+ */
+export async function serveSiteIfFound(
+  c: AppContext,
+  identifier: string,
+  pathname: string,
+  browserReturnPath = pathname,
+): Promise<Response | null> {
   const site = await getPublishedSiteByIdentifier(c.env, identifier);
 
   if (!site) {
-    return notFound(c, false, 'Site not found');
+    return null;
   }
 
   if (isExpired(site.expires_at)) {
@@ -77,15 +96,12 @@ export async function serveSite(
 
 async function serveFile(
   c: AppContext,
-  site: Site,
+  site: ServedSite,
   file: SiteFile,
   protectedSite: boolean,
   status: 200 | 404,
   fallback = false,
 ): Promise<Response | null> {
-  const object = await c.env.BUCKET.get(file.r2_key);
-  if (!object) return null;
-
   const headers = siteHeaders(protectedSite);
   headers.set('Content-Type', file.content_type || guessContentType(file.path));
   headers.set('Content-Length', String(file.size_bytes));
@@ -93,6 +109,17 @@ async function serveFile(
   headers.set('Content-Disposition', inlineFilename(filename));
   if (status === 404) headers.set('Vary', 'Accept');
   if (status === 404 || fallback) headers.set('Cache-Control', 'no-store');
+
+  const showcase = status === 200 ? await serveShowcase(c, site.presentation, headers) : null;
+  if (showcase) {
+    // The shell is the top-level visit; the framed page load is not counted again.
+    recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, showcase, site, c.get('user')?.id);
+    return showcase;
+  }
+
+  const object = await c.env.BUCKET.get(file.r2_key);
+  if (!object) return null;
+
   const response = new Response(object.body, { status, headers });
   if (status === 200) {
     c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));
@@ -164,29 +191,31 @@ async function markSiteDeleted(env: Env, id: string): Promise<void> {
   `).bind(id).run();
 }
 
-async function getPublishedSiteByIdentifier(env: Env, identifier: string): Promise<Site | null> {
+async function getPublishedSiteByIdentifier(env: Env, identifier: string): Promise<ServedSite | null> {
   const idMatch = await env.DB.prepare(`
     SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count,
-           expires_at, published_at, created_at, last_activity_at, deleted_at
+           expires_at, published_at, created_at, last_activity_at, deleted_at,
+           (SELECT presentation FROM site_settings WHERE site_id = sites.id) AS presentation
     FROM sites
     WHERE id = ?
       AND deleted_at IS NULL
       AND published_at IS NOT NULL
     LIMIT 1
-  `).bind(identifier).first<Site>();
+  `).bind(identifier).first<ServedSite>();
   if (idMatch) {
     return idMatch;
   }
 
   return env.DB.prepare(`
     SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count,
-           expires_at, published_at, created_at, last_activity_at, deleted_at
+           expires_at, published_at, created_at, last_activity_at, deleted_at,
+           (SELECT presentation FROM site_settings WHERE site_id = sites.id) AS presentation
     FROM sites
     WHERE slug = ?
       AND deleted_at IS NULL
       AND published_at IS NOT NULL
     LIMIT 1
-  `).bind(identifier).first<Site>();
+  `).bind(identifier).first<ServedSite>();
 }
 
 async function logSiteFirstServed(env: Env, site: Site): Promise<void> {

@@ -145,6 +145,32 @@ vanish files access https://vanish.sh/f/a1b2c3d4e5f6.pdf --mode link
 
 Every access change signs out everyone who opened the link before. Protected files cannot be embedded in GitHub or Markdown previews.
 
+### Presentation mode
+
+Show a mobile app as a mobile app: with `--present`, a laptop visitor sees the site inside a realistic device frame at device width, while a real phone opens it full screen with no frame. Requires login (any plan except anonymous); any member of the organization that owns the site can change it.
+
+```bash
+vanish site ./demo --root index.html --present mobile    # phone frame, 390x844
+vanish site ./demo --root index.html --present tablet    # tablet frame, 820x1180, rotatable
+vanish site ./demo --root index.html --present desktop   # browser window, 1280-1440 wide
+vanish sites present quiet-river-42 desktop              # change it later, no republish
+vanish sites present tender-demo none                    # by channel; back to the plain page
+vanish sites info quiet-river-42                         # Presentation: desktop
+```
+
+How it is served (same URL, same host, so access cookies and custom domains just work):
+
+- A top-level HTML navigation (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-*` headers and `Accept: text/html`) gets a small showcase page that embeds the very same URL in an iframe; the iframe request (`Sec-Fetch-Dest: iframe`) gets the real page. Scripts, styles, images and `fetch()` calls are never wrapped.
+- `?frame=0` always returns the real page (the older `?vanish-raw=1` still works but is never generated). When the showcase is itself framed by another tool, that frame gets the real page too.
+- Phones (and tablets, except for `mobile`) get the page directly. Bots, link previews (Slack, Teams, Outlook, WhatsApp...), mail scanners and headless browsers get the page too (the same agent list as visit counting), so unfurls keep the page's title and preview image.
+- A browser window too small for the frame (short side up to 500 px, touch screens up to 1100 px for `tablet`/`desktop`, or at most 820 px wide for `tablet`) shows the page full-bleed with no frame and no controls.
+- The address bar follows in-frame navigation, including hash routes such as `#e=ecran`, so a copied deep link reopens on the same screen.
+- Visitors can switch between mobile, tablet, desktop and full screen, and open a QR code of the page's clean URL ("Open on my phone" / "Ouvrir sur mon téléphone", picked from `Accept-Language`); a phone gets the page itself. The QR code is rendered on the server as inline SVG. The showcase loads no external resources and never shows the product name: the desktop frame's address field shows the host only for custom domains.
+- The framed page runs in a sandboxed iframe that allows scripts, same-origin access, forms, popups, modals, downloads and user-clicked `target="_top"` links, but blocks scripted top navigation, so frame-busting code (`if (top !== self) top.location = ...`) stays inside the frame instead of reloading the showcase. As a second safety net, a second scripted load of the showcase within 3 seconds in the same tab falls back to the page with `?frame=0`.
+- A site whose service worker answers navigations cache-first may show without the frame on later visits, because the worker serves the cached page before the request reaches Vanish.
+- Site visits count the showcase page as the visit; the framed page load is not counted again. SPA fallback routes are framed too; custom 404 pages never are.
+- The showcase sends the same `noindex` and `no-referrer` headers as the site, `Cache-Control: private, no-store`, and never `X-Frame-Options`. HTML pages of presented sites add `Vary: Sec-Fetch-Dest`.
+
 ### Custom domains
 
 Pro accounts can reserve one permanent Vanish namespace, then publish up to 20
@@ -336,6 +362,28 @@ curl -X PATCH https://vanish.sh/sites/<id-or-slug>/settings \
 ```
 
 Unknown keys or invalid values are rejected with HTTP `400` and a stable error `code` (`unknown_settings_key`, `invalid_settings`, `invalid_presentation`, `invalid_clean_urls`, `invalid_spa_fallback`, `invalid_rewrites`, `invalid_not_found_path`, `invalid_keep_until`). Tier-gated settings (`presentation` other than `"none"` on anonymous sites, or `keepUntil` beyond the tier's maximum retention of 24 hours / 48 hours / 365 days) are rejected at write time with HTTP `403` (`presentation_not_available`, `keep_until_exceeds_retention`). Passing `settings` to `PATCH /sites/:id` or `POST /sites/:id/replacements` returns HTTP `400` (`use_settings_endpoint`). Sites without a settings row return the defaults above.
+
+### Collections
+
+Compare several owned mini-sites side by side on a single gallery URL with live scaled thumbnails, labels, per-site device framing, and a keyboard-navigable compare view (`←`/`→`, `1`–`9`, `Esc`):
+
+```bash
+vanish collection create "Directions FT" siteA siteB siteC --label "Editorial" --label "Minimal" --label "Swiss"
+# https://amber-atlas-k9.vanish.sh/
+
+# Pro custom slug (shared slug namespace with sites)
+vanish collection create "Directions FT" siteA siteB --slug directions-ft --json
+
+# Manage collections
+vanish collection ls --json
+vanish collection add directions-ft siteD --label "Bold"
+vanish collection rm directions-ft siteB
+vanish collection delete directions-ft
+```
+
+Collections require authentication, belong to the active organization, and can only include published sites owned by that organization (up to 24 sites per collection; up to 3 active collections on Free, 50 on Pro, and 1,000 on Unlimited). Protected member sites appear as locked cards linking to each site's own gate, expired member sites render as expired cards, empty collections expire after 24 hours, and non-empty collections expire (`410`) when their last site expires. Deleted or expired collection slugs remain tombstoned for other organizations for 30 days.
+
+API endpoints: `POST /collections`, `GET /collections`, `GET /collections/:id`, `PATCH /collections/:id` (`title`, `slug`, `sites`, `add`, `remove`, `reorder`, `labels`), and `DELETE /collections/:id`.
 
 ## File Uploads
 

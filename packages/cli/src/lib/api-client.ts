@@ -5,6 +5,13 @@ import type { SiteRoutingConfig } from './site-config.js';
 
 export type AccessMode = 'link' | 'password' | 'email';
 
+export type Presentation = 'none' | 'mobile' | 'tablet' | 'desktop';
+
+/** Server-side site settings (`settings` on site JSON). */
+export interface SiteSettingsInfo extends Partial<SiteRoutingConfig> {
+  presentation?: Presentation;
+}
+
 /** Access settings sent by the owner. Passwords never come from argv. */
 export type AccessInput =
   | { mode: 'link' }
@@ -101,6 +108,7 @@ export interface PublishSiteResult {
   expires: string | null;
   version?: SiteVersionInfo;
   access?: SiteAccessInfo;
+  settings?: SiteSettingsInfo;
 }
 
 export interface ApiError {
@@ -167,8 +175,8 @@ export interface SiteInfo {
   deleted: boolean;
   access_mode?: AccessMode;
   versionsBytes?: number;
-  settings?: Partial<SiteRoutingConfig>;
   visits?: { total: number; lastVisitAt: string | null };
+  settings?: SiteSettingsInfo;
 }
 
 export interface SiteVisits {
@@ -281,6 +289,51 @@ export interface BundleInfo {
   }>;
 }
 
+export type CollectionSiteInput = string | { site: string; label?: string | null };
+
+export interface CollectionMemberInfo {
+  siteId: string;
+  slug: string | null;
+  name: string;
+  url: string;
+  label: string | null;
+  position: number;
+  presentation: 'none' | 'mobile' | 'tablet' | 'desktop';
+  accessMode: AccessMode;
+  expiresAt: string | null;
+  expired: boolean;
+  deleted: boolean;
+}
+
+export interface CollectionInfo {
+  id: string;
+  slug: string;
+  title: string;
+  url: string;
+  createdAt: string;
+  expiresAt: string | null;
+  expired: boolean;
+  siteCount: number;
+  liveSiteCount: number;
+  sites: CollectionMemberInfo[];
+}
+
+export interface CreateCollectionInput {
+  title?: string;
+  slug?: string;
+  sites?: CollectionSiteInput[];
+}
+
+export interface PatchCollectionInput {
+  title?: string;
+  slug?: string;
+  sites?: CollectionSiteInput[];
+  add?: CollectionSiteInput[];
+  remove?: string[];
+  reorder?: string[];
+  labels?: Record<string, string | null>;
+}
+
 interface RequestOptions {
   idempotencyKey?: string;
 }
@@ -288,7 +341,7 @@ interface RequestOptions {
 interface PublishSiteOptions extends RequestOptions {
   access?: Exclude<AccessInput, { mode: 'link' }>;
   label?: string;
-  settings?: Partial<SiteRoutingConfig>;
+  settings?: Partial<SiteSettingsInfo>;
 }
 
 export class VanishApiError extends Error {
@@ -483,7 +536,7 @@ export class VanishClient {
       days?: number;
       access?: Exclude<AccessInput, { mode: 'link' }>;
       label?: string;
-      settings?: Partial<SiteRoutingConfig>;
+      settings?: Partial<SiteSettingsInfo>;
     },
     requestOptions?: RequestOptions,
   ): Promise<PublishSiteResult> {
@@ -643,6 +696,21 @@ export class VanishClient {
       await throwApiError(response, 'Failed to get site access');
     }
     return response.json() as Promise<SiteAccessInfo>;
+  }
+
+  async updateSiteSettings(
+    siteIdOrSlug: string,
+    settings: Partial<SiteSettingsInfo>,
+  ): Promise<{ siteId: string; settings: SiteSettingsInfo }> {
+    const response = await fetch(`${this.apiUrl}/sites/${encodeURIComponent(siteIdOrSlug)}/settings`, {
+      method: 'PATCH',
+      headers: this.jsonHeaders(),
+      body: JSON.stringify(settings),
+    });
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to update site settings');
+    }
+    return response.json() as Promise<{ siteId: string; settings: SiteSettingsInfo }>;
   }
 
   async setSiteAccess(
@@ -919,6 +987,76 @@ export class VanishClient {
     }
 
     return response.json() as Promise<BundleInfo>;
+  }
+
+  async createCollection(input: CreateCollectionInput): Promise<CollectionInfo> {
+    const response = await fetch(`${this.apiUrl}/collections`, {
+      method: 'POST',
+      headers: this.jsonHeaders(),
+      body: JSON.stringify(input),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to create collection');
+    }
+
+    return response.json() as Promise<CollectionInfo>;
+  }
+
+  async listCollections(options: { active?: boolean; limit?: number; offset?: number } = {}): Promise<{ collections: CollectionInfo[]; limit: number; offset: number }> {
+    const params = new URLSearchParams();
+    if (options.active !== undefined) params.set('active', String(options.active));
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    if (options.offset !== undefined) params.set('offset', String(options.offset));
+    const query = params.toString() ? `?${params.toString()}` : '';
+    const response = await fetch(`${this.apiUrl}/collections${query}`, {
+      headers: this.authHeaders(),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to list collections');
+    }
+
+    return response.json() as Promise<{ collections: CollectionInfo[]; limit: number; offset: number }>;
+  }
+
+  async getCollection(id: string): Promise<CollectionInfo> {
+    const response = await fetch(`${this.apiUrl}/collections/${encodeURIComponent(id)}`, {
+      headers: this.authHeaders(),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to get collection');
+    }
+
+    return response.json() as Promise<CollectionInfo>;
+  }
+
+  async patchCollection(id: string, input: PatchCollectionInput): Promise<CollectionInfo> {
+    const response = await fetch(`${this.apiUrl}/collections/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: this.jsonHeaders(),
+      body: JSON.stringify(input),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to update collection');
+    }
+
+    return response.json() as Promise<CollectionInfo>;
+  }
+
+  async deleteCollection(id: string): Promise<{ ok: true; id: string }> {
+    const response = await fetch(`${this.apiUrl}/collections/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: this.authHeaders(),
+    });
+
+    if (!response.ok) {
+      await throwApiError(response, 'Failed to delete collection');
+    }
+
+    return response.json() as Promise<{ ok: true; id: string }>;
   }
 
   async me(): Promise<MeResult> {
