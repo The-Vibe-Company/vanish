@@ -53,7 +53,7 @@ import {
 } from '../lib/site-versions.js';
 import { utcDay, visitDayLimit } from '../lib/visits.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
-import { PERSONAL_ORG_PREFIX, channelClaimedInOtherOrg, orgOwnsResource, requestOrgId } from '../lib/orgs.js';
+import { channelClaimedInOtherOrg, orgOwnsResource, requestOrgId } from '../lib/orgs.js';
 import {
   getIdempotencyKey,
   getIdempotencyOwner,
@@ -405,7 +405,7 @@ sites.patch('/sites/:id', async (c) => {
   try {
     const actorOrgId = requestOrgId(c);
     const patchStatements: D1PreparedStatement[] = [];
-    if (patch.slug) {
+    if (patch.slug && patch.slug !== site.slug) {
       patchStatements.push(buildAssertSlugAvailableForSiteStatement(c.env.DB, {
         slug: patch.slug,
         actorOrgId,
@@ -1007,7 +1007,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     : null;
 
   const replacementStatements: D1PreparedStatement[] = [];
-  if (patch.slug) {
+  if (patch.slug && patch.slug !== target.slug) {
     // First-statement transaction guard: aborts the ENTIRE batch before any
     // routing/file/version/draft/access change commits if a collection claimed patch.slug.
     replacementStatements.push(buildAssertSlugAvailableForSiteStatement(c.env.DB, {
@@ -1434,21 +1434,28 @@ async function validateSiteConfigPatch(
       return { ok: false, error: 'Custom vanish.sh slugs are only available on paid plans', status: 403 };
     }
 
-    const availability = await checkSlugAvailability(c.env, payload.slug, {
-      excludeSiteId: site.id,
-      actorOrgId: requestOrgId(c),
-    });
-    if (!availability.available) {
-      if (availability.reason === 'invalid' || availability.reason === 'reserved') {
-        return {
-          ok: false,
-          error: 'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
-          status: 400,
-        };
+    const requestedSlug = payload.slug.trim().toLowerCase();
+    if (site.slug && requestedSlug === site.slug) {
+      // Keeping the site's own current slug (including legacy sites whose slug is
+      // now in RESERVED_SITE_SLUGS) is not a new slug claim.
+      slug = site.slug;
+    } else {
+      const availability = await checkSlugAvailability(c.env, payload.slug, {
+        excludeSiteId: site.id,
+        actorOrgId: requestOrgId(c),
+      });
+      if (!availability.available) {
+        if (availability.reason === 'invalid' || availability.reason === 'reserved') {
+          return {
+            ok: false,
+            error: 'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
+            status: 400,
+          };
+        }
+        return { ok: false, error: `Slug "${availability.slug}" is already taken`, status: 409 };
       }
-      return { ok: false, error: `Slug "${availability.slug}" is already taken`, status: 409 };
+      slug = availability.slug;
     }
-    slug = availability.slug;
   }
 
   let expiresAt = site.expires_at;

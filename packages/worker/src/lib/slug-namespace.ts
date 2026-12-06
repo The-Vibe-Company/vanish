@@ -1,6 +1,6 @@
 import type { Env } from '../types.js';
 import { PERSONAL_ORG_PREFIX, resourceOrgId } from './orgs.js';
-import { RESERVED_SITE_SLUGS } from './site-path.js';
+import { RESERVED_CHILD_LABELS, RESERVED_SITE_SLUGS } from './site-path.js';
 
 export const COLLECTION_SLUG_TOMBSTONE_DAYS = 30;
 const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -196,8 +196,8 @@ export type SlugAvailability =
   | { available: false; slug: string | null; reason: SlugConflictReason };
 
 /**
- * Validates a single DNS label against syntax and reserved Vanish names.
- * Used for top-level *.vanish.sh slugs and custom-domain child labels under *.vanish.sh.
+ * Validates a single DNS label against syntax and top-level reserved Vanish names.
+ * Used for top-level `*.vanish.sh` slugs (sites, collections, namespace reservations).
  */
 export function validateSlugLabel(
   input: string,
@@ -207,6 +207,25 @@ export function validateSlugLabel(
     return { ok: false, slug: null, reason: 'invalid' };
   }
   if (RESERVED_SITE_SLUGS.has(slug)) {
+    return { ok: false, slug, reason: 'reserved' };
+  }
+  return { ok: true, slug };
+}
+
+/**
+ * Validates a child subdomain label beneath an owned custom domain or reserved
+ * `*.vanish.sh` namespace (e.g. `docs.studio.example.com`, `app.studio.vanish.sh`).
+ * Uses the smaller `RESERVED_CHILD_LABELS` set so customers can route common
+ * subdomains (`docs`, `app`, `blog`, `demo`, etc.) under namespaces they own.
+ */
+export function validateChildDomainLabel(
+  input: string,
+): { ok: true; slug: string } | { ok: false; slug: string | null; reason: 'invalid' | 'reserved' } {
+  const slug = input.trim().toLowerCase();
+  if (!SLUG_PATTERN.test(slug)) {
+    return { ok: false, slug: null, reason: 'invalid' };
+  }
+  if (RESERVED_CHILD_LABELS.has(slug)) {
     return { ok: false, slug, reason: 'reserved' };
   }
   return { ok: true, slug };

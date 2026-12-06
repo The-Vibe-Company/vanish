@@ -271,21 +271,26 @@ collections.patch('/collections/:id', async (c) => {
         { upgradeRequired: true, hint: 'Upgrade with: vanish upgrade' },
       ), 403);
     }
-    const availability = await checkSlugAvailability(c.env, payload.slug, {
-      excludeCollectionId: collection.id,
-      actorOrgId: org.id,
-    });
-    if (!availability.available) {
-      if (availability.reason === 'invalid' || availability.reason === 'reserved') {
-        return c.json(structuredError(
-          'invalid_slug',
-          'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
-          400,
-        ), 400);
+    const requestedSlug = payload.slug.trim().toLowerCase();
+    if (requestedSlug === collection.slug) {
+      nextSlug = collection.slug;
+    } else {
+      const availability = await checkSlugAvailability(c.env, payload.slug, {
+        excludeCollectionId: collection.id,
+        actorOrgId: org.id,
+      });
+      if (!availability.available) {
+        if (availability.reason === 'invalid' || availability.reason === 'reserved') {
+          return c.json(structuredError(
+            'invalid_slug',
+            'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
+            400,
+          ), 400);
+        }
+        return c.json(structuredError('slug_already_taken', `Slug "${availability.slug}" is already taken`, 409), 409);
       }
-      return c.json(structuredError('slug_already_taken', `Slug "${availability.slug}" is already taken`, 409), 409);
+      nextSlug = availability.slug;
     }
-    nextSlug = availability.slug;
   }
 
   const currentHydrated = await hydrateCollection(c.env, collection);

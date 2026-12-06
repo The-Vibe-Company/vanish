@@ -3,7 +3,7 @@ import { createMiddleware } from 'hono/factory';
 import type { CustomDomain, DomainReservation, Env, Site, Tier } from '../types.js';
 import { DOMAIN_LIMITS, isPaidTier } from '../types.js';
 import { PERSONAL_ORG_PREFIX, requestOrgId } from '../lib/orgs.js';
-import { checkSlugAvailability, validateSlugLabel } from '../lib/slug-namespace.js';
+import { checkSlugAvailability, validateChildDomainLabel } from '../lib/slug-namespace.js';
 import {
   adoptOrCreateProviderHostname,
   customDomainsConfigured,
@@ -511,7 +511,7 @@ async function resolveDomainTarget(env: Env, orgId: string, input: string): Prom
     const relativeLabels = hostname.slice(0, -(baseHostname.length + 1)).split('.');
     if (relativeLabels.length !== 2) return null;
     const [childLabel, parentSlug] = relativeLabels;
-    if (!validateSlugLabel(childLabel).ok) return null;
+    if (!validateChildDomainLabel(childLabel).ok) return null;
     const parentHostname = `${parentSlug}.${baseHostname}`;
     const reservation = await env.DB.prepare(`
       SELECT hostname FROM domain_reservations WHERE org_id = ? AND hostname = ?
@@ -532,7 +532,7 @@ async function resolveDomainTarget(env: Env, orgId: string, input: string): Prom
   `).bind(orgId, parentHostname).first<Pick<CustomDomain, 'hostname'>>();
   if (ownedParent) {
     const childLabel = hostname.split('.')[0] || '';
-    if (!validateSlugLabel(childLabel).ok) return null;
+    if (!validateChildDomainLabel(childLabel).ok) return null;
   }
   return {
     hostname,

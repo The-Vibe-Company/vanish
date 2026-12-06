@@ -1390,6 +1390,66 @@ describe('collections routes and host gallery', () => {
     });
     expect(served.status).toBe(200);
     expect(await served.text()).toBe('<h1>Legacy OK</h1>');
+
+    // Legacy site can PATCH and replacement-publish while sending its own current reserved slug ('demo')
+    const patchSameSlug = await fetchWorker('/sites/legacy000001', {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'demo' }),
+    });
+    expect(patchSameSlug.status).toBe(200);
+
+    // Switching the legacy site to a DIFFERENT reserved slug ('blog') is still rejected
+    const patchOtherReserved = await fetchWorker('/sites/legacy000001', {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'blog' }),
+    });
+    expect(patchOtherReserved.status).toBe(400);
+
+    const legacyV2 = '<h1>Legacy V2 OK</h1>';
+    const repCreate = await fetchWorker('/sites/legacy000001/replacements', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Legacy Demo V2',
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: legacyV2.length,
+        slug: 'demo',
+      }),
+    });
+    expect(repCreate.status).toBe(201);
+    const repDraft = await repCreate.json() as { id: string; token: string };
+
+    const repUpload = await fetchWorker(`/sites/${repDraft.id}/files?path=index.html`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${proKey}`,
+        'X-Site-Token': repDraft.token,
+        'Content-Type': 'text/html',
+        'Content-Length': String(legacyV2.length),
+      },
+      body: legacyV2,
+    });
+    expect(repUpload.status).toBe(200);
+
+    const repPublish = await fetchWorker(`/sites/legacy000001/replacements/${repDraft.id}/publish`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${proKey}`,
+        'X-Site-Token': repDraft.token,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ slug: 'demo' }),
+    });
+    expect(repPublish.status).toBe(200);
+
+    const servedV2 = await fetchWorker('https://demo.vanish.sh/', {
+      headers: { Host: 'demo.vanish.sh' },
+    });
+    expect(servedV2.status).toBe(200);
+    expect(await servedV2.text()).toBe(legacyV2);
   });
 
   it('supports pluggable tombstone checkers (PR #93 site slug tombstone extension point) in checkSlugAvailability', async () => {

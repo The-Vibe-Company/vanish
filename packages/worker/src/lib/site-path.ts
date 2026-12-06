@@ -1,32 +1,41 @@
-export const RESERVED_SITE_SLUGS = new Set([
-  'admin',
+/**
+ * Small reserved set for child subdomain labels under a customer-owned custom
+ * domain or reserved vanish.sh namespace (e.g. `docs.studio.example.com` and
+ * `app.studio.vanish.sh` remain allowed).
+ */
+export const RESERVED_CHILD_LABELS = new Set([
   'api',
+  'auth',
+  'dashboard',
+  'f',
+  'sites',
+  'static',
+  'upload',
+  'www',
+]);
+
+export const RESERVED_SITE_SLUGS = new Set([
+  ...RESERVED_CHILD_LABELS,
+  'admin',
   'app',
   'assets',
-  'auth',
   'billing',
   'blog',
   'cdn',
   'collections',
-  'dashboard',
   'demo',
   'dev',
   'docs',
-  'f',
   'help',
   'login',
   'mail',
   's',
-  'sites',
   'staging',
-  'static',
   'status',
   'support',
   'test',
   'tvc',
-  'upload',
   'vanish',
-  'www',
 ]);
 
 export function normalizeSitePath(input: string): string | null {
