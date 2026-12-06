@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { VanishConfig } from './config.js';
+import type { SiteRoutingConfig } from './site-config.js';
 
 export type AccessMode = 'link' | 'password' | 'email';
 
@@ -130,6 +131,7 @@ export interface SiteInfo {
   expired: boolean;
   deleted: boolean;
   access_mode?: AccessMode;
+  settings?: Partial<SiteRoutingConfig>;
 }
 
 export interface SiteFileInfo {
@@ -239,6 +241,7 @@ interface RequestOptions {
 
 interface PublishSiteOptions extends RequestOptions {
   access?: Exclude<AccessInput, { mode: 'link' }>;
+  settings?: Partial<SiteRoutingConfig>;
 }
 
 export class VanishApiError extends Error {
@@ -403,7 +406,7 @@ export class VanishClient {
     const response = await fetch(`${this.apiUrl}/sites/${siteId}/publish`, {
       method: 'POST',
       headers,
-      body: JSON.stringify(options?.access ? { access: options.access } : {}),
+      body: JSON.stringify({ access: options?.access, settings: options?.settings }),
     });
 
     if (!response.ok) {
@@ -421,6 +424,7 @@ export class VanishClient {
       slug?: string;
       days?: number;
       access?: Exclude<AccessInput, { mode: 'link' }>;
+      settings?: Partial<SiteRoutingConfig>;
     },
     requestOptions?: RequestOptions,
   ): Promise<PublishSiteResult> {

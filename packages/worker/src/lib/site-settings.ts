@@ -7,8 +7,9 @@ import type {
 } from '../types.js';
 import { PRESENTATIONS, TIER_LIMITS } from '../types.js';
 import { normalizeSitePath } from './site-path.js';
+import { isSupportedRewriteSource } from './site-routing.js';
 
-export const MAX_SITE_REWRITES = 50;
+export const MAX_SITE_REWRITES = 100;
 const MAX_PATH_LENGTH = 256;
 
 const ALLOWED_SETTINGS_KEYS = new Set([
@@ -472,7 +473,7 @@ function isValidRewriteSource(value: unknown): value is string {
   if (firstLower === '.vanish' || firstLower.startsWith('.vanish*')) {
     return false;
   }
-  return !segments.some(segment => segment === '.' || segment === '..');
+  return isSupportedRewriteSource(value) && !segments.some(segment => segment === '.' || segment === '..');
 }
 
 function isValidRewriteDestination(value: unknown): value is string {

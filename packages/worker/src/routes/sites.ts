@@ -17,6 +17,7 @@ import {
   prepareAccessPolicy,
 } from '../lib/site-access.js';
 import { deleteSiteObjectsAndMarkDeleted, serveSite } from '../lib/site-serve.js';
+import { missingRewriteDestination } from '../lib/site-routing.js';
 import {
   buildUpsertSiteSettingsStatement,
   defaultSiteSettings,
@@ -759,6 +760,12 @@ sites.post('/sites/:id/publish', async (c) => {
     settingsPatch = validatedSettings.value;
   }
 
+  const rewrites = settingsPatch?.rewrites ?? (await getSiteSettings(c.env.DB, site.id)).rewrites;
+  const missingDestination = await missingRewriteDestination(c.env.DB, freshSite, rewrites);
+  if (missingDestination !== undefined) {
+    return c.json(structuredError('invalid_rewrites', `Rewrite destination not uploaded: ${missingDestination}`, 400), 400);
+  }
+
   const preparedAccess = await preparePublishedSiteAccess(c.env, site.id, auth.userId ? auth.tier : null, payload.access);
   if (!preparedAccess.ok) {
     return c.json({ error: preparedAccess.error, code: preparedAccess.code }, preparedAccess.status);
@@ -872,6 +879,12 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       return c.json(structuredError(validatedSettings.code, validatedSettings.error, validatedSettings.status), validatedSettings.status);
     }
     settingsPatch = validatedSettings.value;
+  }
+
+  const rewrites = settingsPatch?.rewrites ?? (await getSiteSettings(c.env.DB, target.id)).rewrites;
+  const missingDestination = await missingRewriteDestination(c.env.DB, freshDraft, rewrites);
+  if (missingDestination !== undefined) {
+    return c.json(structuredError('invalid_rewrites', `Rewrite destination not uploaded: ${missingDestination}`, 400), 400);
   }
 
   const preparedAccess = await preparePublishedSiteAccess(c.env, target.id, user.tier, payload.access);
@@ -1092,12 +1105,13 @@ sites.get('/s/:sitePath{.+}', async (c) => {
     return c.json({ error: 'Not found' }, 404);
   }
 
-  const [identifier, ...pathParts] = c.req.param('sitePath').split('/');
+  const pathname = new URL(c.req.url).pathname;
+  const [identifier, ...pathParts] = pathname.slice('/s/'.length).split('/');
   return serveSite(
     c,
     identifier,
     pathParts.length > 0 ? '/' + pathParts.join('/') : '/',
-    new URL(c.req.url).pathname,
+    pathname,
   );
 });
 

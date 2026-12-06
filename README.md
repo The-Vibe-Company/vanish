@@ -206,6 +206,41 @@ vanish sites extend quiet-river-42 --days 90 --json
 vanish sites rm quiet-river-42 --json
 ```
 
+### Static routing
+
+Mini-sites try the exact file first, followed by the first matching rewrite, a
+directory's `index.html`, and an extensionless HTML file such as `incident.html`
+for `/incident`. A request for `/docs` redirects to `/docs/` with status 308 when
+the directory has an index. With SPA fallback enabled, unresolved paths serve
+the configured root file with status 200. Otherwise, Vanish serves the site's
+`404.html` or a minimal HTML error page with status 404. Clients can request a
+JSON error with `Accept: application/json`.
+
+Put an optional `vanish.json` at the root of the folder you publish:
+
+```json
+{
+  "cleanUrls": true,
+  "spa": false,
+  "rewrites": [
+    { "source": "/tablette/*", "destination": "/index.html" },
+    { "source": "/projects/:name", "destination": "/project.html" }
+  ],
+  "notFound": "errors/404.html"
+}
+```
+
+`vanish.json` is excluded from the published site. Rewrite sources support up
+to one trailing `*` and named single-segment parameters such as `:name`.
+Destinations are fixed paths to uploaded files. Use `/` for the configured root.
+Publishing returns HTTP 400 if a rewrite destination is missing.
+
+When there is no `vanish.json`, the CLI imports `rewrites` and `cleanUrls` from
+`vercel.json` and reports the imported settings on stderr. The flags `--spa`,
+`--no-clean-urls`, and `--not-found <path>` override the corresponding config
+values. Use `vanish site ./demo --root index.html --dry-run --json` to see the
+effective configuration in the `routing` field.
+
 ### Site settings API
 
 Sites support an optional `settings` object that survives site replacements (keyed by site ID) and is returned on site JSON responses (`GET /sites/:id`, `GET /sites`, `PATCH /sites/:id`, `GET /sites/channels/:channel`, `GET /sites/:id/files`, `POST /sites`, `POST /sites/:id/publish`, and `POST /sites/:id/replacements/:draftId/publish`):
@@ -224,7 +259,7 @@ Sites support an optional `settings` object that survives site replacements (key
 - `presentation`: `"none"` | `"mobile"` | `"tablet"` | `"desktop"` (default `"none"`)
 - `cleanUrls`: boolean (default `true`)
 - `spaFallback`: boolean (default `false`)
-- `rewrites`: array of `{ "source": "/...", "destination": "/..." }` rules (up to 50, default `[]`)
+- `rewrites`: array of `{ "source": "/...", "destination": "/..." }` rules (up to 100, default `[]`)
 - `notFoundPath`: relative site file path (e.g. `"404.html"`) or `null` (default `null`)
 - `keepUntil`: ISO-8601 date (`YYYY-MM-DD`) or UTC timestamp, or `null` (default `null`)
 

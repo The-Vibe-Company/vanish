@@ -8,6 +8,8 @@ import { Spinner, formatBytes } from '../lib/progress.js';
 import { describeAccessMode } from '../lib/access-options.js';
 import { fail, failWithUnknownError } from '../lib/output.js';
 import { isPasswordGate, unlockSiteForVerification } from '../lib/site-access-session.js';
+import { effectiveSiteRouting, resolveSiteConfig, SITE_CONFIG_PATH } from '../lib/site-config.js';
+import type { SiteRoutingConfig } from '../lib/site-config.js';
 
 const ANONYMOUS_SITE_MAX_BYTES = 300 * 1024 * 1024;
 const BLOCKED_SITE_EXTENSIONS = new Set([
@@ -29,6 +31,9 @@ export interface SiteOptions {
   domain?: string;
   passwordStdin?: boolean;
   allowEmail?: string[];
+  spa?: boolean;
+  cleanUrls?: boolean;
+  notFound?: string;
 }
 
 interface SiteFile {
@@ -74,9 +79,19 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
   if (!options.dryRun && inspection.errors.length > 0) {
     fail(inspection.errors[0], options, 'invalid_site_files');
   }
+  let routing: ReturnType<typeof resolveSiteConfig>;
+  try {
+    routing = resolveSiteConfig(folderPath, new Set(inspection.files.map(file => file.sitePath)), options);
+  } catch (err) {
+    fail(err instanceof Error ? err.message : 'Invalid site routing configuration', options, 'invalid_site_config');
+  }
+  if (routing.imported.length) {
+    process.stderr.write(`Imported from vercel.json: ${routing.imported.join(', ')}.\n`);
+  }
+  inspection.files = inspection.files.filter(file => file.sitePath !== SITE_CONFIG_PATH);
   const files = inspection.files;
 
-  if (!files.some(file => file.sitePath === rootPath) && !options.dryRun) {
+  if (rootPath === SITE_CONFIG_PATH || (!files.some(file => file.sitePath === rootPath) && !options.dryRun)) {
     fail(`Error: Root file is not included in site files: ${rootPath}`, options, 'root_not_included');
   }
 
@@ -101,6 +116,7 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
   }
   const requestedPassword = options.passwordStdin ? readPasswordFromStdin(options) : undefined;
   let updateTarget = options.update;
+  let currentRouting: Partial<SiteRoutingConfig> | undefined;
   if (options.channel) {
     if (!config.api_key) {
       fail('Error: --channel requires login. Use: vanish login', options, 'channel_requires_auth');
@@ -111,6 +127,7 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
     try {
       const channel = await client.getSiteChannel(options.channel);
       updateTarget = channel?.site.id;
+      currentRouting = channel?.site.settings;
     } catch (err) {
       failWithUnknownError(err, options, 'Failed to resolve channel');
     }
@@ -165,11 +182,19 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
   }
 
   if (options.dryRun) {
+    if (options.json && options.update) {
+      try {
+        currentRouting = (await client.getSite(options.update)).settings;
+      } catch (err) {
+        failWithUnknownError(err, options, 'Failed to read current site routing');
+      }
+    }
     const dryRun = buildDryRunResult(folder, folderPath, rootPath, inspection, totalBytes, {
       tier: accountTier,
       update: updateTarget,
       channel: options.channel,
       canManageSite,
+      routing: effectiveSiteRouting(routing.patch, currentRouting),
     });
 
     if (options.json) {
@@ -244,24 +269,28 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       : allowedEmails
         ? { mode: 'email' as const, emails: allowedEmails }
         : undefined;
+    const publishOptions = {
+      access: publishAccess,
+      ...(Object.keys(routing.patch).length ? { settings: routing.patch } : {}),
+    };
     const published = isUpdate
       ? (options.idempotencyKey
         ? await client.publishSiteReplacement(updateTarget!, draft.id, draft.token, {
           slug: options.slug,
           days: options.days,
-          access: publishAccess,
+          ...publishOptions,
         }, { idempotencyKey: `${options.idempotencyKey}:publish` })
         : await client.publishSiteReplacement(updateTarget!, draft.id, draft.token, {
           slug: options.slug,
           days: options.days,
-          access: publishAccess,
+          ...publishOptions,
         }))
       : (options.idempotencyKey
         ? await client.publishSite(draft.id, draft.token, {
           idempotencyKey: `${options.idempotencyKey}:publish`,
-          access: publishAccess,
+          ...publishOptions,
         })
-        : await client.publishSite(draft.id, draft.token, { access: publishAccess }));
+        : await client.publishSite(draft.id, draft.token, publishOptions));
     spinner.stop();
     draft = null;
 
@@ -393,7 +422,7 @@ function buildDryRunResult(
   rootPath: string,
   inspection: SiteInspection,
   totalBytes: number,
-  context: { tier: string; update?: string; channel?: string; canManageSite: boolean },
+  context: { tier: string; update?: string; channel?: string; canManageSite: boolean; routing: SiteRoutingConfig },
 ) {
   const privacyWarnings = buildPrivacyWarnings(inspection.files.map(file => file.sitePath));
 
@@ -409,6 +438,7 @@ function buildDryRunResult(
     update: context.update,
     channel: context.channel,
     canManageSite: context.canManageSite,
+    routing: context.routing,
     files: inspection.files.map(file => ({
       path: file.sitePath,
       size: file.size,
