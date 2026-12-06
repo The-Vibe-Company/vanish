@@ -1,24 +1,74 @@
+import type { DatabaseSync } from 'node:sqlite';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/middleware/auth.js';
-import type { Env, Site, SiteAccess, SiteFile, Tier, User } from '../src/types.js';
+import type { Env, Tier } from '../src/types.js';
+import { createSqliteD1 } from './helpers/sqlite-d1.js';
+
+type StatementHook = (sql: string) => void;
 
 describe('site routes', () => {
   let env: Env;
-  let db: FakeDB;
+  let sqlite: DatabaseSync;
   let bucket: FakeBucket;
+  let beforeStatement: StatementHook | undefined;
 
   beforeEach(() => {
-    db = new FakeDB();
+    const db = createSqliteD1();
+    sqlite = db.sqlite;
+    beforeStatement = undefined;
     bucket = new FakeBucket();
     env = {
-      DB: db as unknown as D1Database,
+      DB: withStatementHook(db.d1, sql => beforeStatement?.(sql)),
       BUCKET: bucket as unknown as R2Bucket,
       BASE_URL: 'http://localhost:8787',
       SELF_HOSTED: 'false',
       DEFAULT_TIER: 'free',
     };
   });
+
+  function siteRow(id: string) {
+    return sqlite.prepare('SELECT * FROM sites WHERE id = ?').get(id) as
+      | { size_bytes: number; deleted_at: string | null; published_at: string | null }
+      | undefined;
+  }
+
+  function siteFileKey(siteId: string, path: string): string | undefined {
+    const row = sqlite.prepare('SELECT r2_key FROM site_files WHERE site_id = ? AND path = ?').get(siteId, path) as
+      | { r2_key: string }
+      | undefined;
+    return row?.r2_key;
+  }
+
+  function countRows(table: 'site_files' | 'pending_r2_deletions' | 'rate_limits'): number {
+    return Number((sqlite.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count);
+  }
+
+  function hasPendingR2Deletion(r2Key: string): boolean {
+    return sqlite.prepare('SELECT 1 FROM pending_r2_deletions WHERE r2_key = ?').get(r2Key) !== undefined;
+  }
+
+  function events() {
+    return sqlite.prepare('SELECT id, name, user_id, site_id, upload_id, properties FROM events ORDER BY rowid').all() as Array<{
+      id: string;
+      name: string;
+      user_id: string | null;
+      site_id: string | null;
+      upload_id: string | null;
+      properties: string;
+    }>;
+  }
+
+  function reserveNamespace(slug: string) {
+    const ownerId = `namespace-owner-${slug}`;
+    sqlite.prepare('INSERT OR IGNORE INTO users (id, github_username, tier) VALUES (?, ?, ?)').run(ownerId, ownerId, 'pro');
+    sqlite.prepare('INSERT INTO domain_reservations (hostname, slug, user_id) VALUES (?, ?, ?)')
+      .run(`${slug}.vanish.sh`, slug, ownerId);
+  }
+
+  function addUser(id: string, tier: Tier): Promise<string> {
+    return insertUser(sqlite, id, tier);
+  }
 
   it('publishes an anonymous static site and serves root and assets', async () => {
     const draft = await createSite(env, {
@@ -157,7 +207,7 @@ describe('site routes', () => {
       totalBytes: 12,
     });
     bucket.afterPut = () => {
-      db.sites.get(draft.id)!.deleted_at = new Date().toISOString();
+      sqlite.prepare("UPDATE sites SET deleted_at = datetime('now') WHERE id = ?").run(draft.id);
     };
 
     const response = await request(env, `/sites/${draft.id}/files?path=index.html`, {
@@ -168,7 +218,7 @@ describe('site routes', () => {
 
     expect(response.status).toBe(410);
     expect(bucket.objects.size).toBe(0);
-    expect(db.siteFiles.size).toBe(0);
+    expect(countRows('site_files')).toBe(0);
   });
 
   it('keeps published content and quota metadata stable when an overwrite loses the publish race', async () => {
@@ -178,11 +228,9 @@ describe('site routes', () => {
       totalBytes: 32,
     });
     await uploadSiteFile(env, draft.id, draft.token, 'index.html', '<h1>stable</h1>');
-    const originalSize = db.sites.get(draft.id)!.size_bytes;
+    const originalSize = siteRow(draft.id)!.size_bytes;
     bucket.afterPut = () => {
-      const site = db.sites.get(draft.id)!;
-      site.published_at = new Date().toISOString();
-      site.upload_token = null;
+      sqlite.prepare("UPDATE sites SET published_at = datetime('now'), upload_token = NULL WHERE id = ?").run(draft.id);
     };
 
     const response = await request(env, `/sites/${draft.id}/files?path=index.html`, {
@@ -192,7 +240,7 @@ describe('site routes', () => {
     });
 
     expect(response.status).toBe(409);
-    expect(db.sites.get(draft.id)!.size_bytes).toBe(originalSize);
+    expect(siteRow(draft.id)!.size_bytes).toBe(originalSize);
     expect(bucket.objects.size).toBe(1);
     expect(await (await request(env, `/s/${draft.id}/`)).text()).toBe('<h1>stable</h1>');
   });
@@ -222,14 +270,14 @@ describe('site routes', () => {
       body: 'fast first commit',
     });
     expect(fastUpload.status).toBe(200);
-    const displacedKey = db.siteFiles.get(`${draft.id}:index.html`)!.r2_key;
+    const displacedKey = siteFileKey(draft.id, 'index.html')!;
 
     releaseSlowPut();
     expect((await slowUpload).status).toBe(200);
-    const activeKey = db.siteFiles.get(`${draft.id}:index.html`)!.r2_key;
+    const activeKey = siteFileKey(draft.id, 'index.html')!;
 
     expect(activeKey).not.toBe(displacedKey);
-    expect(db.pendingR2Deletions.has(displacedKey)).toBe(true);
+    expect(hasPendingR2Deletion(displacedKey)).toBe(true);
   });
 
   it('allows draft cleanup with the site token', async () => {
@@ -246,13 +294,13 @@ describe('site routes', () => {
     });
 
     expect(response.status).toBe(200);
-    expect(db.sites.get(draft.id)?.deleted_at).not.toBeNull();
+    expect(siteRow(draft.id)?.deleted_at).not.toBeNull();
     expect(bucket.objects.size).toBe(0);
   });
 
   it('lets an authenticated owner replace a published site at the same URL', async () => {
     env.ACCESS_SESSION_SECRET = 'test-access-secret-with-enough-entropy';
-    const key = await addUser(db, 'user1', 'free');
+    const key = await addUser('user1', 'free');
     const draft = await createSite(env, {
       rootPath: 'index.html',
       fileCount: 2,
@@ -260,17 +308,14 @@ describe('site routes', () => {
     }, key);
     await uploadSiteFile(env, draft.id, draft.token, 'index.html', '<h1>old</h1>', key);
     await uploadSiteFile(env, draft.id, draft.token, 'old.js', 'old', key);
+    const insertLegacyFile = sqlite.prepare(`
+      INSERT INTO site_files (site_id, path, content_type, size_bytes, r2_key)
+      VALUES (?, ?, 'text/plain', 1, ?)
+    `);
     for (let index = 0; index < 1001; index++) {
       const path = `legacy/file-${index}.txt`;
       const r2Key = `sites/${draft.id}/${path}`;
-      db.siteFiles.set(`${draft.id}:${path}`, {
-        site_id: draft.id,
-        path,
-        content_type: 'text/plain',
-        size_bytes: 1,
-        r2_key: r2Key,
-        created_at: new Date().toISOString(),
-      });
+      insertLegacyFile.run(draft.id, path, r2Key);
       bucket.objects.set(r2Key, {
         body: new TextEncoder().encode('x').buffer,
         contentType: 'text/plain',
@@ -339,7 +384,7 @@ describe('site routes', () => {
     for (const key of oldKeys) {
       expect(bucket.objects.has(key)).toBe(false);
     }
-    expect(db.pendingR2Deletions.size).toBe(0);
+    expect(countRows('pending_r2_deletions')).toBe(0);
 
     const remove = await request(env, `/sites/${draft.id}`, {
       method: 'DELETE',
@@ -357,11 +402,12 @@ describe('site routes', () => {
       totalBytes: 12,
     });
 
-    expect(db.events.map(event => event.name)).toEqual(['site_publish_started']);
-    expect(db.events[0].site_id).toBe(draft.id);
-    expect(db.events[0].properties).not.toContain('index.html');
-    expect(db.events[0].properties).not.toContain('rootPath');
-    expect(db.events[0].properties).not.toContain('token');
+    const recorded = events();
+    expect(recorded.map(event => event.name)).toEqual(['site_publish_started']);
+    expect(recorded[0].site_id).toBe(draft.id);
+    expect(recorded[0].properties).not.toContain('index.html');
+    expect(recorded[0].properties).not.toContain('rootPath');
+    expect(recorded[0].properties).not.toContain('token');
   });
 
   it('records privacy-light publish success and first-serve events without paths or tokens', async () => {
@@ -382,11 +428,12 @@ describe('site routes', () => {
     await request(env, `/s/${draft.id}/`);
     await request(env, `/s/${draft.id}/`);
 
-    expect(db.events.map(event => event.name)).toEqual([
+    const recorded = events();
+    expect(recorded.map(event => event.name)).toEqual([
       'site_publish_succeeded',
       'site_first_served',
     ]);
-    for (const event of db.events) {
+    for (const event of recorded) {
       expect(event.site_id).toBe(draft.id);
       expect(event.properties).not.toContain('index.html');
       expect(event.properties).not.toContain('rootPath');
@@ -396,7 +443,7 @@ describe('site routes', () => {
 
   it('records update usage for replacement publishes', async () => {
     env.PRODUCT_EVENTS = 'true';
-    const key = await addUser(db, 'user1', 'free');
+    const key = await addUser('user1', 'free');
     const draft = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, key);
     await uploadSiteFile(env, draft.id, draft.token, 'index.html', '<h1>old</h1>', key);
     await request(env, `/sites/${draft.id}/publish`, {
@@ -419,11 +466,11 @@ describe('site routes', () => {
     });
 
     expect(publish.status).toBe(200);
-    expect(db.events.map(event => event.name)).toContain('site_update_used');
+    expect(events().map(event => event.name)).toContain('site_update_used');
   });
 
   it('keeps failed old object deletes retryable after replacement publish', async () => {
-    const key = await addUser(db, 'user1', 'free');
+    const key = await addUser('user1', 'free');
     const draft = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, key);
     await uploadSiteFile(env, draft.id, draft.token, 'index.html', '<h1>old</h1>', key);
     const [oldKey] = Array.from(bucket.objects.keys());
@@ -450,14 +497,14 @@ describe('site routes', () => {
 
     expect(publish.status).toBe(200);
     expect(bucket.objects.has(oldKey)).toBe(true);
-    expect(db.pendingR2Deletions.has(oldKey)).toBe(true);
+    expect(hasPendingR2Deletion(oldKey)).toBe(true);
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to delete 1 pending R2 object'), expect.any(Error));
     errorSpy.mockRestore();
   });
 
   it('rejects replacement updates from non-owners', async () => {
-    const ownerKey = await addUser(db, 'owner', 'free');
-    const otherKey = await addUser(db, 'other', 'free');
+    const ownerKey = await addUser('owner', 'free');
+    const otherKey = await addUser('other', 'free');
     const draft = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, ownerKey);
     await uploadSiteFile(env, draft.id, draft.token, 'index.html', 'ok', ownerKey);
     await request(env, `/sites/${draft.id}/publish`, {
@@ -475,7 +522,7 @@ describe('site routes', () => {
   });
 
   it('keeps custom slug and retention changes pro-only for updates', async () => {
-    const key = await addUser(db, 'user1', 'free');
+    const key = await addUser('user1', 'free');
     const draft = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, key);
     await uploadSiteFile(env, draft.id, draft.token, 'index.html', 'ok', key);
     await request(env, `/sites/${draft.id}/publish`, {
@@ -493,7 +540,7 @@ describe('site routes', () => {
   });
 
   it('lets pro owners patch slug and retention and rejects slug conflicts', async () => {
-    const key = await addUser(db, 'user1', 'pro');
+    const key = await addUser('user1', 'pro');
     const first = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, key);
     await uploadSiteFile(env, first.id, first.token, 'index.html', 'one', key);
     await request(env, `/sites/${first.id}/publish`, {
@@ -519,7 +566,7 @@ describe('site routes', () => {
   });
 
   it('rejects custom slugs that collide with active site IDs', async () => {
-    const key = await addUser(db, 'user1', 'pro');
+    const key = await addUser('user1', 'pro');
     const first = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, key);
     const second = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, key);
 
@@ -533,8 +580,8 @@ describe('site routes', () => {
   });
 
   it('rejects custom slugs reserved as Vanish namespaces', async () => {
-    db.domainReservations.add('studio');
-    const key = await addUser(db, 'user1', 'pro');
+    reserveNamespace('studio');
+    const key = await addUser('user1', 'pro');
     const response = await request(env, '/sites', {
       method: 'POST',
       headers: authHeaders(key, { 'Content-Type': 'application/json' }),
@@ -551,8 +598,14 @@ describe('site routes', () => {
   });
 
   it('maps a namespace claimed after site preflight to slug_already_taken', async () => {
-    const key = await addUser(db, 'user1', 'pro');
-    db.rejectNextNamespaceClaim = true;
+    const key = await addUser('user1', 'pro');
+    // Simulate a namespace claim that commits after the slug preflight read
+    // but before the site INSERT: the real schema trigger must reject it.
+    beforeStatement = sql => {
+      if (!/INSERT INTO sites\b/.test(sql)) return;
+      beforeStatement = undefined;
+      reserveNamespace('studio');
+    };
 
     const response = await request(env, '/sites', {
       method: 'POST',
@@ -574,7 +627,7 @@ describe('site routes', () => {
   });
 
   it('rejects config-only root updates when the file is missing', async () => {
-    const key = await addUser(db, 'user1', 'free');
+    const key = await addUser('user1', 'free');
     const draft = await createSite(env, { rootPath: 'index.html', fileCount: 1, totalBytes: 12 }, key);
     await uploadSiteFile(env, draft.id, draft.token, 'index.html', 'ok', key);
     await request(env, `/sites/${draft.id}/publish`, {
@@ -594,7 +647,7 @@ describe('site routes', () => {
 
   it('protects every site path with a password and invalidates anonymous access', async () => {
     env.ACCESS_SESSION_SECRET = 'test-access-secret-with-enough-entropy';
-    const key = await addUser(db, 'user1', 'free');
+    const key = await addUser('user1', 'free');
     const draft = await createSite(env, { rootPath: 'index.html', fileCount: 2, totalBytes: 32 }, key);
     await uploadSiteFile(env, draft.id, draft.token, 'index.html', '<h1>private</h1>', key);
     await uploadSiteFile(env, draft.id, draft.token, 'asset.js', 'private asset', key);
@@ -621,7 +674,7 @@ describe('site routes', () => {
     expect(gateHtml).toContain('protected preview');
     expect(gateHtml).toContain(`value="/s/${draft.id}/asset.js"`);
 
-    const rateLimitCountBeforeOversizedPassword = db.rateLimits.length;
+    const rateLimitCountBeforeOversizedPassword = countRows('rate_limits');
     const invalidTypes = await request(env, '/.vanish/access', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -629,7 +682,7 @@ describe('site routes', () => {
     });
     expect(invalidTypes.status).toBe(400);
     expect(await invalidTypes.json()).toMatchObject({ code: 'invalid_request' });
-    expect(db.rateLimits).toHaveLength(rateLimitCountBeforeOversizedPassword);
+    expect(countRows('rate_limits')).toBe(rateLimitCountBeforeOversizedPassword);
 
     const oversized = await request(env, '/.vanish/access', {
       method: 'POST',
@@ -638,7 +691,7 @@ describe('site routes', () => {
     });
     expect(oversized.status).toBe(400);
     expect(await oversized.json()).toMatchObject({ code: 'invalid_password' });
-    expect(db.rateLimits).toHaveLength(rateLimitCountBeforeOversizedPassword);
+    expect(countRows('rate_limits')).toBe(rateLimitCountBeforeOversizedPassword);
 
     const denied = await request(env, '/.vanish/access', {
       method: 'POST',
@@ -657,9 +710,9 @@ describe('site routes', () => {
       redirect: 'manual',
     });
     expect(accepted.status).toBe(303);
-    const passwordAttempts = () => db.rateLimits.filter(
-      attempt => attempt.action === `site-password:${draft.id}`
-    );
+    const passwordAttempts = () => sqlite.prepare(
+      'SELECT identifier, action FROM rate_limits WHERE action = ? ORDER BY id'
+    ).all(`site-password:${draft.id}`) as Array<{ identifier: string; action: string }>;
     expect(passwordAttempts()).toHaveLength(2);
     const cookie = accepted.headers.get('Set-Cookie');
     expect(cookie).toContain('HttpOnly');
@@ -674,7 +727,8 @@ describe('site routes', () => {
 
     const reservedAttempt = passwordAttempts()[0];
     while (passwordAttempts().length < 10) {
-      db.rateLimits.push({ ...reservedAttempt });
+      sqlite.prepare('INSERT INTO rate_limits (identifier, action) VALUES (?, ?)')
+        .run(reservedAttempt.identifier, reservedAttempt.action);
     }
     const limited = await request(env, '/.vanish/access', {
       method: 'POST',
@@ -709,7 +763,9 @@ describe('site routes', () => {
       concurrentPolicies.map(response => response.json().then(body => Number((body as { policyVersion: number }).policyVersion)))
     );
     expect(concurrentVersions.sort((a, b) => a - b)).toEqual([3, 4]);
-    expect(db.siteAccess.get(draft.id)?.policy_version).toBe(4);
+    expect((sqlite.prepare('SELECT policy_version FROM site_access WHERE site_id = ?').get(draft.id) as
+      | { policy_version: number }
+      | undefined)?.policy_version).toBe(4);
     expect(await (await request(env, `/s/${draft.id}/`)).text()).toBe('<h1>private</h1>');
   });
 
@@ -744,23 +800,38 @@ async function uploadSiteFile(env: Env, siteId: string, token: string, path: str
   expect(response.status).toBe(200);
 }
 
-async function addUser(db: FakeDB, id: string, tier: Tier): Promise<string> {
+async function insertUser(sqlite: DatabaseSync, id: string, tier: Tier): Promise<string> {
   const apiKey = `vnsh_${id}`;
   const keyHash = await hashApiKey(apiKey);
-  const user: User = {
-    id,
-    github_id: null,
-    email: null,
-    github_username: id,
-    tier,
-    stripe_customer_id: null,
-    stripe_subscription_id: null,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  };
-  db.users.set(id, user);
-  db.apiKeys.set(keyHash, user);
+  sqlite.prepare('INSERT INTO users (id, github_username, tier) VALUES (?, ?, ?)').run(id, id, tier);
+  sqlite.prepare(`
+    INSERT INTO api_keys (key_hash, user_id, key_prefix, name, source)
+    VALUES (?, ?, ?, 'default', 'manual')
+  `).run(keyHash, id, apiKey.slice(0, 12));
   return apiKey;
+}
+
+/**
+ * Wraps a D1 database so a test hook runs right before each statement executes
+ * (first/all/run, including statements executed through batch). Used to
+ * simulate concurrent writers committing between a route's reads and writes.
+ */
+function withStatementHook(d1: D1Database, hook: StatementHook): D1Database {
+  return {
+    prepare(sql: string) {
+      const statement = d1.prepare(sql) as unknown as Record<'first' | 'all' | 'run', (...args: unknown[]) => unknown>;
+      for (const method of ['first', 'all', 'run'] as const) {
+        const original = statement[method].bind(statement);
+        statement[method] = (...args: unknown[]) => {
+          hook(sql);
+          return original(...args);
+        };
+      }
+      return statement;
+    },
+    batch: (statements: D1PreparedStatement[]) => d1.batch(statements),
+    exec: (sql: string) => d1.exec(sql),
+  } as unknown as D1Database;
 }
 
 function authHeaders(apiKey: string | undefined, headers: Record<string, string> = {}): Record<string, string> {
@@ -845,545 +916,4 @@ class FakeBucket {
       this.objects.delete(key);
     }
   }
-}
-
-class FakeDB {
-  sites = new Map<string, Site>();
-  siteFiles = new Map<string, SiteFile>();
-  siteAccess = new Map<string, SiteAccess>();
-  users = new Map<string, User>();
-  apiKeys = new Map<string, User>();
-  pendingR2Deletions = new Set<string>();
-  rateLimits: Array<{ identifier: string; action: string }> = [];
-  events: Array<{ id: string; name: string; user_id: string | null; site_id: string | null; upload_id: string | null; properties: string }> = [];
-  domainReservations = new Set<string>();
-  rejectNextNamespaceClaim = false;
-
-  prepare(sql: string): FakeStatement {
-    return new FakeStatement(this, sql);
-  }
-
-  async batch(statements: FakeStatement[]): Promise<unknown[]> {
-    const results: unknown[] = [];
-    for (const statement of statements) {
-      results.push(await statement.run());
-    }
-    return results;
-  }
-}
-
-class FakeStatement {
-  private args: unknown[] = [];
-
-  constructor(private db: FakeDB, private sql: string) {}
-
-  bind(...args: unknown[]): FakeStatement {
-    this.args = args;
-    return this;
-  }
-
-  async first<T>(): Promise<T | null> {
-    const sql = normalizeSql(this.sql);
-
-    if (sql.includes('INSERT INTO site_access') && sql.includes('RETURNING policy_version')) {
-      const [siteId, passwordHash, passwordSalt] = this.args as [
-        string,
-        string | undefined,
-        string | undefined,
-      ];
-      const isLink = sql.includes("VALUES (?, 'link'");
-      const previous = this.db.siteAccess.get(siteId);
-      const policyVersion = (previous?.policy_version || 0) + 1;
-      this.db.siteAccess.set(siteId, {
-        site_id: siteId,
-        mode: isLink ? 'link' : 'password',
-        password_hash: isLink ? null : String(passwordHash),
-        password_salt: isLink ? null : String(passwordSalt),
-        policy_version: policyVersion,
-        created_at: previous?.created_at || new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      });
-      return { policy_version: policyVersion } as T;
-    }
-
-    if (sql.includes('FROM api_keys ak JOIN users u')) {
-      const [keyHash] = this.args as [string];
-      return (this.db.apiKeys.get(keyHash) || null) as T | null;
-    }
-
-    if (sql.includes('FROM site_access')) {
-      const [siteId] = this.args as [string];
-      return (this.db.siteAccess.get(siteId) || null) as T | null;
-    }
-
-    if (sql.includes('FROM site_settings')) {
-      return null;
-    }
-
-    if (sql.includes('SELECT COUNT(*) as count FROM rate_limits')) {
-      const [identifier, action] = this.args as [string, string];
-      return { count: this.db.rateLimits.filter(r => r.identifier === identifier && r.action === action).length } as T;
-    }
-
-    if (sql.includes('SELECT COUNT(*) as count FROM sites') && sql.includes('published_at IS NOT NULL')) {
-      const [userId] = this.args as [string];
-      return {
-        count: Array.from(this.db.sites.values()).filter(site =>
-          site.user_id === userId && site.deleted_at === null && site.published_at !== null
-        ).length,
-      } as T;
-    }
-
-    if (sql.includes('SELECT id FROM events')) {
-      const [name, siteId] = this.args as [string, string];
-      const event = this.db.events.find(e => e.name === name && e.site_id === siteId);
-      return (event ? { id: event.id } : null) as T | null;
-    }
-
-    if (sql.includes('SELECT id FROM sites WHERE slug = ?')) {
-      const [slug] = this.args as [string];
-      return (Array.from(this.db.sites.values()).find(site => site.slug === slug && site.deleted_at === null) || null) as T | null;
-    }
-
-    if (sql.includes('SELECT hostname FROM domain_reservations WHERE slug = ?')) {
-      const slug = String(this.args[0]);
-      return (this.db.domainReservations.has(slug) ? { hostname: `${slug}.vanish.sh` } : null) as T | null;
-    }
-
-    if (sql.includes('FROM sites WHERE slug = ? AND deleted_at IS NULL')) {
-      const [slug] = this.args as [string];
-      return (Array.from(this.db.sites.values()).find(site => site.slug === slug && site.deleted_at === null) || null) as T | null;
-    }
-
-    if (sql.includes('FROM sites WHERE id = ?') && sql.includes('published_at IS NOT NULL')) {
-      const [id] = this.args as [string];
-      const site = this.db.sites.get(id);
-      return (site && site.deleted_at === null && site.published_at !== null ? site : null) as T | null;
-    }
-
-    if (sql.includes('FROM sites WHERE slug = ?') && sql.includes('published_at IS NOT NULL')) {
-      const [slug] = this.args as [string];
-      return (Array.from(this.db.sites.values()).find(site =>
-        site.slug === slug && site.deleted_at === null && site.published_at !== null
-      ) || null) as T | null;
-    }
-
-    if (sql.includes('FROM sites WHERE id = ? AND deleted_at IS NULL')) {
-      const [id] = this.args as [string];
-      const site = this.db.sites.get(id);
-      return (site && site.deleted_at === null ? site : null) as T | null;
-    }
-
-    if (sql.includes('FROM sites WHERE (id = ? OR slug = ?)')) {
-      const [id, slug] = this.args as [string, string];
-      const site = Array.from(this.db.sites.values()).find(s =>
-        (s.id === id || s.slug === slug) && s.deleted_at === null &&
-        (!sql.includes('published_at IS NOT NULL') || s.published_at !== null)
-      );
-      return (site || null) as T | null;
-    }
-
-    if (sql.includes('SELECT COALESCE(SUM(size_bytes), 0) as total_bytes FROM uploads')) {
-      return { total_bytes: 0 } as T;
-    }
-
-    if (sql.includes('SELECT COALESCE(SUM(size_bytes), 0) as total_bytes FROM sites')) {
-      const [userId] = this.args as [string];
-      const total = Array.from(this.db.sites.values())
-        .filter(site => site.user_id === userId && site.deleted_at === null)
-        .reduce((sum, site) => sum + site.size_bytes, 0);
-      return { total_bytes: total } as T;
-    }
-
-    if (sql.includes('SELECT COALESCE(size_bytes, 0) as size_bytes FROM sites')) {
-      const [siteId, userId] = this.args as [string, string];
-      const site = this.db.sites.get(siteId);
-      return { size_bytes: site && site.user_id === userId && site.deleted_at === null ? site.size_bytes : 0 } as T;
-    }
-
-    if (sql.includes('SELECT COALESCE(size_bytes, 0) as size_bytes FROM bundles')) {
-      return { size_bytes: 0 } as T;
-    }
-
-    if (sql.includes('SELECT COALESCE(SUM(size_bytes), 0) as total_bytes FROM bundles')) {
-      return { total_bytes: 0 } as T;
-    }
-
-    if (sql.includes('SELECT size_bytes, r2_key FROM site_files')) {
-      const [siteId, path] = this.args as [string, string];
-      const file = this.db.siteFiles.get(`${siteId}:${path}`);
-      return (file ? { size_bytes: file.size_bytes, r2_key: file.r2_key } : null) as T | null;
-    }
-
-    if (sql.includes('SELECT r2_key FROM site_files') && sql.includes('path = ?')) {
-      const [siteId, path] = this.args as [string, string];
-      const file = this.db.siteFiles.get(`${siteId}:${path}`);
-      return (file ? { r2_key: file.r2_key } : null) as T | null;
-    }
-
-    if (sql.includes('SELECT path FROM site_files')) {
-      const [siteId, path] = this.args as [string, string];
-      const file = this.db.siteFiles.get(`${siteId}:${path}`);
-      return (file ? { path: file.path } : null) as T | null;
-    }
-
-    if (sql.includes('SELECT site_id, path, content_type, size_bytes, r2_key, created_at FROM site_files')) {
-      const [siteId, path] = this.args as [string, string];
-      return (this.db.siteFiles.get(`${siteId}:${path}`) || null) as T | null;
-    }
-
-    throw new Error(`Unhandled first query: ${sql}`);
-  }
-
-  async all<T>(): Promise<{ results: T[] }> {
-    const sql = normalizeSql(this.sql);
-
-    if (sql.includes('SELECT r2_key FROM site_files WHERE site_id = ?')) {
-      const [siteId, after = '', limit = Number.MAX_SAFE_INTEGER] = this.args as [string, string?, number?];
-      return {
-        results: Array.from(this.db.siteFiles.values())
-          .filter(file => file.site_id === siteId && file.r2_key > after)
-          .sort((a, b) => a.r2_key.localeCompare(b.r2_key))
-          .slice(0, limit) as T[],
-      };
-    }
-
-    if (sql.includes('SELECT r2_key FROM pending_r2_deletions')) {
-      return {
-        results: Array.from(this.db.pendingR2Deletions).map(r2_key => ({ r2_key })).slice(0, 100) as T[],
-      };
-    }
-
-    throw new Error(`Unhandled all query: ${sql}`);
-  }
-
-  async run(): Promise<unknown> {
-    const sql = normalizeSql(this.sql);
-
-    if (sql.includes('INSERT INTO rate_limits')) {
-      const [identifier, action] = this.args as [string, string];
-      if (sql.includes('SELECT ?, ?')) {
-        const recentAttempts = this.db.rateLimits.filter(
-          record => record.identifier === identifier && record.action === action
-        ).length;
-        if (recentAttempts >= 10) {
-          return { meta: { changes: 0 } };
-        }
-      }
-      this.db.rateLimits.push({ identifier, action });
-      return { meta: { changes: 1 } };
-    }
-
-    if (sql.includes('INSERT INTO site_access')) {
-      const [siteId, mode, passwordHash, passwordSalt, allowedEmails] = this.args as [
-        string,
-        'link' | 'password' | 'email',
-        string | null,
-        string | null,
-        string | null,
-      ];
-      const previous = this.db.siteAccess.get(siteId);
-      this.db.siteAccess.set(siteId, {
-        site_id: siteId,
-        mode,
-        password_hash: passwordHash,
-        password_salt: passwordSalt,
-        allowed_emails: allowedEmails,
-        policy_version: previous ? previous.policy_version + 1 : 1,
-        created_at: previous?.created_at || new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      });
-      return;
-    }
-
-    if (sql.includes('DELETE FROM access_codes')) {
-      return;
-    }
-
-    if (sql.includes('INSERT INTO events')) {
-      const [id, name, userId, siteId, uploadId, properties] = this.args as [
-        string,
-        string,
-        string | null,
-        string | null,
-        string | null,
-        string,
-      ];
-      this.db.events.push({
-        id,
-        name,
-        user_id: userId,
-        site_id: siteId,
-        upload_id: uploadId,
-        properties,
-      });
-      return;
-    }
-
-    if (sql.includes('UPDATE api_keys SET last_used_at')) {
-      return;
-    }
-
-    if (sql.includes('INSERT OR IGNORE INTO pending_r2_deletions') &&
-        sql.includes('SELECT site_files.r2_key') &&
-        sql.includes('site_files.path = ?')) {
-      const [siteId, path, guardSiteId] = this.args as [string, string, string];
-      const site = this.db.sites.get(guardSiteId);
-      const file = this.db.siteFiles.get(`${siteId}:${path}`);
-      if (site && site.deleted_at === null && site.published_at === null && file) {
-        this.db.pendingR2Deletions.add(file.r2_key);
-      }
-      return;
-    }
-
-    if (sql.includes('INSERT OR IGNORE INTO pending_r2_deletions') && sql.includes('SELECT r2_key FROM site_files')) {
-      const [siteId] = this.args as [string];
-      for (const file of this.db.siteFiles.values()) {
-        if (file.site_id === siteId) {
-          this.db.pendingR2Deletions.add(file.r2_key);
-        }
-      }
-      return;
-    }
-
-    if (sql.includes('INSERT OR IGNORE INTO pending_r2_deletions')) {
-      const [key] = this.args as [string];
-      const siteId = this.args[2] as string | undefined;
-      const site = siteId ? this.db.sites.get(siteId) : null;
-      if (key && (!sql.includes('published_at IS NULL') || (site && site.deleted_at === null && site.published_at === null))) {
-        this.db.pendingR2Deletions.add(key);
-      }
-      return;
-    }
-
-    if (sql.includes('INSERT INTO sites')) {
-      const [id, userId, name, rootPath, slug, uploadToken, expectedFileCount, expiresAt] = this.args as [
-        string,
-        string | null,
-        string,
-        string,
-        string | null,
-        string,
-        number,
-        string,
-      ];
-      if (this.db.rejectNextNamespaceClaim) {
-        this.db.rejectNextNamespaceClaim = false;
-        throw new Error('site_namespace_claim_conflict');
-      }
-      this.assertUniqueSlug(slug);
-      this.db.sites.set(id, {
-        id,
-        user_id: userId,
-        name,
-        root_path: rootPath,
-        slug,
-        upload_token: uploadToken,
-        size_bytes: 0,
-        file_count: 0,
-        expected_file_count: expectedFileCount,
-        expires_at: expiresAt,
-        published_at: null,
-        created_at: new Date().toISOString(),
-        deleted_at: null,
-      });
-      return;
-    }
-
-    if (sql.includes('INSERT OR REPLACE INTO site_files') && sql.includes('SELECT ?, path')) {
-      const [targetId, draftId] = this.args as [string, string];
-      for (const file of Array.from(this.db.siteFiles.values()).filter(f => f.site_id === draftId)) {
-        this.db.siteFiles.set(`${targetId}:${file.path}`, {
-          ...file,
-          site_id: targetId,
-        });
-      }
-      return;
-    }
-
-    if (sql.includes('INSERT OR REPLACE INTO site_files')) {
-      const [siteId, path, contentType, sizeBytes, r2Key] = this.args as [string, string, string, number, string];
-      const site = this.db.sites.get(siteId);
-      if (sql.includes('WHERE EXISTS') && (!site || site.deleted_at !== null || site.published_at !== null)) {
-        return;
-      }
-      this.db.siteFiles.set(`${siteId}:${path}`, {
-        site_id: siteId,
-        path,
-        content_type: contentType,
-        size_bytes: sizeBytes,
-        r2_key: r2Key,
-        created_at: new Date().toISOString(),
-      });
-      return;
-    }
-
-    if (sql.includes('UPDATE sites SET size_bytes =')) {
-      const [siteId] = this.args as [string];
-      const site = this.db.sites.get(siteId);
-      if (!site ||
-          (sql.includes('deleted_at IS NULL') && site.deleted_at !== null) ||
-          (sql.includes('published_at IS NULL') && site.published_at !== null)) return;
-      const files = Array.from(this.db.siteFiles.values()).filter(file => file.site_id === siteId);
-      site.size_bytes = files.reduce((sum, file) => sum + file.size_bytes, 0);
-      site.file_count = files.length;
-      return;
-    }
-
-    if (sql.includes("UPDATE sites SET last_activity_at = datetime('now')")) {
-      const [siteId] = this.args as [string];
-      const site = this.db.sites.get(siteId);
-      if (site && site.deleted_at === null && site.published_at === null) {
-        site.last_activity_at = new Date().toISOString();
-      }
-      return;
-    }
-
-    if (sql.includes('UPDATE sites SET published_at = ?')) {
-      const [publishedAt, siteId] = this.args as [string, string];
-      const site = this.db.sites.get(siteId);
-      if (site) {
-        site.published_at = publishedAt;
-        site.upload_token = null;
-      }
-      return;
-    }
-
-    if (sql.includes('UPDATE sites SET root_path = ?, slug = ?, expires_at = ?')) {
-      const [rootPath, slug, expiresAt, siteId] = this.args as [string, string | null, string | null, string];
-      const site = this.db.sites.get(siteId);
-      if (site) {
-        this.assertUniqueSlug(slug, siteId);
-        site.root_path = rootPath;
-        site.slug = slug;
-        site.expires_at = expiresAt;
-      }
-      return;
-    }
-
-    if (sql === 'DELETE FROM site_files WHERE site_id = ?') {
-      const [siteId] = this.args as [string];
-      for (const file of Array.from(this.db.siteFiles.values())) {
-        if (file.site_id === siteId) {
-          this.db.siteFiles.delete(`${siteId}:${file.path}`);
-        }
-      }
-      return;
-    }
-
-    if (sql === 'DELETE FROM site_files WHERE site_id = ? AND path = ?') {
-      const [siteId, path] = this.args as [string, string];
-      this.db.siteFiles.delete(`${siteId}:${path}`);
-      return;
-    }
-
-    if (sql.includes('DELETE FROM site_files WHERE site_id = ? AND path NOT IN')) {
-      const [targetId, draftId] = this.args as [string, string];
-      const draftPaths = new Set(
-        Array.from(this.db.siteFiles.values())
-          .filter(file => file.site_id === draftId)
-          .map(file => file.path)
-      );
-      for (const file of Array.from(this.db.siteFiles.values()).filter(f => f.site_id === targetId)) {
-        if (!draftPaths.has(file.path)) {
-          this.db.siteFiles.delete(`${targetId}:${file.path}`);
-        }
-      }
-      return;
-    }
-
-    if (sql === 'UPDATE site_files SET site_id = ? WHERE site_id = ?') {
-      const [targetId, draftId] = this.args as [string, string];
-      for (const file of Array.from(this.db.siteFiles.values()).filter(f => f.site_id === draftId)) {
-        this.db.siteFiles.delete(`${draftId}:${file.path}`);
-        this.db.siteFiles.set(`${targetId}:${file.path}`, {
-          ...file,
-          site_id: targetId,
-        });
-      }
-      return;
-    }
-
-    if (sql.includes('UPDATE sites SET name = ?, root_path = ?, slug = ?, size_bytes = ?')) {
-      const [name, rootPath, slug, sizeBytes, fileCount, expectedFileCount, expiresAt, siteId] = this.args as [
-        string,
-        string,
-        string | null,
-        number,
-        number,
-        number,
-        string | null,
-        string,
-      ];
-      const site = this.db.sites.get(siteId);
-      if (site) {
-        this.assertUniqueSlug(slug, siteId);
-        site.name = name;
-        site.root_path = rootPath;
-        site.slug = slug;
-        site.size_bytes = sizeBytes;
-        site.file_count = fileCount;
-        site.expected_file_count = expectedFileCount;
-        site.expires_at = expiresAt;
-        site.upload_token = null;
-      }
-      return;
-    }
-
-    if (sql.includes('DELETE FROM pending_r2_deletions WHERE r2_key = ?')) {
-      const [key] = this.args as [string];
-      this.db.pendingR2Deletions.delete(key);
-      return;
-    }
-
-    if (sql.includes('UPDATE sites SET upload_token = NULL, size_bytes = 0')) {
-      const [siteId] = this.args as [string];
-      const site = this.db.sites.get(siteId);
-      if (site) {
-        site.upload_token = null;
-        site.size_bytes = 0;
-        site.file_count = 0;
-        site.deleted_at = new Date().toISOString();
-      }
-      return;
-    }
-
-    if (sql.includes('UPDATE sites SET deleted_at = datetime')) {
-      const [siteId] = this.args as [string];
-      const site = this.db.sites.get(siteId);
-      if (site) site.deleted_at = new Date().toISOString();
-      return;
-    }
-
-    if (sql.includes('DELETE FROM site_files WHERE site_id = ? AND r2_key IN')) {
-      const [siteId, ...keys] = this.args as string[];
-      for (const key of keys) {
-        const file = Array.from(this.db.siteFiles.values()).find(f => f.site_id === siteId && f.r2_key === key);
-        if (file) this.db.siteFiles.delete(`${siteId}:${file.path}`);
-      }
-      return;
-    }
-
-    throw new Error(`Unhandled run query: ${sql}`);
-  }
-
-  private assertUniqueSlug(slug: string | null, currentSiteId?: string): void {
-    if (!slug) return;
-
-    const idMatch = this.db.sites.get(slug);
-    if (idMatch && idMatch.deleted_at === null) {
-      throw new Error(`UNIQUE constraint failed: sites.slug conflicts with site id ${slug}`);
-    }
-
-    const slugMatch = Array.from(this.db.sites.values()).find(site =>
-      site.slug === slug && site.deleted_at === null && site.id !== currentSiteId
-    );
-    if (slugMatch) {
-      throw new Error(`UNIQUE constraint failed: sites.slug ${slug}`);
-    }
-  }
-}
-
-function normalizeSql(sql: string): string {
-  return sql.replace(/\s+/g, ' ').trim();
 }
