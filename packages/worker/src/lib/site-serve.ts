@@ -87,7 +87,8 @@ async function serveFile(
   const headers = siteHeaders(protectedSite);
   headers.set('Content-Type', file.content_type || guessContentType(file.path));
   headers.set('Content-Length', String(file.size_bytes));
-  headers.set('Content-Disposition', `inline; filename="${escapeHeaderFilename(file.path.split('/').pop() || 'index')}"`);
+  const filename = file.path.split('/').pop() || 'index';
+  headers.set('Content-Disposition', inlineFilename(filename));
   if (status === 404) headers.set('Vary', 'Accept');
   if (status === 200) c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));
 
@@ -200,6 +201,12 @@ async function logSiteFirstServed(env: Env, site: Site): Promise<void> {
   });
 }
 
-function escapeHeaderFilename(filename: string): string {
-  return filename.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+function inlineFilename(filename: string): string {
+  if (/[^\x20-\x7e]/.test(filename)) {
+    const encoded = encodeURIComponent(filename).replace(/['()*]/g, character =>
+      `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+    return `inline; filename*=UTF-8''${encoded}`;
+  }
+  return `inline; filename="${filename.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }

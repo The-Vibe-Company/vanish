@@ -103,6 +103,10 @@ describe('site settings contract and serveSite extraction', () => {
         .toMatchObject({ ok: false, code: 'invalid_rewrites' });
       expect(validateSettingsInput({ rewrites: [{ source: '/a', destination: '/b', extra: 1 }] }))
         .toMatchObject({ ok: false, code: 'invalid_rewrites' });
+      expect(validateSettingsInput({ rewrites: [{ source: '/a/*/b', destination: '/b' }] }))
+        .toMatchObject({ ok: false, code: 'invalid_rewrites' });
+      expect(validateSettingsInput({ rewrites: [{ source: '/a/:name+', destination: '/b' }] }))
+        .toMatchObject({ ok: false, code: 'invalid_rewrites' });
       expect(validateSettingsInput({
         rewrites: Array.from({ length: 101 }, (_, i) => ({ source: `/p${i}`, destination: '/index.html' })),
       })).toMatchObject({ ok: false, code: 'invalid_rewrites' });
@@ -733,7 +737,7 @@ describe('site settings contract and serveSite extraction', () => {
         'index.html': 'root', 'exact': 'exact', 'routed/index.html': 'shadowed index',
         'docs/index.html': 'directory', 'docs.html': 'shadowed clean URL', 'incident.html': 'incident',
         '404.html': '<h1>Custom missing</h1>', 'vanish.json': '{"secretExample":"config"}',
-        'café.html': 'encoded', 'preserve%20.html': 'literal percent',
+        'café.html': 'encoded', '日本語.html': 'UTF-8 filename', 'preserve%20.html': 'literal percent',
       }, {
         rewrites: [
           { source: '/exact', destination: '/incident.html' },
@@ -757,6 +761,7 @@ describe('site settings contract and serveSite extraction', () => {
         ['/docs/', 200, 'directory'],
         ['/incident', 200, 'incident'],
         ['/caf%C3%A9', 200, 'encoded'],
+        ['/%E6%97%A5%E6%9C%AC%E8%AA%9E', 200, 'UTF-8 filename'],
         ['/preserve%2520.html', 200, 'literal percent'],
         ['/incident/', 404, '<h1>Custom missing</h1>'],
         ['/nothing', 404, '<h1>Custom missing</h1>'],
@@ -878,6 +883,18 @@ describe('site settings contract and serveSite extraction', () => {
       });
       expect(publish.status).toBe(400);
       expect(await (await request(`/s/${live.id}/go`)).text()).toBe('incident');
+    });
+
+    it('accepts all 100 rewrites even when they target distinct files', async () => {
+      const files: Record<string, string> = { 'index.html': 'root' };
+      const rewrites = Array.from({ length: 100 }, (_, index) => {
+        const file = `p${index}.html`;
+        files[file] = `page ${index}`;
+        return { source: `/page/${index}`, destination: `/${file}` };
+      });
+      const draft = await uploadRoutingFixture(files, { rewrites });
+      expect(draft.publish.status).toBe(200);
+      expect(await (await request(`/s/${draft.id}/page/99`)).text()).toBe('page 99');
     });
   });
 
