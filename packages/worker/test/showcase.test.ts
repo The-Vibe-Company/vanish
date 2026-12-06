@@ -101,7 +101,21 @@ describe('presentation showcase', () => {
 
       const missing = await request(`/s/${site.id}/nope.html`, { headers: navigation() });
       expect(missing.status).toBe(404);
-      expect(await missing.json()).toEqual({ error: 'File not found' });
+      expect(await missing.text()).not.toContain('data-vanish-showcase');
+    });
+
+    it('frames SPA fallback routes and never frames custom 404 pages', async () => {
+      const spa = await publishDemo({ presentation: 'mobile', spaFallback: true });
+      const route = await request(`/s/${spa.id}/app/ecran`, { headers: navigation() });
+      expect(route.status).toBe(200);
+      expect(await route.text()).toContain('data-vanish-showcase');
+      const framed = await request(`/s/${spa.id}/app/ecran`, { headers: iframeLoad() });
+      expect(await framed.text()).toBe(INDEX_HTML);
+
+      const custom404 = await publishDemo({ presentation: 'mobile', notFoundPath: 'about.html' });
+      const missing = await request(`/s/${custom404.id}/missing`, { headers: navigation() });
+      expect(missing.status).toBe(404);
+      expect(await missing.text()).toBe(ABOUT_HTML);
     });
 
     it('always returns the real page for ?vanish-raw=1, fetch() and script requests', async () => {
