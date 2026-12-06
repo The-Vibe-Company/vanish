@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CliExit } from '../src/lib/output.js';
+import { VanishApiError } from '../src/lib/api-client.js';
 
 const mocks = vi.hoisted(() => ({
   loadConfig: vi.fn(),
@@ -9,6 +10,7 @@ const mocks = vi.hoisted(() => ({
     listCollections: vi.fn(),
     patchCollection: vi.fn(),
     deleteCollection: vi.fn(),
+    getSiteChannel: vi.fn(),
   },
 }));
 
@@ -20,7 +22,8 @@ vi.mock('../src/lib/clipboard.js', () => ({
   copyToClipboard: mocks.copyToClipboard,
 }));
 
-vi.mock('../src/lib/api-client.js', () => ({
+vi.mock('../src/lib/api-client.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/lib/api-client.js')>(),
   VanishClient: vi.fn(function () {
     return mocks.client;
   }),
@@ -86,6 +89,7 @@ describe('collection CLI commands', () => {
     mocks.client.listCollections.mockReset();
     mocks.client.patchCollection.mockReset();
     mocks.client.deleteCollection.mockReset();
+    mocks.client.getSiteChannel.mockReset().mockResolvedValue(null);
 
     mocks.loadConfig.mockReturnValue({
       api_url: 'https://vanish.sh',
@@ -112,7 +116,10 @@ describe('collection CLI commands', () => {
   it('creates a collection with sites, labels, slug, and --json output', async () => {
     mocks.client.createCollection.mockResolvedValue(sampleCollection);
 
-    await collectionCreateCommand('Directions FT', ['dir-a', 'dir-b'], {
+    mocks.client.getSiteChannel.mockImplementation(async ref =>
+      ref === 'tender' ? { site: { id: 'siteC' } } : null,
+    );
+    await collectionCreateCommand('Directions FT', ['siteA', 'dir-b', 'tender'], {
       slug: 'directions-ft',
       label: ['Editorial', 'Minimal'],
       json: true,
@@ -122,8 +129,9 @@ describe('collection CLI commands', () => {
       title: 'Directions FT',
       slug: 'directions-ft',
       sites: [
-        { site: 'dir-a', label: 'Editorial' },
+        { site: 'siteA', label: 'Editorial' },
         { site: 'dir-b', label: 'Minimal' },
+        'siteC',
       ],
     });
     expect(mocks.copyToClipboard).not.toHaveBeenCalled();
@@ -156,12 +164,15 @@ describe('collection CLI commands', () => {
 
   it('adds, removes, and deletes collections', async () => {
     mocks.client.patchCollection.mockResolvedValue({ ...sampleCollection, siteCount: 3 });
-    await collectionAddCommand('https://directions-ft.vanish.sh/', ['dir-c'], {
+    mocks.client.getSiteChannel.mockImplementation(async ref =>
+      ref === 'tender' ? { site: { id: 'siteE' } } : null,
+    );
+    await collectionAddCommand('https://directions-ft.vanish.sh/', ['siteC', 'dir-d', 'tender'], {
       label: ['Swiss'],
       json: true,
     });
     expect(mocks.client.patchCollection).toHaveBeenCalledWith('directions-ft', {
-      add: [{ site: 'dir-c', label: 'Swiss' }],
+      add: [{ site: 'siteC', label: 'Swiss' }, 'dir-d', 'siteE'],
     });
 
     mocks.client.patchCollection.mockResolvedValue({ ...sampleCollection, siteCount: 1 });
@@ -174,6 +185,35 @@ describe('collection CLI commands', () => {
     await collectionDeleteCommand('directions-ft', { json: true });
     expect(mocks.client.deleteCollection).toHaveBeenCalledWith('directions-ft');
     expect(JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]))).toEqual({ ok: true, id: 'col123456789' });
+  });
+
+  it('preserves site URLs rejected by the channel lookup', async () => {
+    const url = 'https://dir-a.vanish.sh/';
+    mocks.client.getSiteChannel.mockRejectedValue(new VanishApiError('Invalid channel', {
+      error: 'Invalid channel', status: 400, code: 'invalid_channel',
+    }));
+    mocks.client.createCollection.mockResolvedValue(sampleCollection);
+
+    await collectionCreateCommand('Directions', [url], { json: true });
+
+    expect(mocks.client.createCollection).toHaveBeenCalledWith({ title: 'Directions', sites: [url] });
+  });
+
+  it.each([
+    { ref: 'unknown', status: 404, code: 'site_not_found', message: 'Site not found: unknown' },
+    { ref: 'foreign', status: 403, code: 'site_not_owned', message: 'Not authorized to include site: foreign' },
+  ])('reports $code in both create and add', async ({ ref, status, code, message }) => {
+    const error = new VanishApiError(message, { error: message, status, code });
+    mocks.client.createCollection.mockRejectedValue(error);
+    mocks.client.patchCollection.mockRejectedValue(error);
+
+    await expect(collectionCreateCommand('Directions', [ref], { json: true })).rejects.toBeInstanceOf(CliExit);
+    await expect(collectionAddCommand('directions-ft', [ref], { json: true })).rejects.toBeInstanceOf(CliExit);
+
+    expect(logSpy).toHaveBeenCalledTimes(2);
+    for (const [output] of logSpy.mock.calls) {
+      expect(JSON.parse(String(output))).toMatchObject({ ok: false, code, status, message: expect.stringContaining(message) });
+    }
   });
 
   it('fails cleanly when not logged in', async () => {

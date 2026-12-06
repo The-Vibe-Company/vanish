@@ -269,10 +269,16 @@ Returns non-breaking fields such as:
   "fileCount": 3,
   "expires": "2026-05-12T10:30:00.000Z",
   "expiresInHours": 48,
+  "keepUntil": null,
   "tier": "free",
   "updateCommand": "vanish site ./demo --root index.html --update k8m2q9z4p1ad"
 }
 ```
+
+Publish and update (`vanish site --json`) and `vanish sites info --json`
+include a top-level `keepUntil`. It is an ISO date (`YYYY-MM-DD`) with
+`--until <date>`, an ISO UTC timestamp if saved as a timestamp, `"never"`
+for explicit indefinite retention, or `null` when no keep-until value is set.
 
 Agent-safe preflight:
 
@@ -552,6 +558,10 @@ vanish collection add directions-ft siteD --label "Bold"
 vanish collection rm directions-ft siteB
 vanish collection delete directions-ft
 ```
+
+In `vanish collection create` and `vanish collection add`, refer to sites
+by ID, slug, channel, or URL. For direct API requests, supply a site ID,
+slug, or URL in `POST /collections` or the `add` field of `PATCH /collections/:id`.
 
 Collections require authentication, belong to the active organization, and can only include published sites owned by that organization (up to 24 sites per collection; up to 3 active collections on Free, 50 on Pro, and 1,000 on Unlimited). Protected member sites appear as locked cards linking to each site's own gate, expired member sites render as expired cards, empty collections expire after 24 hours, and non-empty collections expire (`410`) when their last site expires. Deleted or expired collection slugs remain tombstoned for other organizations for 30 days.
 

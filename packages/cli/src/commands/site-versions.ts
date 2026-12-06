@@ -88,7 +88,7 @@ export async function siteRollbackCommand(
   }
 }
 
-async function resolveSiteTarget(client: VanishClient, idOrChannel: string): Promise<string> {
+export async function resolveSiteTarget(client: VanishClient, idOrChannel: string): Promise<string> {
   try {
     const channel = await client.getSiteChannel(idOrChannel);
     if (channel?.site?.id) {

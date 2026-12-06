@@ -11,6 +11,7 @@ export type Presentation = 'none' | 'mobile' | 'tablet' | 'desktop';
 /** Server-side site settings (`settings` on site JSON). */
 export interface SiteSettingsInfo extends Partial<SiteRoutingConfig> {
   presentation?: Presentation;
+  keepUntil?: string | null;
 }
 
 /** Access settings sent by the owner. Passwords never come from argv. */

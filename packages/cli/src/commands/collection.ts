@@ -2,6 +2,7 @@ import { loadConfig } from '../lib/config.js';
 import { VanishClient, type CollectionSiteInput } from '../lib/api-client.js';
 import { copyToClipboard } from '../lib/clipboard.js';
 import { fail, failWithUnknownError } from '../lib/output.js';
+import { resolveSiteTarget } from './site-versions.js';
 
 interface JsonOptions {
   json?: boolean;
@@ -59,11 +60,9 @@ export async function collectionCreateCommand(
   if (labels.length > sites.length) {
     fail('Error: more --label flags were provided than sites', options, 'invalid_label_count');
   }
-  const siteInputs: CollectionSiteInput[] = sites.map((site, idx) =>
-    labels[idx] !== undefined ? { site, label: labels[idx] } : site,
-  );
 
   try {
+    const siteInputs = await resolveCollectionSites(client, sites, labels);
     const collection = await client.createCollection({
       title,
       ...(options.slug ? { slug: options.slug } : {}),
@@ -134,11 +133,9 @@ export async function collectionAddCommand(
   if (labels.length > sites.length) {
     fail('Error: more --label flags were provided than sites', options, 'invalid_label_count');
   }
-  const addInputs: CollectionSiteInput[] = sites.map((site, idx) =>
-    labels[idx] !== undefined ? { site, label: labels[idx] } : site,
-  );
 
   try {
+    const addInputs = await resolveCollectionSites(client, sites, labels);
     const updated = await client.patchCollection(target, { add: addInputs });
     if (options.json) {
       console.log(JSON.stringify(updated, null, 2));
@@ -191,6 +188,18 @@ export async function collectionDeleteCommand(
   } catch (err) {
     failWithUnknownError(err, options, 'Failed to delete collection');
   }
+}
+
+async function resolveCollectionSites(
+  client: VanishClient,
+  sites: string[],
+  labels: string[],
+): Promise<CollectionSiteInput[]> {
+  return Promise.all(sites.map(async (ref, index) => {
+    const site = await resolveSiteTarget(client, ref);
+    const label = labels[index];
+    return label === undefined ? site : { site, label };
+  }));
 }
 
 function authedClient(options: JsonOptions): VanishClient {

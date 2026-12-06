@@ -401,7 +401,6 @@ h2 { font-family: var(--serif); font-size: clamp(42px, 5.4vw, 76px); line-height
 /* tile: the real access gate, cropped */
 .gate { position: absolute; left: 30px; right: 30px; top: 0; bottom: -40px; background: #0f1113; border: 1px solid #2b3035; border-radius: 12px; padding: 24px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #dee3e9; }
 .gate-h { font-size: 16px; font-weight: 700; }
-.gate-h span { color: #d4a850; }
 .gate-l { font-size: 12px; margin: 18px 0 8px; }
 .gate-i { height: 40px; border: 1px solid #343a40; border-radius: 6px; background: #08090a; padding: 0 12px; display: flex; align-items: center; gap: 3px; }
 .gate-i i { width: 7px; height: 7px; border-radius: 50%; background: #dee3e9; }
@@ -751,10 +750,10 @@ ${analytics}
         <p class="tile-copy"><strong>Lock the link.</strong> Signed in, put a password on a site or a file. On Pro, allow listed emails with a one-time code.</p>
         <div class="tile-viz">
           <div class="gate" aria-hidden="true">
-            <div class="gate-h"><span>vanish</span> protected preview</div>
+            <div class="gate-h">Protected page</div>
             <div class="gate-l">Password</div>
             <div class="gate-i"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-            <div class="gate-b">Open preview</div>
+            <div class="gate-b">Continue</div>
           </div>
         </div>
       </article>

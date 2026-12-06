@@ -121,8 +121,8 @@ export async function siteInfoCommand(id: string, options: JsonOptions): Promise
       client.getSite(id),
       client.getSiteFiles(id).catch(() => null),
     ]);
-    const result = files ? { ...site, files: files.files } : site;
     if (options.json) {
+      const result = { ...site, keepUntil: site.settings?.keepUntil ?? null, ...(files ? { files: files.files } : {}) };
       console.log(JSON.stringify(result, null, 2));
       return;
     }

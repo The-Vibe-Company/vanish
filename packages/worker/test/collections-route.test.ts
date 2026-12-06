@@ -334,7 +334,7 @@ describe('collections routes and host gallery', () => {
     const addRes = await fetchWorker(`/collections/${created.id}`, {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ add: [{ site: siteA.id, label: 'Re-added A' }] }),
+      body: JSON.stringify({ add: [{ site: siteA.slug, label: 'Re-added A' }] }),
     });
     expect(addRes.status).toBe(200);
     const afterAdd = await addRes.json() as typeof created;
@@ -377,7 +377,7 @@ describe('collections routes and host gallery', () => {
     const foreignCreate = await fetchWorker('/collections', {
       method: 'POST',
       headers: { Authorization: `Bearer ${ownerKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'Sneaky', sites: [ownerSite.id, otherSite.id] }),
+      body: JSON.stringify({ title: 'Sneaky', sites: [ownerSite.id, otherSite.slug] }),
     });
     expect(foreignCreate.status).toBe(403);
     expect(await foreignCreate.json()).toMatchObject({ code: 'site_not_owned' });
@@ -404,10 +404,23 @@ describe('collections routes and host gallery', () => {
     const foreignAdd = await fetchWorker(`/collections/${created.id}`, {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${ownerKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ add: [otherSite.id] }),
+      body: JSON.stringify({ add: [otherSite.slug] }),
     });
     expect(foreignAdd.status).toBe(403);
     expect(await foreignAdd.json()).toMatchObject({ code: 'site_not_owned' });
+
+    for (const [path, method, body] of [
+      ['/collections', 'POST', { title: 'Missing site', sites: ['missing-site'] }],
+      [`/collections/${created.id}`, 'PATCH', { add: ['missing-site'] }],
+    ] as const) {
+      const missing = await fetchWorker(path, {
+        method,
+        headers: { Authorization: `Bearer ${ownerKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toMatchObject({ code: 'site_not_found', message: 'Site not found: missing-site' });
+    }
 
     // Foreign user (outsider in another org) gets 404 (matching routes/sites.ts on main)
     expect((await fetchWorker(`/collections/${created.id}`, { headers: { Authorization: `Bearer ${otherKey}` } })).status).toBe(404);
