@@ -1,5 +1,6 @@
 import type {
   Presentation,
+  Site,
   SiteRewrite,
   SiteSettings,
   SiteSettingsRow,
@@ -7,9 +8,13 @@ import type {
 } from '../types.js';
 import { PRESENTATIONS, TIER_LIMITS } from '../types.js';
 import { normalizeSitePath } from './site-path.js';
+import { findSiteFile, isSupportedRewriteSource, missingRewriteDestination, normalizeSiteRootPath } from './site-routing.js';
 
-export const MAX_SITE_REWRITES = 50;
+export const MAX_SITE_REWRITES = 100;
 const MAX_PATH_LENGTH = 256;
+// Earlier versions stored compact arrays or NULL. A leading space marks
+// routing activation while keeping the stored value a JSON array.
+const ROUTING_PREFIX = ' ';
 
 const ALLOWED_SETTINGS_KEYS = new Set([
   'presentation',
@@ -203,12 +208,21 @@ export function validateSettingsInput(
           };
         }
       }
+      if (typeof item.source === 'string' && item.source.length <= MAX_PATH_LENGTH &&
+        item.source.startsWith('/') && !isSupportedRewriteSource(item.source)) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'invalid_rewrites',
+          error: `Unsupported rewrite source "${item.source}". Use literal paths, :param segments, or a trailing * wildcard.`,
+        };
+      }
       if (!isValidRewriteSource(item.source)) {
         return {
           ok: false,
           status: 400,
           code: 'invalid_rewrites',
-          error: 'Each rewrite source must be a site-relative path starting with "/"',
+          error: 'Each rewrite source must be a site-relative path starting with "/" and contain no query, fragment, or traversal segments',
         };
       }
       if (!isValidRewriteDestination(item.destination)) {
@@ -228,7 +242,7 @@ export function validateSettingsInput(
     if (input.notFoundPath === null) {
       value.notFoundPath = null;
     } else if (typeof input.notFoundPath === 'string' && input.notFoundPath.length <= MAX_PATH_LENGTH) {
-      const normalized = normalizeSitePath(input.notFoundPath);
+      const normalized = normalizeSiteRootPath(input.notFoundPath);
       if (!normalized || isReservedVanishPath(normalized)) {
         return {
           ok: false,
@@ -323,13 +337,20 @@ export function rowToSiteSettings(row: SiteSettingsRow | null | undefined): Site
 }
 
 export async function getSiteSettings(db: D1Database, siteId: string): Promise<SiteSettings> {
-  const row = await db.prepare(`
+  return rowToSiteSettings(await getSiteSettingsRow(db, siteId));
+}
+
+async function getSiteSettingsRow(db: D1Database, siteId: string): Promise<SiteSettingsRow | null> {
+  return db.prepare(`
     SELECT site_id, presentation, clean_urls, spa_fallback, rewrites_json, not_found_path, keep_until, updated_at
     FROM site_settings
     WHERE site_id = ?
   `).bind(siteId).first<SiteSettingsRow>();
+}
 
-  return rowToSiteSettings(row);
+export async function getActiveSiteRouting(db: D1Database, siteId: string): Promise<SiteSettings | null> {
+  const row = await getSiteSettingsRow(db, siteId);
+  return row?.rewrites_json?.startsWith(ROUTING_PREFIX) ? rowToSiteSettings(row) : null;
 }
 
 export async function getSiteSettingsMap(
@@ -359,10 +380,16 @@ export async function getSiteSettingsMap(
   return map;
 }
 
+/**
+ * The canonical site_settings writer. All writers, including callers building
+ * a larger D1 batch, must use this helper so an unrelated write preserves the
+ * routing activation marker and plain rewrite arrays are encoded correctly.
+ */
 export function buildUpsertSiteSettingsStatement(
   db: D1Database,
   siteId: string,
   patch: SiteSettingsInput,
+  enableRouting = false,
 ): D1PreparedStatement {
   const hasPresentation = patch.presentation !== undefined ? 1 : 0;
   const hasCleanUrls = patch.cleanUrls !== undefined ? 1 : 0;
@@ -374,9 +401,8 @@ export function buildUpsertSiteSettingsStatement(
   const presentation = patch.presentation ?? DEFAULT_SITE_SETTINGS.presentation;
   const cleanUrls = (patch.cleanUrls ?? DEFAULT_SITE_SETTINGS.cleanUrls) ? 1 : 0;
   const spaFallback = (patch.spaFallback ?? DEFAULT_SITE_SETTINGS.spaFallback) ? 1 : 0;
-  const rewritesJson = patch.rewrites && patch.rewrites.length > 0
-    ? JSON.stringify(patch.rewrites)
-    : null;
+  const activateRouting = enableRouting || hasCleanUrls || hasSpaFallback || hasRewrites || hasNotFoundPath;
+  const rewritesJson = activateRouting ? ROUTING_PREFIX + JSON.stringify(patch.rewrites ?? []) : null;
   const notFoundPath = patch.notFoundPath ?? null;
   const keepUntil = patch.keepUntil ?? null;
 
@@ -388,7 +414,10 @@ export function buildUpsertSiteSettingsStatement(
       presentation = CASE WHEN ? = 1 THEN excluded.presentation ELSE site_settings.presentation END,
       clean_urls = CASE WHEN ? = 1 THEN excluded.clean_urls ELSE site_settings.clean_urls END,
       spa_fallback = CASE WHEN ? = 1 THEN excluded.spa_fallback ELSE site_settings.spa_fallback END,
-      rewrites_json = CASE WHEN ? = 1 THEN excluded.rewrites_json ELSE site_settings.rewrites_json END,
+      rewrites_json = CASE
+        WHEN ? = 1 THEN excluded.rewrites_json
+        WHEN excluded.rewrites_json IS NULL THEN site_settings.rewrites_json
+        ELSE '${ROUTING_PREFIX}' || COALESCE(ltrim(site_settings.rewrites_json), '[]') END,
       not_found_path = CASE WHEN ? = 1 THEN excluded.not_found_path ELSE site_settings.not_found_path END,
       keep_until = CASE WHEN ? = 1 THEN excluded.keep_until ELSE site_settings.keep_until END,
       updated_at = datetime('now')
@@ -407,6 +436,47 @@ export function buildUpsertSiteSettingsStatement(
     hasNotFoundPath,
     hasKeepUntil,
   );
+}
+
+const REWRITES_CHANGED = 'vanish_rewrites_changed';
+
+export function isSiteRewriteConflict(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('JSON path') && error.message.includes(REWRITES_CHANGED);
+}
+
+export async function prepareSiteRoutingPublish(
+  db: D1Database,
+  site: Site,
+  settingsSiteId: string,
+  patch: SiteSettingsInput,
+): Promise<{ ok: false; code: 'invalid_rewrites' | 'invalid_not_found_path'; error: string } | { ok: true; statements: D1PreparedStatement[] }> {
+  const replacesRewrites = patch.rewrites !== undefined;
+  const replacesNotFound = patch.notFoundPath !== undefined;
+  const snapshot = replacesRewrites && replacesNotFound ? null : await getSiteSettingsRow(db, settingsSiteId);
+  const rewrites = patch.rewrites ?? parseRewritesJson(snapshot?.rewrites_json ?? null);
+  const missing = await missingRewriteDestination(db, site, rewrites);
+  if (missing !== undefined) {
+    return { ok: false, code: 'invalid_rewrites', error: `Rewrite destination not uploaded: ${missing}` };
+  }
+  const notFoundPath = replacesNotFound ? patch.notFoundPath : snapshot?.not_found_path;
+  if (notFoundPath && !(await findSiteFile(db, site.id, notFoundPath))) {
+    return { ok: false, code: 'invalid_not_found_path', error: `Custom 404 file not uploaded: ${notFoundPath}` };
+  }
+
+  const statements = [];
+  if (!replacesRewrites || !replacesNotFound) {
+    // D1 rolls back the publish batch on a statement error. An invalid JSON
+    // path gives us a recognizable error if inherited routes changed after
+    // validation, without writing over a concurrent owner's update.
+    statements.push(db.prepare(`
+      SELECT CASE WHEN ((SELECT rewrites_json FROM site_settings WHERE site_id = ?) IS NOT ? AND ? = 1)
+        OR ((SELECT not_found_path FROM site_settings WHERE site_id = ?) IS NOT ? AND ? = 1)
+        THEN json_extract('{}', '${REWRITES_CHANGED}') END
+    `).bind(settingsSiteId, snapshot?.rewrites_json ?? null, Number(!replacesRewrites),
+      settingsSiteId, snapshot?.not_found_path ?? null, Number(!replacesNotFound)));
+  }
+  statements.push(buildUpsertSiteSettingsStatement(db, settingsSiteId, patch, true));
+  return { ok: true, statements };
 }
 
 export async function upsertSiteSettings(

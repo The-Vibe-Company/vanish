@@ -206,6 +206,76 @@ vanish sites extend quiet-river-42 --days 90 --json
 vanish sites rm quiet-river-42 --json
 ```
 
+### Static routing
+
+Mini-sites try the exact file first, followed by the first matching rewrite, a
+directory's `index.html`, and an extensionless HTML file such as `incident.html`
+for `/incident`. A request for `/docs` redirects to `/docs/` with status 308 when
+the directory has an index. With SPA fallback enabled, unresolved paths serve
+the configured root file with status 200. Otherwise, Vanish serves the site's
+`404.html` or a minimal HTML error page with status 404. Clients can request a
+JSON error with `Accept: application/json`.
+
+Sites published before static routing keep their exact URLs until they are
+republished or their routing settings are edited.
+
+Put an optional `vanish.json` at the root of the folder you publish:
+
+```json
+{
+  "cleanUrls": true,
+  "spa": false,
+  "rewrites": [
+    { "source": "/tablette/*", "destination": "/index.html" },
+    { "source": "/projects/:name", "destination": "/project.html" }
+  ],
+  "notFound": "errors/404.html"
+}
+```
+
+`vanish.json` and `vercel.json` are excluded from the published site. Rewrite sources support up
+to one trailing `*` and named single-segment parameters such as `:name`.
+Destinations are fixed paths to uploaded files. Use `/` for the configured root.
+Publishing returns HTTP 400 if a rewrite destination or the configured error page is missing.
+
+When there is no `vanish.json`, the CLI imports `rewrites` and `cleanUrls` from
+`vercel.json` and reports the imported settings on stderr. A final catch-all to
+`/index.html` enables SPA fallback when `index.html` is the configured root.
+Use the supported path syntax in `vanish.json` for other regex-style rules.
+The flags `--spa`,
+`--no-clean-urls`, and `--not-found <path>` override the corresponding config
+values. Use `vanish site ./demo --root index.html --dry-run --json` to see the
+effective configuration in the `routing` field.
+
+### Site visits
+
+```bash
+vanish sites visits pr-42
+vanish sites visits <site-id> --days 14 --json
+```
+
+Owners can see approximate counts of successful top-level HTML requests from
+the CLI or `GET /sites/:id/visits?days=30`. The report counts visits by UTC day
+and device class (mobile, tablet, desktop, other). It defaults to 30 days and
+caps the daily counts at 7 days on Free and 400 days on Pro, including today.
+The JSON response includes `daysRequested` and `daysApplied`. The CLI text
+output shows the applied window when the plan caps the request.
+The CLI resolves a site ID before checking for a channel with the same name.
+Days with no visits are omitted from the JSON `byDay` array. The first and last
+timestamps cover the lifetime of the site. The `GET /sites` list includes a
+`visits` summary with a total for the tier's full window and the last visit time.
+Anonymous sites have no visit reporting.
+
+Each qualifying request can count again when someone reloads. Cached opens
+may be missed, and device classes are inferred. Visit counts require the
+browser's `Sec-Fetch-Dest: document` header, which excludes iframe embeds.
+Filters also exclude recognized bots, link previews, mail scanners,
+prefetch and prerender requests, requests without a user agent, raw showcase
+requests, probes marked with `X-Vanish-Probe: 1`, and requests carrying the
+owner's API key. Visit statistics store only aggregate counts and first/last
+timestamps, with no cookies, IP addresses, user agents, or referrers. Cleanup
+removes daily aggregates older than 400 days and all visit data for deleted sites.
+
 ### Site settings API
 
 Sites support an optional `settings` object that survives site replacements (keyed by site ID) and is returned on site JSON responses (`GET /sites/:id`, `GET /sites`, `PATCH /sites/:id`, `GET /sites/channels/:channel`, `GET /sites/:id/files`, `POST /sites`, `POST /sites/:id/publish`, and `POST /sites/:id/replacements/:draftId/publish`):
@@ -224,7 +294,7 @@ Sites support an optional `settings` object that survives site replacements (key
 - `presentation`: `"none"` | `"mobile"` | `"tablet"` | `"desktop"` (default `"none"`)
 - `cleanUrls`: boolean (default `true`)
 - `spaFallback`: boolean (default `false`)
-- `rewrites`: array of `{ "source": "/...", "destination": "/..." }` rules (up to 50, default `[]`)
+- `rewrites`: array of `{ "source": "/...", "destination": "/..." }` rules (up to 100, default `[]`)
 - `notFoundPath`: relative site file path (e.g. `"404.html"`) or `null` (default `null`)
 - `keepUntil`: ISO-8601 date (`YYYY-MM-DD`) or UTC timestamp, or `null` (default `null`)
 

@@ -2,7 +2,9 @@ import type { Context } from 'hono';
 import type { Env, Site, SiteFile } from '../types.js';
 import { isExpired } from './expiry.js';
 import { guessContentType } from './content-type.js';
-import { normalizeSitePath } from './site-path.js';
+import { recordSiteVisit } from './visits.js';
+import { getActiveSiteRouting } from './site-settings.js';
+import { decodeRoutingPath, findSiteFile, resolveSiteRoute } from './site-routing.js';
 import { hasProductEvent, logProductEvent, productEventsEnabled } from './events.js';
 import {
   getSiteAccess,
@@ -22,7 +24,7 @@ export async function serveSite(
   const site = await getPublishedSiteByIdentifier(c.env, identifier);
 
   if (!site) {
-    return c.json({ error: 'Site not found' }, 404);
+    return notFound(c, false, 'Site not found');
   }
 
   if (isExpired(site.expires_at)) {
@@ -36,44 +38,102 @@ export async function serveSite(
     return renderAccessGate({ kind: 'site', id: site.id }, access.mode === 'email' ? 'email' : 'password', browserReturnPath);
   }
 
-  const path = pathname === '/'
-    ? site.root_path
-    : normalizeSitePath(safeDecode(pathname.replace(/^\/+/, '')));
+  const request = decodeRoutingPath(pathname);
+  const json = acceptsJson(c.req.header('Accept'));
+  if (request) {
+    if (!request.trailingSlash || !request.path) {
+      const exact = await findSiteFile(c.env.DB, site.id, request.path || site.root_path);
+      if (exact) {
+        const response = await serveFile(c, site, exact, protectedSite, 200);
+        if (response) return response;
+      }
+    }
 
-  if (!path) {
-    return c.json({ error: 'File not found' }, 404);
+    const settings = await getActiveSiteRouting(c.env.DB, site.id);
+    const route = settings ? await resolveSiteRoute(c.env.DB, site, request, settings) : null;
+    if (route && 'redirect' in route) {
+      const url = new URL(c.req.url);
+      // Keep the current hostname and any local /s prefix.
+      const headers = siteHeaders(protectedSite);
+      headers.set('Location', `/${url.pathname.replace(/^\/+/, '')}/${url.search}`);
+      return new Response(null, { status: 308, headers });
+    }
+    if (route) {
+      const response = await serveFile(c, site, route.file, protectedSite, 200, route.fallback);
+      if (response) return response;
+    }
+
+    if (!json) {
+      const errorFile = await findSiteFile(c.env.DB, site.id, settings?.notFoundPath ?? '404.html');
+      if (errorFile) {
+        const response = await serveFile(c, site, errorFile, protectedSite, 404);
+        if (response) return response;
+      }
+    }
   }
 
-  const file = await c.env.DB.prepare(`
-    SELECT site_id, path, content_type, size_bytes, r2_key, created_at
-    FROM site_files
-    WHERE site_id = ? AND path = ?
-  `).bind(site.id, path).first<SiteFile>();
+  return notFound(c, protectedSite);
+}
 
-  if (!file) {
-    return c.json({ error: 'File not found' }, 404);
-  }
-
+async function serveFile(
+  c: AppContext,
+  site: Site,
+  file: SiteFile,
+  protectedSite: boolean,
+  status: 200 | 404,
+  fallback = false,
+): Promise<Response | null> {
   const object = await c.env.BUCKET.get(file.r2_key);
-  if (!object) {
-    return c.json({ error: 'File not found' }, 404);
+  if (!object) return null;
+
+  const headers = siteHeaders(protectedSite);
+  headers.set('Content-Type', file.content_type || guessContentType(file.path));
+  headers.set('Content-Length', String(file.size_bytes));
+  const filename = file.path.split('/').pop() || 'index';
+  headers.set('Content-Disposition', inlineFilename(filename));
+  if (status === 404) headers.set('Vary', 'Accept');
+  if (status === 404 || fallback) headers.set('Cache-Control', 'no-store');
+  const response = new Response(object.body, { status, headers });
+  if (status === 200) {
+    c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));
+    recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, response, site, c.get('user')?.id);
+  }
+  return response;
+}
+
+function siteHeaders(protectedSite: boolean): Headers {
+  return new Headers({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Robots-Tag': 'noindex, nofollow, noarchive',
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': protectedSite ? 'private, no-store' : 'public, max-age=300',
+    'Access-Control-Allow-Origin': '*',
+    Link: '<mailto:abuse@vanish.sh>; rel="abuse"',
+  });
+}
+
+function acceptsJson(accept: string | undefined): boolean {
+  return accept?.split(',').some(entry => {
+    const [type, ...parameters] = entry.toLowerCase().split(';');
+    const quality = parameters.find(parameter => parameter.trimStart().startsWith('q='));
+    return type.trim() === 'application/json' && (quality === undefined || Number(quality.split('=')[1]) > 0);
+  }) ?? false;
+}
+
+function notFound(c: AppContext, protectedSite: boolean, error = 'File not found'): Response {
+  const headers = siteHeaders(protectedSite);
+  headers.set('Cache-Control', 'no-store');
+  headers.set('Vary', 'Accept');
+  if (acceptsJson(c.req.header('Accept'))) {
+    headers.set('Content-Type', 'application/json; charset=utf-8');
+    return new Response(JSON.stringify({ error }), { status: 404, headers });
   }
 
-  const headers = new Headers();
-  const contentType = file.content_type || guessContentType(file.path);
-  headers.set('Content-Type', contentType);
-  headers.set('Content-Length', String(file.size_bytes));
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
-  headers.set('Referrer-Policy', 'no-referrer');
-  headers.set('Cache-Control', protectedSite ? 'private, no-store' : 'public, max-age=300');
-  headers.set('Content-Disposition', `inline; filename="${escapeHeaderFilename(file.path.split('/').pop() || 'index')}"`);
-  headers.set('Access-Control-Allow-Origin', '*');
-  headers.set('Link', '<mailto:abuse@vanish.sh>; rel="abuse"');
-
-  c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));
-
-  return new Response(object.body, { headers });
+  headers.set('Content-Type', 'text/html; charset=utf-8');
+  return new Response(
+    '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="robots" content="noindex"><title>Page not found</title><h1>Page not found</h1></html>',
+    { status: 404, headers },
+  );
 }
 
 export async function deleteSiteObjectsAndMarkDeleted(env: Env, id: string): Promise<void> {
@@ -148,14 +208,12 @@ async function logSiteFirstServed(env: Env, site: Site): Promise<void> {
   });
 }
 
-function safeDecode(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
+function inlineFilename(filename: string): string {
+  if (/[^\x20-\x7e]/.test(filename)) {
+    const encoded = encodeURIComponent(filename).replace(/['()*]/g, character =>
+      `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+    return `inline; filename*=UTF-8''${encoded}`;
   }
-}
-
-function escapeHeaderFilename(filename: string): string {
-  return filename.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `inline; filename="${filename.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
