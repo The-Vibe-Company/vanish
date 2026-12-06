@@ -166,6 +166,7 @@ How it is served (same URL, same host, so access cookies and custom domains just
 - A browser window too small for the frame (short side up to 500 px, touch screens up to 1100 px for `tablet`/`desktop`, or at most 820 px wide for `tablet`) shows the page full-bleed with no frame and no controls.
 - The address bar follows in-frame navigation, including hash routes such as `#e=ecran`, so a copied deep link reopens on the same screen.
 - Visitors can switch between mobile, tablet, desktop and full screen, and open a QR code that points to the raw URL ("Open on my phone" / "Ouvrir sur mon téléphone", picked from `Accept-Language`). The QR code is rendered on the server as inline SVG; the showcase loads no external resources and shows no Vanish branding.
+- Site visits count the showcase page as the visit; the framed page load is not counted again. SPA fallback routes are framed too; custom 404 pages never are.
 - The showcase sends the same `noindex` and `no-referrer` headers as the site, `Cache-Control: private, no-store`, and never `X-Frame-Options`. HTML pages of presented sites add `Vary: Sec-Fetch-Dest`.
 
 ### Custom domains
