@@ -109,6 +109,8 @@ describe('site visit reporting', () => {
       ['/s/demo/', { headers: { 'User-Agent': DESKTOP, 'Sec-Fetch-Dest': 'iframe' } }, 200],
       ['/s/demo/', { headers: { 'User-Agent': DESKTOP, 'Sec-Fetch-Mode': 'cors' } }, 200],
       ['/s/demo/?vanish-raw=1', { headers: navigation() }, 200],
+      ['/s/demo/', { headers: { 'User-Agent': DESKTOP, Accept: 'application/json' } }, 200],
+      ['/s/demo/', { headers: { 'User-Agent': DESKTOP } }, 200],
     ];
     for (const [path, init, status] of excluded) {
       expect((await request(path, init)).status).toBe(status);
@@ -138,7 +140,7 @@ describe('site visit reporting', () => {
     hinted.set('Sec-CH-UA-Mobile', '?1');
     await request('/s/demo/', { headers: hinted });
     await request('/s/demo/', { headers: navigation(TABLET) });
-    await request('/s/demo/', { headers: navigation('Generic browser') });
+    await request('/s/demo/', { headers: { 'User-Agent': 'Generic browser', Accept: 'text/html, */*;q=0.8' } });
     await request('/s/anonymous-demo/', { headers: navigation() });
     expect(await (await report()).json()).toMatchObject({
       total: 3,

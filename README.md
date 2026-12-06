@@ -217,6 +217,7 @@ Owners can see approximate counts of successful top-level HTML requests from
 the CLI or `GET /sites/:id/visits?days=30`. The report counts visits by UTC day
 and device class (mobile, tablet, desktop, other). It defaults to 30 days and
 caps the daily counts at 7 days on Free and 400 days on Pro, including today.
+The CLI resolves a site ID before checking for a channel with the same name.
 Days with no visits are omitted from the JSON `byDay` array. The first and last
 timestamps cover the lifetime of the site. The `GET /sites` list includes a
 `visits` summary with a total for the tier's full window and the last visit time.

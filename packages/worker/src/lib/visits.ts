@@ -44,6 +44,7 @@ export function recordSiteVisit(
     (contentType !== 'text/html' && contentType !== 'application/xhtml+xml') ||
     (destination !== null && destination !== 'document') ||
     (mode !== null && mode !== 'navigate') ||
+    (destination === null && mode === null && !acceptsHtml(headers.get('Accept'))) ||
     headers.get('X-Vanish-Probe') === '1' ||
     BOT_USER_AGENT.test(userAgent) ||
     new URL(request.url).searchParams.getAll('vanish-raw').includes('1')
@@ -56,6 +57,13 @@ export function recordSiteVisit(
   ctx.waitUntil(writeSiteVisit(db, site.id, visitedAt, device).catch(() => {
     console.warn('Site visit write failed');
   }));
+}
+
+function acceptsHtml(accept: string | null): boolean {
+  return accept?.split(',').some(value => {
+    const mediaType = value.split(';')[0].trim().toLowerCase();
+    return mediaType === 'text/html' || mediaType === 'application/xhtml+xml';
+  }) ?? false;
 }
 
 async function writeSiteVisit(db: D1Database, siteId: string, visitedAt: string, device: Device): Promise<void> {
