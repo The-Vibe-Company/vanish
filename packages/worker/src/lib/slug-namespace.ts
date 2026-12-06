@@ -4,6 +4,92 @@ import { RESERVED_SITE_SLUGS } from './site-path.js';
 
 export const COLLECTION_SLUG_TOMBSTONE_DAYS = 30;
 const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const SLUG_CLAIM_CONFLICT = 'vanish_slug_claim_conflict';
+
+/**
+ * Recognizes the intentional batch-abort error raised by
+ * `buildAssertSlugAvailableForSiteStatement` / `buildAssertSlugAvailableForCollectionStatement`.
+ */
+export function isSlugClaimConflictError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes(SLUG_CLAIM_CONFLICT);
+}
+
+/**
+ * First-statement transaction guard for `DB.batch` site writes (`POST /sites`,
+ * `PATCH /sites/:id`, and replacement publish). Aborts the ENTIRE batch via a
+ * recognizable SQLite error before any site/file/version/settings write runs
+ * if a competing collection (or 30-day different-org tombstone) owns the slug/id.
+ */
+export function buildAssertSlugAvailableForSiteStatement(
+  db: D1Database,
+  input: { id?: string | null; slug?: string | null; actorOrgId?: string | null },
+): D1PreparedStatement {
+  const id = input.id ?? null;
+  const slug = input.slug ?? null;
+  const actorOrgId = input.actorOrgId ?? null;
+  return db.prepare(`
+    SELECT CASE WHEN EXISTS (
+      SELECT 1 FROM collections
+      WHERE (deleted_at IS NULL AND (
+        (? IS NOT NULL AND (id = ? OR slug = ?))
+        OR (? IS NOT NULL AND (id = ? OR slug = ?))
+      ))
+      OR (
+        ? IS NOT NULL
+        AND slug = ?
+        AND deleted_at IS NOT NULL
+        AND datetime(deleted_at) > datetime('now', '-30 days')
+        AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
+      )
+    ) THEN json_extract('{}', '${SLUG_CLAIM_CONFLICT}') END
+  `).bind(id, id, id, slug, slug, slug, slug, slug, actorOrgId, actorOrgId);
+}
+
+/**
+ * First-statement transaction guard for `DB.batch` collection writes
+ * (`POST /collections`, `PATCH /collections/:id`). Aborts the ENTIRE batch before
+ * any row is written if a site, reservation, active collection, or 30-day
+ * different-org tombstone owns the slug/id.
+ */
+export function buildAssertSlugAvailableForCollectionStatement(
+  db: D1Database,
+  input: { id?: string | null; slug: string; excludeCollectionId?: string | null; actorOrgId?: string | null },
+): D1PreparedStatement {
+  const id = input.id ?? null;
+  const slug = input.slug;
+  const excludeId = input.excludeCollectionId ?? null;
+  const actorOrgId = input.actorOrgId ?? null;
+  return db.prepare(`
+    SELECT CASE WHEN EXISTS (
+      SELECT 1 FROM sites
+      WHERE deleted_at IS NULL
+        AND ((? IS NOT NULL AND (id = ? OR slug = ?)) OR id = ? OR slug = ?)
+    )
+    OR EXISTS (
+      SELECT 1 FROM domain_reservations
+      WHERE (? IS NOT NULL AND slug = ?) OR slug = ?
+    )
+    OR EXISTS (
+      SELECT 1 FROM collections
+      WHERE (? IS NULL OR id != ?)
+        AND (
+          (deleted_at IS NULL AND ((? IS NOT NULL AND (id = ? OR slug = ?)) OR id = ? OR slug = ?))
+          OR (
+            slug = ?
+            AND deleted_at IS NOT NULL
+            AND datetime(deleted_at) > datetime('now', '-30 days')
+            AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
+          )
+        )
+    ) THEN json_extract('{}', '${SLUG_CLAIM_CONFLICT}') END
+  `).bind(
+    id, id, id, slug, slug,
+    id, id, slug,
+    excludeId, excludeId,
+    id, id, id, slug, slug,
+    slug, actorOrgId, actorOrgId,
+  );
+}
 
 export type SlugConflictReason =
   | 'invalid'

@@ -5,12 +5,12 @@ import { isPaidTier } from '../types.js';
 import { structuredError } from '../lib/api-response.js';
 import { PERSONAL_ORG_PREFIX, requestOrgId } from '../lib/orgs.js';
 import { getSiteIdentifierFromHost, supportsPathSiteUrls } from '../lib/site-url.js';
-import { checkSlugAvailability } from '../lib/slug-namespace.js';
+import { checkSlugAvailability, isSlugClaimConflictError } from '../lib/slug-namespace.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
 import {
   MAX_COLLECTION_SITES,
   buildGuardedCollectionInsertStatements,
-  buildGuardedCollectionUpdateStatement,
+  buildGuardedCollectionUpdateStatements,
   canOrgAccessResource,
   countActiveCollectionsForOrg,
   extractIdentifierFromInput,
@@ -168,13 +168,9 @@ collections.post('/collections', rateLimitMiddleware, async (c) => {
   });
 
   try {
-    const batchResults = await c.env.DB.batch(statements);
-    const insertedRows = batchResults[0]?.meta?.changes ?? 0;
-    if (insertedRows !== 1) {
-      return c.json(structuredError('slug_already_taken', `Slug "${slug}" is already taken`, 409), 409);
-    }
+    await c.env.DB.batch(statements);
   } catch (error) {
-    if (isUniqueSlugConstraintError(error)) {
+    if (isSlugClaimConflictError(error) || isUniqueSlugConstraintError(error)) {
       return c.json(structuredError('slug_already_taken', `Slug "${slug}" is already taken`, 409), 409);
     }
     throw error;
@@ -425,7 +421,7 @@ collections.patch('/collections/:id', async (c) => {
   const statements: D1PreparedStatement[] = [];
 
   if (slugChanged && nextSlug) {
-    statements.push(buildGuardedCollectionUpdateStatement(c.env.DB, {
+    statements.push(...buildGuardedCollectionUpdateStatements(c.env.DB, {
       id: collection.id,
       orgId: org.id,
       title: nextTitle,
@@ -442,46 +438,24 @@ collections.patch('/collections/:id', async (c) => {
   }
 
   if (membersDirty) {
-    if (slugChanged && nextSlug) {
+    statements.push(
+      c.env.DB.prepare('DELETE FROM collection_sites WHERE collection_id = ?').bind(collection.id),
+    );
+    members.forEach((member, position) => {
       statements.push(
         c.env.DB.prepare(`
-          DELETE FROM collection_sites
-          WHERE collection_id = ?
-            AND EXISTS (SELECT 1 FROM collections WHERE id = ? AND slug = ? AND deleted_at IS NULL)
-        `).bind(collection.id, collection.id, nextSlug),
+          INSERT INTO collection_sites (collection_id, site_id, position, label)
+          VALUES (?, ?, ?, ?)
+        `).bind(collection.id, member.siteId, position, member.label),
       );
-      members.forEach((member, position) => {
-        statements.push(
-          c.env.DB.prepare(`
-            INSERT INTO collection_sites (collection_id, site_id, position, label)
-            SELECT ?, ?, ?, ?
-            WHERE EXISTS (SELECT 1 FROM collections WHERE id = ? AND slug = ? AND deleted_at IS NULL)
-          `).bind(collection.id, member.siteId, position, member.label, collection.id, nextSlug),
-        );
-      });
-    } else {
-      statements.push(
-        c.env.DB.prepare('DELETE FROM collection_sites WHERE collection_id = ?').bind(collection.id),
-      );
-      members.forEach((member, position) => {
-        statements.push(
-          c.env.DB.prepare(`
-            INSERT INTO collection_sites (collection_id, site_id, position, label)
-            VALUES (?, ?, ?, ?)
-          `).bind(collection.id, member.siteId, position, member.label),
-        );
-      });
-    }
+    });
   }
 
   if (statements.length > 0) {
     try {
-      const batchResults = await c.env.DB.batch(statements);
-      if (slugChanged && (batchResults[0]?.meta?.changes ?? 0) !== 1) {
-        return c.json(structuredError('slug_already_taken', `Slug "${nextSlug}" is already taken`, 409), 409);
-      }
+      await c.env.DB.batch(statements);
     } catch (error) {
-      if (isUniqueSlugConstraintError(error)) {
+      if (isSlugClaimConflictError(error) || isUniqueSlugConstraintError(error)) {
         return c.json(structuredError('slug_already_taken', `Slug "${nextSlug}" is already taken`, 409), 409);
       }
       throw error;

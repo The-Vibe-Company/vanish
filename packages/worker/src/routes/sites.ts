@@ -18,7 +18,12 @@ import {
 } from '../lib/site-access.js';
 import { deleteSiteObjectsAndMarkDeleted, serveSiteIfFound } from '../lib/site-serve.js';
 import { decodeSiteUrlPath, findSiteFile, normalizeSiteRootPath } from '../lib/site-routing.js';
-import { checkSlugAvailability, validateSlugLabel } from '../lib/slug-namespace.js';
+import {
+  buildAssertSlugAvailableForSiteStatement,
+  checkSlugAvailability,
+  isSlugClaimConflictError,
+  validateSlugLabel,
+} from '../lib/slug-namespace.js';
 import {
   buildUpsertSiteSettingsStatement,
   defaultSiteSettings,
@@ -297,34 +302,11 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
   try {
     const actorUserId = user?.id ?? null;
     const statements: D1PreparedStatement[] = [
+      buildAssertSlugAvailableForSiteStatement(c.env.DB, { id, slug, actorOrgId: orgId }),
       c.env.DB.prepare(`
         INSERT INTO sites (id, user_id, org_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count, expires_at)
-        SELECT ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?
-        WHERE NOT EXISTS (
-          SELECT 1 FROM collections
-          WHERE (deleted_at IS NULL AND (id = ? OR slug = ? OR (? IS NOT NULL AND (id = ? OR slug = ?))))
-             OR (? IS NOT NULL AND slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?))
-        )
-      `).bind(
-        id,
-        actorUserId,
-        orgId,
-        name,
-        rootPath,
-        slug,
-        uploadToken,
-        plannedFileCount,
-        expiresAt,
-        id,
-        id,
-        slug,
-        slug,
-        slug,
-        slug,
-        slug,
-        orgId,
-        orgId,
-      ),
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+      `).bind(id, actorUserId, orgId, name, rootPath, slug, uploadToken, plannedFileCount, expiresAt),
     ];
 
     if (settingsPatch && hasSettingsPatch(settingsPatch)) {
@@ -334,9 +316,8 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     if (user && channel) {
       statements.push(c.env.DB.prepare(`
         INSERT OR REPLACE INTO site_channels (user_id, org_id, channel, site_id, updated_at)
-        SELECT ?, ?, ?, ?, datetime('now')
-        WHERE EXISTS (SELECT 1 FROM sites WHERE id = ? AND deleted_at IS NULL)
-      `).bind(user.id, orgId, channel, id, id));
+        VALUES (?, ?, ?, ?, datetime('now'))
+      `).bind(user.id, orgId, channel, id));
     }
 
     if (idempotencyKey) {
@@ -349,25 +330,18 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
           AND owner = ?
           AND idempotency_key = ?
           AND status = 409
-          AND EXISTS (SELECT 1 FROM sites WHERE id = ? AND deleted_at IS NULL)
-      `).bind(201, JSON.stringify(result), 'site-create', idempotencyOwner, idempotencyKey, id));
+      `).bind(201, JSON.stringify(result), 'site-create', idempotencyOwner, idempotencyKey));
     }
 
-    const batchResults = await c.env.DB.batch(statements);
-    const insertedMeta = (batchResults?.[0] as { meta?: { changes?: number } } | undefined)?.meta;
-    if (insertedMeta && insertedMeta.changes !== 1) {
-      if (idempotencyKey) {
-        await clearIdempotencyReservation(c.env, 'site-create', idempotencyOwner, idempotencyKey).catch(clearErr => {
-          console.error('Failed to clear site create idempotency reservation:', clearErr);
-        });
-      }
-      return c.json(structuredError('slug_already_taken', `Slug "${slug}" is already taken`, 409), 409);
-    }
+    await c.env.DB.batch(statements);
   } catch (err) {
     if (idempotencyKey) {
       await clearIdempotencyReservation(c.env, 'site-create', idempotencyOwner, idempotencyKey).catch(clearErr => {
         console.error('Failed to clear site create idempotency reservation:', clearErr);
       });
+    }
+    if (isSlugClaimConflictError(err)) {
+      return c.json(structuredError('slug_already_taken', `Slug "${slug}" is already taken`, 409), 409);
     }
     if (isNamespaceClaimConflict(err)) {
       return c.json({
@@ -430,38 +404,27 @@ sites.patch('/sites/:id', async (c) => {
 
   try {
     const actorOrgId = requestOrgId(c);
-    const updatedConfig = await c.env.DB.prepare(`
+    const patchStatements: D1PreparedStatement[] = [];
+    if (patch.slug) {
+      patchStatements.push(buildAssertSlugAvailableForSiteStatement(c.env.DB, {
+        slug: patch.slug,
+        actorOrgId,
+      }));
+    }
+    patchStatements.push(c.env.DB.prepare(`
       UPDATE sites
       SET root_path = ?, slug = ?, expires_at = ?
       WHERE id = ? AND deleted_at IS NULL
-        AND (
-          ? IS NULL
-          OR NOT EXISTS (
-            SELECT 1 FROM collections
-            WHERE (deleted_at IS NULL AND (id = ? OR slug = ?))
-               OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?))
-          )
-        )
-    `).bind(
-      patch.rootPath,
-      patch.slug,
-      patch.expiresAt,
-      site.id,
-      patch.slug,
-      patch.slug,
-      patch.slug,
-      patch.slug,
-      actorOrgId,
-      actorOrgId,
-    ).run();
+    `).bind(patch.rootPath, patch.slug, patch.expiresAt, site.id));
+    const results = await c.env.DB.batch(patchStatements);
+    const updatedConfig = results[results.length - 1];
     if (updatedConfig?.meta && updatedConfig.meta.changes !== 1) {
-      const stillExists = await getSite(c.env, site.id);
-      if (stillExists && patch.slug) {
-        return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is already taken`, 409), 409);
-      }
       return c.json({ error: 'Site not found', code: 'site_not_found' }, 404);
     }
   } catch (error) {
+    if (isSlugClaimConflictError(error)) {
+      return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is already taken`, 409), 409);
+    }
     if (isNamespaceClaimConflict(error)) {
       return c.json({
         error: `Slug "${patch.slug}" is reserved as a Vanish namespace`,
@@ -1043,7 +1006,16 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       })
     : null;
 
-  const replacementStatements: D1PreparedStatement[] = [...routing.statements];
+  const replacementStatements: D1PreparedStatement[] = [];
+  if (patch.slug) {
+    // First-statement transaction guard: aborts the ENTIRE batch before any
+    // routing/file/version/draft/access change commits if a collection claimed patch.slug.
+    replacementStatements.push(buildAssertSlugAvailableForSiteStatement(c.env.DB, {
+      slug: patch.slug,
+      actorOrgId: requestOrgId(c),
+    }));
+  }
+  replacementStatements.push(...routing.statements);
   if (versionsKept === 0) {
     replacementStatements.push(
       c.env.DB.prepare(`
@@ -1067,14 +1039,6 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       SET name = ?, root_path = ?, slug = ?, size_bytes = ?, file_count = ?, expected_file_count = ?,
           expires_at = ?, upload_token = NULL
       WHERE id = ?
-        AND (
-          ? IS NULL
-          OR NOT EXISTS (
-            SELECT 1 FROM collections
-            WHERE (deleted_at IS NULL AND (id = ? OR slug = ?))
-               OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?))
-          )
-        )
     `).bind(
       stripReplacementName(freshDraft.name),
       freshDraft.root_path,
@@ -1084,12 +1048,6 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       freshDraft.expected_file_count,
       patch.expiresAt,
       target.id,
-      patch.slug,
-      patch.slug,
-      patch.slug,
-      patch.slug,
-      requestOrgId(c),
-      requestOrgId(c),
     ),
     c.env.DB.prepare(`
       DELETE FROM site_files
@@ -1113,6 +1071,9 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
   try {
     await c.env.DB.batch(replacementStatements);
   } catch (error) {
+    if (isSlugClaimConflictError(error)) {
+      return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is already taken`, 409), 409);
+    }
     if (isSiteRewriteConflict(error)) {
       return c.json(structuredError('site_rewrites_changed', 'Site routing changed during publish. Retry publish.', 409, { retryable: true }), 409);
     }

@@ -4,7 +4,11 @@ import { isExpired } from './expiry.js';
 import { PERSONAL_ORG_PREFIX, orgOwnsResource } from './orgs.js';
 import { getSiteSettingsMap, defaultSiteSettings } from './site-settings.js';
 import { buildSiteUrl } from './site-url.js';
-import { checkSlugAvailability, validateSlugLabel } from './slug-namespace.js';
+import {
+  buildAssertSlugAvailableForCollectionStatement,
+  checkSlugAvailability,
+  validateSlugLabel,
+} from './slug-namespace.js';
 
 const COLLECTION_ID = customAlphabet('0123456789abcdefghijklmnopqrstuvwxyz', 12);
 const SLUG_SUFFIX = customAlphabet('0123456789abcdefghijklmnopqrstuvwxyz', 2);
@@ -347,57 +351,30 @@ export function buildGuardedCollectionInsertStatements(
   },
 ): D1PreparedStatement[] {
   const statements: D1PreparedStatement[] = [
+    buildAssertSlugAvailableForCollectionStatement(db, {
+      id: input.id,
+      slug: input.slug,
+      actorOrgId: input.orgId,
+    }),
     db.prepare(`
       INSERT INTO collections (id, user_id, org_id, slug, title)
-      SELECT ?, ?, ?, ?, ?
-      WHERE NOT EXISTS (
-        SELECT 1 FROM sites
-        WHERE deleted_at IS NULL AND (id = ? OR slug = ? OR id = ? OR slug = ?)
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM domain_reservations
-        WHERE slug = ? OR slug = ?
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM collections
-        WHERE (deleted_at IS NULL AND (id = ? OR slug = ? OR id = ? OR slug = ?))
-           OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
-      )
-    `).bind(
-      input.id,
-      input.userId,
-      input.orgId,
-      input.slug,
-      input.title,
-      input.id,
-      input.id,
-      input.slug,
-      input.slug,
-      input.id,
-      input.slug,
-      input.id,
-      input.id,
-      input.slug,
-      input.slug,
-      input.slug,
-      input.orgId,
-    ),
+      VALUES (?, ?, ?, ?, ?)
+    `).bind(input.id, input.userId, input.orgId, input.slug, input.title),
   ];
 
   input.members.forEach((member, position) => {
     statements.push(
       db.prepare(`
         INSERT INTO collection_sites (collection_id, site_id, position, label)
-        SELECT ?, ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM collections WHERE id = ? AND deleted_at IS NULL)
-      `).bind(input.id, member.siteId, position, member.label, input.id),
+        VALUES (?, ?, ?, ?)
+      `).bind(input.id, member.siteId, position, member.label),
     );
   });
 
   return statements;
 }
 
-export function buildGuardedCollectionUpdateStatement(
+export function buildGuardedCollectionUpdateStatements(
   db: D1Database,
   input: {
     id: string;
@@ -405,41 +382,19 @@ export function buildGuardedCollectionUpdateStatement(
     title: string;
     slug: string;
   },
-): D1PreparedStatement {
-  return db.prepare(`
-    UPDATE collections
-    SET title = ?, slug = ?
-    WHERE id = ?
-      AND deleted_at IS NULL
-      AND NOT EXISTS (
-        SELECT 1 FROM sites
-        WHERE deleted_at IS NULL AND (id = ? OR slug = ?)
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM domain_reservations
-        WHERE slug = ?
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM collections
-        WHERE id != ?
-          AND (
-            (deleted_at IS NULL AND (id = ? OR slug = ?))
-            OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
-          )
-      )
-  `).bind(
-    input.title,
-    input.slug,
-    input.id,
-    input.slug,
-    input.slug,
-    input.slug,
-    input.id,
-    input.slug,
-    input.slug,
-    input.slug,
-    input.orgId,
-  );
+): D1PreparedStatement[] {
+  return [
+    buildAssertSlugAvailableForCollectionStatement(db, {
+      slug: input.slug,
+      excludeCollectionId: input.id,
+      actorOrgId: input.orgId,
+    }),
+    db.prepare(`
+      UPDATE collections
+      SET title = ?, slug = ?
+      WHERE id = ? AND deleted_at IS NULL
+    `).bind(input.title, input.slug, input.id),
+  ];
 }
 
 export async function hydrateCollection(

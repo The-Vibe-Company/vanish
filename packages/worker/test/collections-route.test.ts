@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/middleware/auth.js';
 import { handleCleanup } from '../src/cron/cleanup.js';
@@ -7,6 +7,7 @@ import {
   buildGuardedCollectionInsertStatements,
   maxCollectionsForTier,
 } from '../src/lib/collections.js';
+import { isSlugClaimConflictError } from '../src/lib/slug-namespace.js';
 import type { Env, Tier } from '../src/types.js';
 import { createSqliteD1 } from './helpers/sqlite-d1.js';
 
@@ -736,7 +737,7 @@ describe('collections routes and host gallery', () => {
 
     const liveSite = await publishSite({ apiKey: proKey, slug: 'race-slug', name: 'Winner Site', html: '<h1>SITE WINS</h1>' });
 
-    // Simulate concurrent race after preflight: guarded batch inserts 0 collection rows and 0 orphan member rows
+    // Simulate concurrent race after preflight: guarded batch aborts the whole transaction with zero rows written
     const guarded = buildGuardedCollectionInsertStatements(env.DB, {
       id: 'colrace12345',
       userId: 'user-race',
@@ -745,8 +746,15 @@ describe('collections routes and host gallery', () => {
       title: 'Lost Race',
       members: [{ siteId: liveSite.id, label: 'Should Not Insert' }],
     });
-    const results = await env.DB.batch(guarded);
-    expect(results[0]?.meta?.changes).toBe(0);
+    let batchErr: unknown = null;
+    try {
+      await env.DB.batch(guarded);
+    } catch (err) {
+      batchErr = err;
+    }
+    expect(isSlugClaimConflictError(batchErr)).toBe(true);
+    const colCount = sqlite.prepare(`SELECT COUNT(*) AS count FROM collections WHERE id = ?`).get('colrace12345') as { count: number };
+    expect(colCount.count).toBe(0);
     const orphanMembers = sqlite.prepare(`SELECT COUNT(*) AS count FROM collection_sites WHERE collection_id = ?`).get('colrace12345') as { count: number };
     expect(orphanMembers.count).toBe(0);
 
@@ -1163,5 +1171,220 @@ describe('collections routes and host gallery', () => {
       code: 'collection_limit_exceeded',
       limits: { maxCollections: 3, currentCollections: 3 },
     });
+  });
+
+  it('rolls back entire replacement publish batch (files, draft, versions, metadata) on mid-flight collection slug race', async () => {
+    const proKey = 'vnsh_pro_rep_99999999999999999999999999999999999';
+    await seedUser('user-rep', 'pro', proKey);
+
+    const site = await publishSite({ apiKey: proKey, name: 'V1 Name', slug: 'orig-slug', html: '<h1>V1</h1>' });
+    const versionsBefore = (sqlite.prepare(`SELECT COUNT(*) AS count FROM site_versions WHERE site_id = ?`).get(site.id) as { count: number }).count;
+
+    // Create replacement draft and upload V2
+    const v2Html = '<h1>V2 UPDATED</h1>';
+    const repCreate = await fetchWorker(`/sites/${site.id}/replacements`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'V2 Name',
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: new TextEncoder().encode(v2Html).byteLength,
+      }),
+    });
+    expect(repCreate.status).toBe(201);
+    const draft = await repCreate.json() as { id: string; token: string };
+
+    const putV2 = await fetchWorker(`/sites/${draft.id}/files?path=index.html`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${proKey}`,
+        'Content-Type': 'text/html',
+        'Content-Length': String(new TextEncoder().encode(v2Html).byteLength),
+      },
+      body: v2Html,
+    });
+    expect(putV2.status).toBe(200);
+
+    // Inject competing collection claim between preflight check and DB.batch
+    let injected = false;
+    const racingEnv: Env = {
+      ...env,
+      DB: {
+        ...env.DB,
+        prepare: env.DB.prepare.bind(env.DB),
+        async batch(statements: D1PreparedStatement[]) {
+          if (!injected) {
+            injected = true;
+            sqlite.prepare(`INSERT INTO collections (id, user_id, org_id, slug, title) VALUES (?, ?, ?, ?, ?)`)
+              .run('colmidflight1', 'user-rep', 'porg_user-rep', 'claimed-mid-flight', 'Mid-flight Winner');
+          }
+          return env.DB.batch(statements);
+        },
+      } as unknown as D1Database,
+    };
+
+    const repPublish = await fetchWorker(`/sites/${site.id}/replacements/${draft.id}/publish`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${proKey}`,
+        'X-Site-Token': draft.token,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ slug: 'claimed-mid-flight' }),
+    }, racingEnv);
+    expect(repPublish.status).toBe(409);
+    expect(await repPublish.json()).toMatchObject({ code: 'slug_already_taken' });
+
+    // Nothing changed: site still serves V1 with original metadata, draft is still live for retry, no new version row
+    const liveHtml = await fetchWorker('https://orig-slug.vanish.sh/', {
+      headers: { Host: 'orig-slug.vanish.sh' },
+    });
+    expect(liveHtml.status).toBe(200);
+    expect(await liveHtml.text()).toBe('<h1>V1</h1>');
+
+    const siteRow = sqlite.prepare(`SELECT name, slug, deleted_at FROM sites WHERE id = ?`).get(site.id) as {
+      name: string;
+      slug: string;
+      deleted_at: string | null;
+    };
+    expect(siteRow).toEqual({ name: 'V1 Name', slug: 'orig-slug', deleted_at: null });
+
+    const draftRow = sqlite.prepare(`SELECT deleted_at FROM sites WHERE id = ?`).get(draft.id) as { deleted_at: string | null };
+    expect(draftRow.deleted_at).toBeNull();
+    const draftFiles = (sqlite.prepare(`SELECT COUNT(*) AS count FROM site_files WHERE site_id = ?`).get(draft.id) as { count: number }).count;
+    expect(draftFiles).toBe(1);
+
+    const versionsAfter = (sqlite.prepare(`SELECT COUNT(*) AS count FROM site_versions WHERE site_id = ?`).get(site.id) as { count: number }).count;
+    expect(versionsAfter).toBe(versionsBefore);
+  });
+
+  it('returns 409 (not 500 FK error) when POST /sites with settings loses a mid-flight slug race under PRAGMA foreign_keys=ON', async () => {
+    const proKey = 'vnsh_pro_fk_000000000000000000000000000000000000';
+    await seedUser('user-fk', 'pro', proKey);
+
+    const fkRow = sqlite.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number };
+    expect(fkRow.foreign_keys).toBe(1);
+
+    let injected = false;
+    const racingEnv: Env = {
+      ...env,
+      DB: {
+        ...env.DB,
+        prepare: env.DB.prepare.bind(env.DB),
+        async batch(statements: D1PreparedStatement[]) {
+          if (!injected) {
+            injected = true;
+            sqlite.prepare(`INSERT INTO collections (id, user_id, org_id, slug, title) VALUES (?, ?, ?, ?, ?)`)
+              .run('colfkrace123', 'user-fk', 'porg_user-fk', 'fk-race-slug', 'FK Race');
+          }
+          return env.DB.batch(statements);
+        },
+      } as unknown as D1Database,
+    };
+
+    const res = await fetchWorker('/sites', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'With Settings',
+        rootPath: 'index.html',
+        fileCount: 1,
+        totalBytes: 24,
+        slug: 'fk-race-slug',
+        settings: { presentation: 'mobile' },
+      }),
+    }, racingEnv);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: 'slug_already_taken' });
+
+    const insertedSites = (sqlite.prepare(`SELECT COUNT(*) AS count FROM sites WHERE slug = 'fk-race-slug'`).get() as { count: number }).count;
+    expect(insertedSites).toBe(0);
+    const insertedSettings = (sqlite.prepare(`SELECT COUNT(*) AS count FROM site_settings`).get() as { count: number }).count;
+    expect(insertedSettings).toBe(0);
+  });
+
+  it('catches and logs unexpected collection cleanup errors so remaining cleanup jobs still run', async () => {
+    sqlite.prepare(`INSERT INTO auth_sessions (session_id, expires_at) VALUES ('expired-sess', '2020-01-01T00:00:00.000Z')`).run();
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const faultyEnv: Env = {
+        ...env,
+        DB: {
+          ...env.DB,
+          batch: env.DB.batch.bind(env.DB),
+          prepare(sql: string) {
+            if (/UPDATE collections/i.test(sql)) {
+              return {
+                bind() { return this; },
+                async run() { throw new Error('simulated transient collections db failure'); },
+              } as unknown as D1PreparedStatement;
+            }
+            return env.DB.prepare(sql);
+          },
+        } as unknown as D1Database,
+      };
+
+      await expect(handleCleanup(faultyEnv)).resolves.toBeUndefined();
+      expect(errorSpy).toHaveBeenCalledWith('Failed to clean up expired collections:', expect.any(Error));
+
+      // Remaining cleanup jobs after the collections block still ran
+      const remaining = (sqlite.prepare(`SELECT COUNT(*) AS count FROM auth_sessions WHERE session_id = 'expired-sess'`).get() as { count: number }).count;
+      expect(remaining).toBe(0);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('blocks extended reserved slugs for new site/collection/reservation claims while continuing to serve already-published sites', async () => {
+    const proKey = 'vnsh_pro_res_12345678901234567890123456789012345';
+    await seedUser('user-res', 'pro', proKey);
+
+    const newReserved = [
+      'app', 'admin', 'tvc', 'mail', 'status', 'docs', 'help', 'login',
+      'auth', 'billing', 'cdn', 'assets', 'support', 'blog', 'demo',
+      'staging', 'dev', 'test', 'vanish', 'f', 's',
+    ];
+
+    for (const word of newReserved) {
+      const col = await fetchWorker('/collections', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Reserved', slug: word }),
+      });
+      expect(col.status).toBe(400);
+
+      const site = await fetchWorker('/sites', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'R', rootPath: 'index.html', fileCount: 1, totalBytes: 10, slug: word }),
+      });
+      expect(site.status).toBe(400);
+
+      const res = await fetchWorker('/domains/reservation', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slug: word }),
+      });
+      expect(res.status).toBe(400);
+    }
+
+    // Pre-existing published site with a now-reserved slug (e.g. 'demo') still serves normally
+    sqlite.prepare(`
+      INSERT INTO sites (id, user_id, org_id, name, root_path, slug, size_bytes, file_count, expected_file_count, published_at)
+      VALUES ('legacy000001', 'user-res', 'porg_user-res', 'Legacy Demo', 'index.html', 'demo', 18, 1, 1, datetime('now'))
+    `).run();
+    await bucket.put('sites/legacy000001/index.html', '<h1>Legacy OK</h1>');
+    sqlite.prepare(`
+      INSERT INTO site_files (site_id, path, content_type, size_bytes, r2_key)
+      VALUES ('legacy000001', 'index.html', 'text/html', 18, 'sites/legacy000001/index.html')
+    `).run();
+
+    const served = await fetchWorker('https://demo.vanish.sh/', {
+      headers: { Host: 'demo.vanish.sh' },
+    });
+    expect(served.status).toBe(200);
+    expect(await served.text()).toBe('<h1>Legacy OK</h1>');
   });
 });

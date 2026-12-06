@@ -228,7 +228,7 @@ export async function handleCleanup(env: Env): Promise<void> {
     totalCollectionsPurged = purgedCollections.meta?.changes || 0;
   } catch (err) {
     if (!isMissingTableError(err, 'collections') && !isMissingTableError(err, 'collection_sites')) {
-      throw err;
+      console.error('Failed to clean up expired collections:', err);
     }
   }
 
