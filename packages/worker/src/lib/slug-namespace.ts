@@ -6,15 +6,30 @@ import { isSlugTombstonedFor, siteSlugTombstoneExists } from './site-slug.js';
 export const COLLECTION_SLUG_TOMBSTONE_DAYS = 30;
 const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const SLUG_CLAIM_CONFLICT = 'vanish_slug_claim_conflict';
-
 const SLUG_TOMBSTONE_CONFLICT = `${SLUG_CLAIM_CONFLICT}_tombstone`;
+const NAMESPACE_SITE_CLAIM_CONFLICT = 'namespace_site_claim_conflict';
+
+function errorContains(error: unknown, marker: string): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== null && current !== undefined; depth++) {
+    if (current instanceof Error) {
+      if (current.message.includes(marker)) return true;
+      current = (current as Error & { cause?: unknown }).cause;
+    } else if (typeof current === 'string') {
+      return current.includes(marker);
+    } else {
+      break;
+    }
+  }
+  return false;
+}
 
 export function isSlugClaimConflictError(error: unknown): boolean {
-  return error instanceof Error && error.message.includes(SLUG_CLAIM_CONFLICT);
+  return errorContains(error, SLUG_CLAIM_CONFLICT) || errorContains(error, NAMESPACE_SITE_CLAIM_CONFLICT);
 }
 
 export function isSlugTombstoneConflictError(error: unknown): boolean {
-  return error instanceof Error && error.message.includes(SLUG_TOMBSTONE_CONFLICT);
+  return errorContains(error, SLUG_TOMBSTONE_CONFLICT);
 }
 
 export function slugTombstoneError(slug: string) {
@@ -228,18 +243,16 @@ export function validateChildDomainLabel(
  * and tombstones via `isSlugTombstoned()` (30-day deleted-collection tombstones
  * plus 400-day site slug tombstones).
  *
- * Residual race note:
- * Because `sites`, `collections`, and `domain_reservations` are separate tables
- * and this change does not add a D1 migration with cross-table triggers for
- * `collections`, callers also run a first-statement transaction-abort guard
- * (`buildAssertSlugAvailableForSiteStatement` /
- * `buildAssertSlugAvailableForCollectionStatement`) inside `DB.batch(...)` so a
- * mid-flight collision aborts the whole batch before any write commits. A
- * follow-up migration should add `BEFORE INSERT` / `BEFORE UPDATE` triggers on
- * `collections`, `sites`, and `domain_reservations` (mirroring
- * `trg_sites_namespace_claim_*`) to enforce cross-table exclusivity at the
- * SQLite engine level. Host resolution is deterministic: a published site
- * always wins over a collection.
+ * Database enforcement:
+ * Cross-table exclusivity across live `sites`, live `collections`, and
+ * `domain_reservations` is enforced in SQLite by `BEFORE INSERT` / `BEFORE UPDATE`
+ * triggers (`trg_collections_slug_claim_*`, `trg_sites_collection_claim_*`,
+ * `trg_domain_reservations_collection_claim_*`, `trg_sites_namespace_claim_*`,
+ * and `trg_domain_reservations_site_claim_*`), while callers also keep
+ * `checkSlugAvailability()` and batch guards for friendly 409 responses and
+ * tombstone checks. Host resolution stays deterministic: a published site
+ * always wins over a collection if any pre-existing duplicate existed before
+ * migration 0007.
  */
 export async function checkSlugAvailability(
   env: Env,

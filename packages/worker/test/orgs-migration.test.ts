@@ -191,10 +191,12 @@ describe('migration 0006_orgs', () => {
 
   it('matches schema.sql after replaying every migration', () => {
     db.exec(ORGS_MIGRATION);
+    for (const file of migrationFiles().filter(name => name.slice(0, 4) > '0006')) {
+      db.exec(readFileSync(new URL(`../migrations/${file}`, import.meta.url), 'utf8'));
+    }
     const fresh = new DatabaseSync(':memory:');
     try {
       fresh.exec(SCHEMA);
-      expect(migrationFiles().at(-1)).toBe('0006_orgs.sql');
       for (const type of ['table', 'index', 'trigger'] as const) {
         expect(objects(db, type), type).toEqual(objects(fresh, type));
       }

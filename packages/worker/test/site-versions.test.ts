@@ -930,7 +930,6 @@ describe('site deploy history and rollback', () => {
 
     // Downgrade personal org plan from Pro (20 kept) to Free (3 kept)
     sqlite.prepare("UPDATE orgs SET plan = 'free' WHERE id = ?").run(personalOrgId('pro-user'));
-    sqlite.prepare("UPDATE users SET tier = 'free' WHERE id = 'pro-user'").run();
 
     // Next replace (v7) prunes v1..v4 down to 3 kept versions: [7, 6, 5]
     await replaceSite(PRO_KEY, p1.id, { 'index.html': '<h1>v7</h1>' });

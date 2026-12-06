@@ -10,6 +10,7 @@ const MIGRATION_FILES = [
   '../migrations/0004_access_email_and_files.sql',
   '../migrations/0005_site_platform.sql',
   '../migrations/0006_orgs.sql',
+  '../migrations/0007_slug_namespace_triggers.sql',
 ] as const;
 
 const NEW_TABLES = [
@@ -164,7 +165,7 @@ describe('migration 0005_site_platform', () => {
     // collections + collection_sites
     db.prepare("INSERT INTO collections (id, user_id, slug, title) VALUES ('c1', 'u1', 'tender-q4', 'Q4 Tender')").run();
     expect(() => db.prepare("INSERT INTO collections (id, user_id, slug, title) VALUES ('c2', 'u1', 'tender-q4', 'Dup')").run())
-      .toThrow(/UNIQUE/);
+      .toThrow(/UNIQUE|vanish_slug_claim_conflict/);
     db.prepare("UPDATE collections SET deleted_at = datetime('now') WHERE id = 'c1'").run();
     db.prepare("INSERT INTO collections (id, user_id, slug, title) VALUES ('c2', 'u1', 'tender-q4', 'Q4 Tender v2')").run();
     db.prepare("INSERT INTO collection_sites (collection_id, site_id, position, label) VALUES ('c2', 's1', 0, 'Main Demo')").run();
