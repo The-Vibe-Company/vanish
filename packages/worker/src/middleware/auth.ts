@@ -56,11 +56,10 @@ export const authMiddleware = createMiddleware<{ Bindings: Env }>(async (c, next
 
   const { org, user, storedPlan, keyKind } = resolved;
   if (org.plan === 'unlimited' && storedPlan !== 'unlimited') {
-    // UNLIMITED_ORG_SLUGS forced the plan: persist it so DB-level limits agree.
-    c.executionCtx.waitUntil(
-      c.env.DB.prepare(`UPDATE orgs SET plan = 'unlimited', updated_at = datetime('now') WHERE id = ? AND plan != 'unlimited'`)
-        .bind(org.id).run()
-    );
+    // UNLIMITED_ORG_SLUGS forced the plan: persist it (once) so DB-level
+    // limits such as the domain route triggers agree.
+    await c.env.DB.prepare(`UPDATE orgs SET plan = 'unlimited', updated_at = datetime('now') WHERE id = ? AND plan != 'unlimited'`)
+      .bind(org.id).run();
   }
 
   // Everything downstream reads limits from the org plan.
