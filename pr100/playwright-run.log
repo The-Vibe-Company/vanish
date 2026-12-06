@@ -1,13 +1,16 @@
-fixtures {"clickjack":"eghxm3pf4anv","desktop":"w098eqc7z2f0","missing":"j6kvkumahh48","plain":"u0yh2mt5cai2","counted":"jvbzo1tb1ov1","password":"bswu3ltm43hq","email":"azopi8qi5jln"}
-PASS item1: shell first, then raw page for anti-clickjacking site — shell=true → http://localhost:8787/s/eghxm3pf4anv/?frame=0 after 1549 ms, body visible: Guarded app
-PASS item1: fallback waits >1.5 s — 1549 ms
-PASS item3: clickjack fallback counted once (shell only) — visits=1
-PASS item1: next page of the unframeable site opens directly (no 1.5 s blank) — http://localhost:8787/s/eghxm3pf4anv/page2.html?frame=0 in 63 ms, visible: Second page
-PASS item3: next page counted once — visits=2
-PASS item1: visible page stays framed — http://localhost:8787/s/jvbzo1tb1ov1/
-PASS item4: desktop address shows host + path — localhost:8787/s/w098eqc7z2f0/
-PASS item2: 2nd shell load within 3 s (target=_top click) keeps the shell — http://localhost:8787/s/w098eqc7z2f0/about.html shell=true address=localhost:8787/s/w098eqc7z2f0/about.html
-PASS item2: 3rd shell load within 3 s falls back to ?frame=0 — http://localhost:8787/s/w098eqc7z2f0/?frame=0
+fixtures {"clickjack":"7dknx7nt01nu","loader":"a61zbd75tb3s","hiddenForever":"l3gvepdconrw","desktop":"wclfn70frb7w","missing":"qwrcqbeqbpwf","plain":"zg4atq1j5ctl","counted":"v2uud7o6d719","password":"ewdhjtrhm1n0","throttle":"ffalj8lafzek","email":"u4va1j2459h2"}
+PASS item1: clickjacking page visible without the frame within ~2 s — shell=true → http://localhost:8787/s/7dknx7nt01nu/?frame=0, visible after 62 ms
+PASS item1/3: clickjacking visit counted once — visits=1
+PASS item1: next page view gets the shell again, then falls back at once — http://localhost:8787/s/7dknx7nt01nu/page2.html?frame=0 in 65 ms
+PASS item1/3: next page counted once — visits=2
+PASS item1: page hidden by a 2 s loader stays framed — http://localhost:8787/s/a61zbd75tb3s/ shell=true contentVisible=true
+PASS item1: page hidden with no frame-busting script falls back after ~4 s — http://localhost:8787/s/l3gvepdconrw/?frame=0 after 4039 ms
+PASS item1: visible page stays framed — http://localhost:8787/s/v2uud7o6d719/
+PASS item4: desktop address shows host + path — localhost:8787/s/wclfn70frb7w/
+PASS item2: two quick target=_top clicks → third page still framed — http://localhost:8787/s/wclfn70frb7w/contact.html after 281 ms, address=localhost:8787/s/wclfn70frb7w/contact.html
+PASS item2: a later page in the tab is still framed — http://localhost:8787/s/wclfn70frb7w/about.html
+PASS item2: 3 scripted loads within 3 s fall back for that navigation — http://localhost:8787/s/wclfn70frb7w/?frame=0 (69 ms)
+PASS item2: the fallback is not remembered: next navigation framed, URL clean — http://localhost:8787/s/wclfn70frb7w/contact.html
 PASS item5: missing stored page is a 404 without shell — status=404 shell=false text=Page not found
 PASS item5: unknown path is a 404 without shell — status=404
 PASS item5: existing page still framed
@@ -21,7 +24,12 @@ PASS item6: email gate en-US neutral — title="Protected page" text="Protected 
 PASS item6: email gate fr-FR neutral — title="Page protégée" text="Page protégée Cette page est réservée à certaines personnes. Saisissez votre adresse e-mail pour recevoir un code à usage unique. Adresse e-mail Recevoir un code"
 PASS item6: FR error message — Ce mot de passe n’est pas valide.
 PASS item6: password unlocks the shell, iframe authorised
+PASS csp: gate renders inside its own presentation shell — frame gate visible=true
 PASS item6: FR code step — Si l’adresse ana@example.com est autorisée, un code à 6 chiffres vient de lui être envoyé. Il expire dans 10 minutes.
+PASS throttle: 11th wrong password shows the FR gate with 429 — status=429 error=Trop de tentatives. Réessayez dans quelques minutes. content-type=text/html; charset=utf-8
+PASS throttle: Accept: application/json still gets JSON — status=429
+PASS csp: third-party origin (127.0.0.1) cannot frame the gate — gate frame url=chrome-error://chromewebdata/
+PASS csp: link-access site still embeddable cross-origin — open frame h1=Plain
 PASS item7: file gate 401 + required + mode — 401 required password
 file-gate:50: <form method="post" action="/.vanish/access">
 site-gate:50: <form method="post" action="/.vanish/access/request-code">
@@ -30,4 +38,4 @@ shell:12: ment.documentElement.hasAttribute('data-vanish-showcase')){raw();retur
 PASS grep: only attribute occurrences of "vanish" in gate and shell HTML
 PASS item7: CLI recognises the file gate
 
-26/26 checks passed
+34/34 checks passed
