@@ -12,6 +12,9 @@ import { isSupportedRewriteSource, missingRewriteDestination } from './site-rout
 
 export const MAX_SITE_REWRITES = 100;
 const MAX_PATH_LENGTH = 256;
+// Earlier versions stored compact arrays or NULL. A leading space marks
+// routing activation while keeping the stored value a JSON array.
+const ROUTING_PREFIX = ' ';
 
 const ALLOWED_SETTINGS_KEYS = new Set([
   'presentation',
@@ -338,11 +341,7 @@ async function getSiteSettingsRow(db: D1Database, siteId: string): Promise<SiteS
 
 export async function getActiveSiteRouting(db: D1Database, siteId: string): Promise<SiteSettings | null> {
   const row = await getSiteSettingsRow(db, siteId);
-  if (!row) return null;
-  // A default or presentation-only row from before static routing has no
-  // rewrite array. New publishes store an empty array to opt into routing.
-  const active = row.rewrites_json !== null || row.clean_urls === 0 || row.spa_fallback === 1 || row.not_found_path !== null;
-  return active ? rowToSiteSettings(row) : null;
+  return row?.rewrites_json?.startsWith(ROUTING_PREFIX) ? rowToSiteSettings(row) : null;
 }
 
 export async function getSiteSettingsMap(
@@ -388,9 +387,8 @@ export function buildUpsertSiteSettingsStatement(
   const presentation = patch.presentation ?? DEFAULT_SITE_SETTINGS.presentation;
   const cleanUrls = (patch.cleanUrls ?? DEFAULT_SITE_SETTINGS.cleanUrls) ? 1 : 0;
   const spaFallback = (patch.spaFallback ?? DEFAULT_SITE_SETTINGS.spaFallback) ? 1 : 0;
-  const rewritesJson = patch.rewrites
-    ? JSON.stringify(patch.rewrites)
-    : enableRouting || hasCleanUrls || hasSpaFallback || hasNotFoundPath ? '[]' : null;
+  const activateRouting = enableRouting || hasCleanUrls || hasSpaFallback || hasRewrites || hasNotFoundPath;
+  const rewritesJson = activateRouting ? ROUTING_PREFIX + JSON.stringify(patch.rewrites ?? []) : null;
   const notFoundPath = patch.notFoundPath ?? null;
   const keepUntil = patch.keepUntil ?? null;
 
@@ -402,8 +400,10 @@ export function buildUpsertSiteSettingsStatement(
       presentation = CASE WHEN ? = 1 THEN excluded.presentation ELSE site_settings.presentation END,
       clean_urls = CASE WHEN ? = 1 THEN excluded.clean_urls ELSE site_settings.clean_urls END,
       spa_fallback = CASE WHEN ? = 1 THEN excluded.spa_fallback ELSE site_settings.spa_fallback END,
-      rewrites_json = CASE WHEN ? = 1 THEN excluded.rewrites_json
-        ELSE COALESCE(site_settings.rewrites_json, excluded.rewrites_json) END,
+      rewrites_json = CASE
+        WHEN ? = 1 THEN excluded.rewrites_json
+        WHEN excluded.rewrites_json IS NULL THEN site_settings.rewrites_json
+        ELSE '${ROUTING_PREFIX}' || COALESCE(ltrim(site_settings.rewrites_json), '[]') END,
       not_found_path = CASE WHEN ? = 1 THEN excluded.not_found_path ELSE site_settings.not_found_path END,
       keep_until = CASE WHEN ? = 1 THEN excluded.keep_until ELSE site_settings.keep_until END,
       updated_at = datetime('now')

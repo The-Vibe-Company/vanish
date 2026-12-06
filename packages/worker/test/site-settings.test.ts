@@ -425,7 +425,7 @@ describe('site settings contract and serveSite extraction', () => {
       expect(await publish.json()).toMatchObject({ settings: DEFAULT_SITE_SETTINGS });
 
       expect(sqlite.prepare('SELECT rewrites_json FROM site_settings WHERE site_id = ?').get(draft.id))
-        .toEqual({ rewrites_json: '[]' });
+        .toEqual({ rewrites_json: ' []' });
       expect(await getSiteSettings(env.DB, draft.id)).toEqual(DEFAULT_SITE_SETTINGS);
 
       // Direct upsert preserves untouched defaults.
@@ -824,12 +824,14 @@ describe('site settings contract and serveSite extraction', () => {
         'index.html': 'root', 'asset.txt': 'legacy asset', 'docs/index.html': 'legacy docs', 'incident.html': 'legacy incident',
       });
       expect(draft.publish.status).toBe(200);
-      // Simulate a pre-routing deployment that has only presentation settings.
-      sqlite.prepare("UPDATE site_settings SET rewrites_json = NULL, presentation = 'mobile' WHERE site_id = ?").run(draft.id);
+      // Simulate an older deployment with saved settings from before routing.
+      const rewrites = [{ source: '/go', destination: '/incident.html' }];
+      sqlite.prepare("UPDATE site_settings SET rewrites_json = ?, presentation = 'mobile', clean_urls = 0, spa_fallback = 1 WHERE site_id = ?")
+        .run(JSON.stringify(rewrites), draft.id);
       expect(await (await request(`/s/${draft.id}/asset.txt`)).text()).toBe('legacy asset');
       const escapedSlug = '%' + draft.slug.charCodeAt(0).toString(16) + draft.slug.slice(1);
       expect(await (await request(`/s/${escapedSlug}/docs/index.html`)).text()).toBe('legacy docs');
-      for (const path of ['docs', 'docs/', 'incident']) {
+      for (const path of ['docs', 'docs/', 'incident', 'go']) {
         expect((await request(`/s/${draft.id}/${path}`)).status).toBe(404);
       }
       const missing = await request(`/s/${draft.id}/missing`);
@@ -839,6 +841,14 @@ describe('site settings contract and serveSite extraction', () => {
       expect(html).toContain('<meta name="robots" content="noindex">');
       expect(html).toContain('<h1>Page not found</h1>');
       expect(html).not.toMatch(/vanish/i);
+
+      const edit = await api(PRO_KEY, `/sites/${draft.id}/settings`, {
+        method: 'PATCH',
+        body: { spaFallback: false },
+      });
+      expect(edit.status).toBe(200);
+      expect(await (await request(`/s/${draft.id}/go`)).text()).toBe('legacy incident');
+      expect(await (await request(`/s/${draft.id}/docs/`)).text()).toBe('legacy docs');
     });
 
     it('routes on custom domains and checks site access before redirect or fallback', async () => {

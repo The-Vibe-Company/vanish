@@ -1080,7 +1080,8 @@ class FakeStatement {
         presentation: !existing || hasPresentation ? presentation : existing.presentation,
         clean_urls: !existing || hasClean ? clean : existing.clean_urls,
         spa_fallback: !existing || hasSpa ? spa : existing.spa_fallback,
-        rewrites_json: !existing || hasRewrites ? rewrites : existing.rewrites_json ?? rewrites,
+        rewrites_json: !existing || hasRewrites ? rewrites
+          : rewrites === null ? existing.rewrites_json : ` ${existing.rewrites_json?.trimStart() ?? '[]'}`,
         not_found_path: !existing || hasNotFound ? notFound : existing.not_found_path,
         keep_until: !existing || hasKeepUntil ? keepUntil : existing.keep_until,
         updated_at: new Date().toISOString(),
