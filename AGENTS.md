@@ -45,16 +45,16 @@ with the currently deployed Worker. Production uses forward migrations.
   effective plan. Use `orgOwnsResource` and `requestOrgId` from
   `packages/worker/src/lib/orgs.ts` for authorization and org-scoped queries.
   Storage and authenticated rate limits are shared by org.
-- Owners and admins can create org service keys. Service keys act as org
-  members and survive their creator leaving. Agents and CI authenticate with
-  the secret environment variable `VANISH_API_KEY`. In The Vibe Company's
-  Armada org, bind the org-scoped vault secret `VANISH_API_KEY` in the launch
-  template's secrets. Never run `vanish login` in a sandbox.
+- Owners and admins use personal credentials to create team org service keys.
+  Service keys act as org members and survive their creator leaving. Agents and
+  CI authenticate with the secret environment variable `VANISH_API_KEY`. In The
+  Vibe Company's Armada org, bind the org-scoped vault secret `VANISH_API_KEY`
+  in the launch template's secrets. Never run `vanish login` in a sandbox.
 - A channel maps a name to a site within the active org. Publishing to the
-  same channel replaces its contents at the existing URL. The channel table
-  also retains its legacy per-user uniqueness constraint, so a cross-org
-  name collision can require a different name. Active custom domain routes
-  follow their configured channel.
+  same channel replaces a live site's contents at the existing URL. A publish
+  after expiry or deletion creates a new site. The channel table retains its
+  legacy per-user uniqueness constraint, so a cross-org name collision can
+  require a different name. Active custom domain routes follow their channel.
 - Presentation and routing are site settings. Version rollback restores
   files and the root path at the same URL and preserves settings and access.
   Collections group published sites from the same org for comparison.

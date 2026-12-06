@@ -49,15 +49,25 @@ The skills include a privacy gate. They should ask before publishing suspected s
 
 ## Publishing a product demo
 
+Use the CLI built from this checkout for this walkthrough. From the
+repository root, with npm dependencies installed, build it and define
+`vanish` for your Bash session. You can then switch to the demo directory.
+
+```bash
+npm run build --workspace=vanish-cli
+VANISH_CLI="$PWD/packages/cli/dist/index.js"
+vanish() { node "$VANISH_CLI" "$@"; }
+```
+
 Build the static output into `./demo` with `index.html` at its root. The CLI
-requires `--root` on each publish. Use an organization on Pro or Unlimited
+requires `--root` on each publish. Use a team organization on Pro or Unlimited
 for a tender that needs to stay live beyond 48 hours. Pick a stable channel
 for the tender, such as `ao-orion`.
 
 ### Set up the CI key
 
-An org owner or admin creates a service key from an authenticated workstation.
-Replace `your-org` with the demo organization's slug.
+An owner or admin uses their personal Vanish credential on a workstation to
+create a service key for the team org. Replace `your-org` with its slug.
 
 ```bash
 vanish keys create --org your-org --service --name tender-demo-ci --json
@@ -95,10 +105,11 @@ phone frame. Append `?frame=0` to open the raw page. Link preview bots get
 the real page. A classic anti-clickjacking snippet that hides the body until
 `self === top` can leave a blank iframe. Open the raw URL in that case.
 
-After rebuilding `./demo`, rerun the same publish command to update in place.
-Keep the same org and channel. To recover an earlier build, list versions
-and choose the number to restore. The following restores version 1 if it
-is still retained.
+After rebuilding `./demo`, rerun the same publish command to update the live
+site in place. Keep the same org and channel. If the site expires or is
+deleted, the next publish to the channel gets a new generated Vanish URL.
+To recover an earlier build of the live site, list versions and choose the
+number to restore. The following restores version 1 if it is still retained.
 
 ```bash
 vanish sites versions ao-orion --json
@@ -267,7 +278,7 @@ Agent-safe preflight:
 vanish site ./demo --root index.html --dry-run --json --no-clipboard
 ```
 
-Stable organization-scoped channels create the first URL, then update it on later runs:
+Organization-scoped channels update the same URL while the site is live:
 
 ```bash
 vanish site ./demo --root index.html --channel pr-42 --verify --json --no-clipboard
