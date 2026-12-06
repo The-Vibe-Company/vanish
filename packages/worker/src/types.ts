@@ -20,16 +20,27 @@ export interface Env {
   ACCESS_SESSION_SECRET?: string;
   RESEND_API_KEY?: string;
   ACCESS_EMAIL_FROM?: string;
+  /** Comma-separated org slugs forced to the unlimited plan at resolution time. */
+  UNLIMITED_ORG_SLUGS?: string;
 }
 
-export type Tier = 'anonymous' | 'free' | 'pro';
-export type PaidTier = Extract<Tier, 'pro'>;
+export type Tier = 'anonymous' | 'free' | 'pro' | 'unlimited';
+/** Plans an org can hold. `unlimited` is assigned by ops only, never sold. */
+export type OrgPlan = Exclude<Tier, 'anonymous'>;
+export type PaidTier = Extract<Tier, 'pro' | 'unlimited'>;
+/** Tiers that can be bought through Stripe checkout. */
+export type PurchasableTier = Extract<Tier, 'pro'>;
 
 export interface User {
   id: string;
   github_id: number | null;
   email: string | null;
   github_username: string | null;
+  /**
+   * In request context (auth middleware) this is the effective plan of the
+   * active org. The users.tier column itself is the personal billing tier,
+   * mirrored onto the personal org.
+   */
   tier: Tier;
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
@@ -37,9 +48,37 @@ export interface User {
   updated_at: string;
 }
 
+export type OrgRole = 'owner' | 'admin' | 'member';
+export type ApiKeyKind = 'personal' | 'service';
+
+export interface Org {
+  id: string;
+  slug: string;
+  name: string;
+  plan: OrgPlan;
+  personal: number;
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** The org a request acts for, resolved from the API key by the auth middleware. */
+export interface ActiveOrg {
+  id: string;
+  slug: string;
+  name: string;
+  /** Effective plan (UNLIMITED_ORG_SLUGS applied). */
+  plan: OrgPlan;
+  personal: boolean;
+  /** Role of the caller; service keys always act as `member`. */
+  role: OrgRole;
+}
+
 export interface Upload {
   id: string;
   user_id: string | null;
+  org_id?: string | null;
   filename: string;
   content_type: string | null;
   size_bytes: number;
@@ -51,6 +90,7 @@ export interface Upload {
 export interface Site {
   id: string;
   user_id: string | null;
+  org_id?: string | null;
   name: string;
   root_path: string;
   slug: string | null;
@@ -134,6 +174,7 @@ export type CustomDomainStatus =
 export interface CustomDomain {
   hostname: string;
   user_id: string;
+  org_id?: string | null;
   channel: string;
   parent_hostname: string | null;
   managed_dns: number;
@@ -151,6 +192,7 @@ export interface DomainReservation {
   hostname: string;
   slug: string;
   user_id: string;
+  org_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -179,6 +221,7 @@ export interface UploadAccess extends AccessPolicy {
 export interface Bundle {
   id: string;
   user_id: string | null;
+  org_id?: string | null;
   name: string;
   upload_token: string | null;
   size_bytes: number;
@@ -241,14 +284,36 @@ export const TIER_LIMITS = {
     versionsKept: 20,
     visitStats: true,
   },
+  // Assigned by ops only (org plan), never purchasable.
+  unlimited: {
+    maxFileSize: 5 * 1024 * 1024 * 1024, // 5 GB
+    maxSiteSize: 5 * 1024 * 1024 * 1024 * 1024, // sanity bound only, no total cap
+    maxSiteFiles: 50000,
+    maxTotalStorage: null, // no total limit
+    maxExpiryHours: null, // no forced expiry
+    maxCustomExpiryDays: 36500, // optional expiry, up to ~100 years
+    rateLimit: 5000,
+    imageOnly: false,
+    customTtl: true,
+    presentation: true,
+    versionsKept: 20,
+    visitStats: true,
+  },
 } as const;
 
-export const PLAN_PRICES_EUR: Record<PaidTier, number> = {
+/** Custom domains and domain routes per org. */
+export const DOMAIN_LIMITS: Record<Exclude<Tier, 'anonymous'>, { customDomains: number; routes: number }> = {
+  free: { customDomains: 0, routes: 0 },
+  pro: { customDomains: 1, routes: 20 },
+  unlimited: { customDomains: 500, routes: 500 },
+};
+
+export const PLAN_PRICES_EUR: Record<PurchasableTier, number> = {
   pro: 10,
 };
 
 export function isPaidTier(tier: Tier): tier is PaidTier {
-  return tier === 'pro';
+  return tier === 'pro' || tier === 'unlimited';
 }
 
 // Blocked executable file extensions

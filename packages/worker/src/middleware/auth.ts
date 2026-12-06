@@ -1,18 +1,24 @@
 import { createMiddleware } from 'hono/factory';
-import type { Env, Tier, User } from '../types.js';
+import type { ActiveOrg, ApiKeyKind, Env, Tier, User } from '../types.js';
 import { hashApiKey } from '../lib/api-key.js';
+import { resolveApiKey } from '../lib/orgs.js';
 
 // Extend Hono context with user info
 declare module 'hono' {
   interface ContextVariableMap {
     user: User | null;
+    /** Effective plan of the active org ('anonymous' without a key). */
     tier: Tier;
+    /** Org the request acts for; null for anonymous requests. */
+    org: ActiveOrg | null;
+    apiKeyKind: ApiKeyKind | null;
   }
 }
 
 /**
  * Auth middleware: extracts API key from Authorization header,
- * looks up user in D1, sets tier accordingly.
+ * resolves the user and the org the key acts for, and sets tier from the
+ * org plan.
  * Does NOT reject unauthenticated requests — they get tier='anonymous'.
  */
 export const authMiddleware = createMiddleware<{ Bindings: Env }>(async (c, next) => {
@@ -22,32 +28,23 @@ export const authMiddleware = createMiddleware<{ Bindings: Env }>(async (c, next
   const path = new URL(c.req.url).pathname;
   const queryKey = path.startsWith('/billing/') ? c.req.query('key') : undefined;
 
+  c.set('user', null);
+  c.set('tier', 'anonymous');
+  c.set('org', null);
+  c.set('apiKeyKind', null);
+
   if ((!authHeader || !authHeader.startsWith('Bearer ')) && !queryKey) {
-    c.set('user', null);
-    c.set('tier', 'anonymous');
     return next();
   }
 
   const apiKey = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : (queryKey || '');
   if (!apiKey.startsWith('vnsh_')) {
-    c.set('user', null);
-    c.set('tier', 'anonymous');
     return next();
   }
 
   const keyHash = await hashApiKey(apiKey);
-
-  const result = await c.env.DB.prepare(`
-    SELECT u.id, u.github_id, u.email, u.github_username, u.tier,
-           u.stripe_customer_id, u.stripe_subscription_id, u.created_at, u.updated_at
-    FROM api_keys ak
-    JOIN users u ON ak.user_id = u.id
-    WHERE ak.key_hash = ? AND ak.revoked_at IS NULL
-  `).bind(keyHash).first<User>();
-
-  if (!result) {
-    c.set('user', null);
-    c.set('tier', 'anonymous');
+  const resolved = await resolveApiKey(c.env, keyHash);
+  if (!resolved) {
     return next();
   }
 
@@ -57,9 +54,31 @@ export const authMiddleware = createMiddleware<{ Bindings: Env }>(async (c, next
       .bind(keyHash).run()
   );
 
-  c.set('user', result);
-  c.set('tier', result.tier as Tier);
+  const { org, user, storedPlan, keyKind } = resolved;
+  if (org.plan === 'unlimited' && storedPlan !== 'unlimited') {
+    // UNLIMITED_ORG_SLUGS forced the plan: persist it (once) so DB-level
+    // limits such as the domain route triggers agree.
+    await c.env.DB.prepare(`UPDATE orgs SET plan = 'unlimited', updated_at = datetime('now') WHERE id = ? AND plan != 'unlimited'`)
+      .bind(org.id).run();
+  }
+
+  // Everything downstream reads limits from the org plan.
+  c.set('user', { ...user, tier: org.plan });
+  c.set('tier', org.plan);
+  c.set('org', org);
+  c.set('apiKeyKind', keyKind);
   return next();
 });
 
 export { hashApiKey } from '../lib/api-key.js';
+
+/**
+ * Service keys belong to an org and act as a plain member; they must never
+ * act as the person who created them (e.g. personal Stripe billing).
+ */
+export const personalKeyOnly = createMiddleware<{ Bindings: Env }>(async (c, next) => {
+  if (c.get('apiKeyKind') === 'service') {
+    return c.json({ error: 'Service keys cannot manage billing', code: 'service_key_forbidden' }, 403);
+  }
+  return next();
+});

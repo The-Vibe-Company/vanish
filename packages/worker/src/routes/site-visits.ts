@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import type { Env } from '../types.js';
 import { structuredError } from '../lib/api-response.js';
 import { DEFAULT_VISIT_DAYS, getSiteVisits, visitDayLimit } from '../lib/visits.js';
+import { orgOwnsResource } from '../lib/orgs.js';
 import { getSiteByIdentifier } from './sites.js';
 
 const visits = new Hono<{ Bindings: Env }>();
@@ -15,7 +16,7 @@ visits.get('/sites/:id/visits', async (c) => {
   }
 
   const site = await getSiteByIdentifier(c.env, c.req.param('id'));
-  if (!site || site.user_id !== user.id) {
+  if (!site || !orgOwnsResource(c.get('org'), site)) {
     return c.json(structuredError('site_not_found', 'Site not found', 404), 404);
   }
 

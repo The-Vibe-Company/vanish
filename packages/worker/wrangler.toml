@@ -23,6 +23,9 @@ SELF_HOSTED = "false"
 DEFAULT_TIER = "free"
 PRODUCT_EVENTS = "false"
 CUSTOM_DOMAIN_FALLBACK_HOST = "fallback.vanish.sh"
+# Org slugs forced to the unlimited plan at resolution time (comma-separated),
+# so a Stripe webhook can never downgrade them.
+UNLIMITED_ORG_SLUGS = "tvc"
 # Sender for access-code emails; the domain must be verified in Resend.
 ACCESS_EMAIL_FROM = "Vanish <access@vanish.sh>"
 # Optional PostHog analytics. Without POSTHOG_KEY, analytics only runs on the

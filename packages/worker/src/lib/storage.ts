@@ -1,32 +1,33 @@
 import type { Env, Tier } from '../types.js';
 import { TIER_LIMITS } from '../types.js';
 
-export async function getActiveStorageBytes(env: Env, userId: string): Promise<number> {
+/** Active bytes (files, sites, bundles) counted against an org's quota. */
+export async function getActiveStorageBytes(env: Env, orgId: string): Promise<number> {
   const uploads = await env.DB.prepare(`
     SELECT COALESCE(SUM(size_bytes), 0) as total_bytes
     FROM uploads
-    WHERE user_id = ?
+    WHERE org_id = ?
       AND deleted_at IS NULL
       AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))
-  `).bind(userId).first<{ total_bytes: number }>();
+  `).bind(orgId).first<{ total_bytes: number }>();
 
   const sites = await env.DB.prepare(`
     SELECT COALESCE(SUM(size_bytes), 0) as total_bytes
     FROM sites
-    WHERE user_id = ?
+    WHERE org_id = ?
       AND deleted_at IS NULL
       AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))
-  `).bind(userId).first<{ total_bytes: number }>();
+  `).bind(orgId).first<{ total_bytes: number }>();
 
   let bundleBytes = 0;
   try {
     const bundles = await env.DB.prepare(`
       SELECT COALESCE(SUM(size_bytes), 0) as total_bytes
       FROM bundles
-      WHERE user_id = ?
+      WHERE org_id = ?
         AND deleted_at IS NULL
         AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))
-    `).bind(userId).first<{ total_bytes: number }>();
+    `).bind(orgId).first<{ total_bytes: number }>();
     bundleBytes = bundles?.total_bytes || 0;
   } catch (err) {
     if (!isMissingTableError(err, 'bundles')) {
@@ -41,7 +42,7 @@ export async function getActiveStorageBytes(env: Env, userId: string): Promise<n
 export async function ensureStorageAvailable(
   env: Env,
   tier: Tier,
-  userId: string | null,
+  orgId: string | null,
   incomingBytes: number,
   options: { excludeSiteId?: string; excludeSiteIds?: string[]; excludeBundleId?: string; excludeBundleIds?: string[] } = {},
 ): Promise<{ ok: true } | { ok: false; error: string; maxTotalBytes?: number; usedBytes?: number }> {
@@ -55,11 +56,11 @@ export async function ensureStorageAvailable(
     };
   }
 
-  if (!limits.maxTotalStorage || !userId) {
+  if (!limits.maxTotalStorage || !orgId) {
     return { ok: true };
   }
 
-  let usedBytes = await getActiveStorageBytes(env, userId);
+  let usedBytes = await getActiveStorageBytes(env, orgId);
 
   const excludeSiteIds = new Set([
     ...(options.excludeSiteIds || []),
@@ -70,8 +71,8 @@ export async function ensureStorageAvailable(
     const currentSite = await env.DB.prepare(`
       SELECT COALESCE(size_bytes, 0) as size_bytes
       FROM sites
-      WHERE id = ? AND user_id = ? AND deleted_at IS NULL
-    `).bind(siteId, userId).first<{ size_bytes: number }>();
+      WHERE id = ? AND org_id = ? AND deleted_at IS NULL
+    `).bind(siteId, orgId).first<{ size_bytes: number }>();
     usedBytes -= currentSite?.size_bytes || 0;
   }
 
@@ -85,8 +86,8 @@ export async function ensureStorageAvailable(
       const currentBundle = await env.DB.prepare(`
         SELECT COALESCE(size_bytes, 0) as size_bytes
         FROM bundles
-        WHERE id = ? AND user_id = ? AND deleted_at IS NULL
-      `).bind(bundleId, userId).first<{ size_bytes: number }>();
+        WHERE id = ? AND org_id = ? AND deleted_at IS NULL
+      `).bind(bundleId, orgId).first<{ size_bytes: number }>();
       usedBytes -= currentBundle?.size_bytes || 0;
     } catch (err) {
       if (!isMissingTableError(err, 'bundles')) {

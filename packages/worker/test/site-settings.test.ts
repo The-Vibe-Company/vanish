@@ -259,12 +259,12 @@ describe('site settings contract and serveSite extraction', () => {
       });
       expect(unauth.status).toBe(401);
 
-      // Different user -> 403
+      // User outside the owning org -> 404
       const forbidden = await api(OTHER_KEY, `/sites/${draft.id}/settings`, {
         method: 'PATCH',
         body: { presentation: 'mobile' },
       });
-      expect(forbidden.status).toBe(403);
+      expect(forbidden.status).toBe(404);
 
       // Unknown site -> 404
       const missing = await api(FREE_KEY, '/sites/does-not-exist/settings', {

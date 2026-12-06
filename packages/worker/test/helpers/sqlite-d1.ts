@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
 const SCHEMA = readFileSync(new URL('../../src/db/schema.sql', import.meta.url), 'utf8');
@@ -12,7 +12,11 @@ type Value = string | number | bigint | null | Uint8Array;
 export function createSqliteD1(): { d1: D1Database; sqlite: DatabaseSync } {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(SCHEMA);
+  return { d1: wrapSqliteD1(sqlite), sqlite };
+}
 
+/** D1Database view over an existing SQLite handle (e.g. built by replaying migrations). */
+export function wrapSqliteD1(sqlite: DatabaseSync): D1Database {
   class Statement {
     args: Value[] = [];
 
@@ -60,7 +64,24 @@ export function createSqliteD1(): { d1: D1Database; sqlite: DatabaseSync } {
     },
   };
 
-  return { d1: d1 as unknown as D1Database, sqlite };
+  return d1 as unknown as D1Database;
+}
+
+/** Applies migrations 0000…upTo (4-digit prefix, default all) to a fresh in-memory database. */
+export function migratedSqlite(upTo?: string): DatabaseSync {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec('PRAGMA foreign_keys = ON;');
+  for (const file of migrationFiles()) {
+    if (upTo && file.slice(0, 4) > upTo) break;
+    sqlite.exec(readFileSync(new URL(`../../migrations/${file}`, import.meta.url), 'utf8'));
+  }
+  return sqlite;
+}
+
+export function migrationFiles(): string[] {
+  return readdirSync(new URL('../../migrations/', import.meta.url))
+    .filter(file => /^\d{4}_.+\.sql$/.test(file))
+    .sort();
 }
 
 export { SCHEMA };
