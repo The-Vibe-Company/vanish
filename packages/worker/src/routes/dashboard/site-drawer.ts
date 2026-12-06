@@ -5,11 +5,11 @@
  */
 
 export const siteDrawerCss = `
-.dx-drawer { margin: .25rem 0 1rem; display: grid; gap: 1rem; }
+.dx-drawer { margin: .25rem 0 1.1rem; display: grid; gap: 1rem; }
 .dx-drawer-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
-.dx-panel { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 1rem 1.1rem; min-width: 0; }
+.dx-panel { background: var(--card); border: 1px solid var(--rule); border-radius: var(--radius); padding: 1.15rem 1.25rem 1.25rem; min-width: 0; }
 @media (max-width: 980px) { .dx-drawer-grid { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 520px) { .dx-panel { padding: .85rem; } }
+@media (max-width: 520px) { .dx-panel { padding: .95rem; } }
 `;
 
 export const siteDrawerScript = String.raw`
@@ -77,8 +77,8 @@ export const siteDrawerScript = String.raw`
     }
     var entry = dxSite(s.id);
     if (!entry.loaded && !entry.loading) setTimeout(function() { dxLoadSite(s.id); }, 0);
-    return '<div class="dx-drawer">' +
-      '<div class="dx-panel">' + renderPresentationSection(s, entry) + '</div>' +
+    return '<div class="dx-drawer" data-key="drawer-' + attr(s.id) + '">' +
+      '<div class="dx-panel" data-key="presentation-' + attr(s.id) + '">' + renderPresentationSection(s, entry) + '</div>' +
       '<div class="dx-drawer-grid">' +
         '<div class="dx-panel">' + renderVisitsSection(s, entry) + '</div>' +
         '<div class="dx-panel">' + renderVersionsSection(s, entry) + '</div>' +

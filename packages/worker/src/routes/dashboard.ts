@@ -1188,6 +1188,7 @@ ${dashboardModulesCss}
         renderSidebar() +
         '<main class="main" id="main">' + renderSection() + '</main>' +
       '</div>';
+    dxRunAfterRender();
     if (window.matchMedia('(max-width: 760px)').matches) {
       var activeNav = rootEl.querySelector('.sb-item.active');
       if (activeNav && activeNav.scrollIntoView) {
@@ -1210,7 +1211,11 @@ ${dashboardModulesCss}
   }
   function rerenderMain() {
     var el = document.getElementById('main');
-    if (el) el.innerHTML = renderSection();
+    if (!el) return;
+    var next = document.createElement('template');
+    next.innerHTML = renderSection();
+    patchChildren(el, next.content);
+    dxRunAfterRender();
   }
 
   // — Sidebar —
@@ -1558,7 +1563,7 @@ ${dashboardModulesCss}
           '</div>' +
         '</div>';
     }
-    return '<div class="site-row site-' + status + (open ? ' open' : '') + '">' +
+    return '<div class="site-row site-' + status + (open ? ' open' : '') + '" data-key="site-' + attr(s.id) + '">' +
       '<button class="site-main" data-action="toggle-site" data-id="' + attr(s.id) + '">' +
         '<div class="site-thumb"><span class="site-thumb-mark">' + escapeHtml(ext(s.root_path)) + '</span></div>' +
         '<div class="site-meta">' +

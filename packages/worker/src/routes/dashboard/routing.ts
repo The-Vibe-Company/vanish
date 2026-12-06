@@ -4,11 +4,12 @@
  */
 
 export const routingCss = `
-.dx-kv { display: grid; grid-template-columns: minmax(0, 8rem) minmax(0, 1fr); gap: .4rem .9rem; font-size: .82rem; }
-.dx-kv dt { color: var(--muted-foreground); }
-.dx-kv dd { color: var(--foreground); min-width: 0; overflow-wrap: anywhere; }
-.dx-rewrites { list-style: none; display: flex; flex-direction: column; gap: .2rem; }
-.dx-rewrites code { font-size: .76rem; }
+.dx-kv { display: grid; grid-template-columns: minmax(0, 8rem) minmax(0, 1fr); gap: .5rem .9rem; font-size: .85rem; }
+.dx-kv dt { color: var(--ink-2); }
+.dx-kv dd { color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
+.dx-kv code { color: var(--ink); }
+.dx-rewrites { list-style: none; display: flex; flex-direction: column; gap: .25rem; }
+.dx-rewrites code { font-size: .78rem; }
 `;
 
 export const routingScript = String.raw`

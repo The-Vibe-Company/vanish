@@ -1,33 +1,52 @@
 /**
  * Collections page: one public gallery URL for several published sites.
- * Uses GET/POST /collections, PATCH /collections/:id { add | remove } and
- * DELETE /collections/:id for the org selected in the switcher.
+ * Uses GET/POST /collections, PATCH /collections/:id { add | remove |
+ * reorder | labels } and DELETE /collections/:id for the org selected in the
+ * switcher. Sites are listed in gallery order with move up/down and an
+ * optional per-site label (an empty label falls back to the site slug).
  */
 
 export const collectionsCss = `
-.dx-cols { display: flex; flex-direction: column; gap: .75rem; }
-.dx-col { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-sm); padding: 1rem 1.1rem; min-width: 0; }
+.dx-cols { display: flex; flex-direction: column; gap: 1rem; }
+.dx-col { background: var(--card); border: 1px solid var(--rule); border-radius: var(--radius); padding: 1.25rem 1.35rem; min-width: 0; }
 .dx-col.expired { opacity: .65; }
-.dx-col-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
-.dx-col-title { font-size: .95rem; font-weight: 600; color: var(--foreground); }
+.dx-col-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem 1rem; flex-wrap: wrap; }
+.dx-col-head > div:first-child { min-width: 0; flex: 1 1 16rem; }
+.dx-col-title { font-family: var(--serif); font-size: 1.75rem; font-weight: 400; letter-spacing: -.01em; line-height: 1.1; color: var(--ink); overflow-wrap: anywhere; }
+.dx-col-meta { color: var(--ink-2); font-size: .8rem; margin-top: .35rem; }
+.dx-col-head .sd-url { margin-top: .45rem; }
 .dx-col-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
-.dx-col-sites { list-style: none; display: flex; flex-wrap: wrap; gap: .4rem; margin: .8rem 0; }
-.dx-chip { display: inline-flex; align-items: center; gap: .35rem; max-width: 100%; padding: .2rem .25rem .2rem .6rem; border: 1px solid var(--border); border-radius: 999px; background: var(--muted); font-size: .8rem; color: var(--foreground); }
-.dx-chip.gone { color: var(--muted-foreground); text-decoration: line-through; }
-.dx-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dx-chip button { width: 22px; height: 22px; border-radius: 999px; color: var(--muted-foreground); display: inline-flex; align-items: center; justify-content: center; flex: none; }
-.dx-chip button:hover { background: var(--muted-2); color: var(--destructive-text); }
-.dx-pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: .35rem .9rem; max-height: 12rem; overflow-y: auto; padding: .2rem 0; width: 100%; }
-.dx-pick label { display: flex; align-items: center; gap: .45rem; font-size: .82rem; min-width: 0; }
+.dx-col-sites { list-style: none; margin: 1.1rem 0 1rem; border-top: 1px solid var(--rule); }
+.dx-col-site { display: grid; grid-template-columns: 1.6rem minmax(0, 1fr) auto; gap: .75rem; align-items: center; padding: .6rem 0; border-bottom: 1px solid var(--rule); min-width: 0; }
+.dx-col-pos { font: 500 .78rem var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; text-align: right; }
+.dx-col-name { color: var(--ink); font-size: .875rem; font-weight: 500; }
+.dx-col-site.gone .dx-col-name { color: var(--ink-2); text-decoration: line-through; }
+.dx-col-sub { color: var(--ink-2); font-size: .75rem; margin-top: .1rem; }
+.dx-col-sub code { font-size: .75rem; }
+.dx-col-tools { display: flex; align-items: center; gap: .3rem; }
+.dx-col-tools .iconbtn:disabled { opacity: .35; cursor: not-allowed; }
+.dx-col-label-form { grid-column: 2 / -1; display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
+.dx-col-label-form input { flex: 1 1 12rem; min-width: 0; min-height: 34px; padding: .35rem .75rem; border: 1px solid var(--rule-2); border-radius: var(--radius-sm); background: var(--card); color: var(--ink); }
+.dx-col-label-form input::placeholder { color: var(--ink-3); }
+.dx-col-label-form input:focus-visible { outline: none; border-color: var(--ink); box-shadow: var(--ring); }
+.dx-pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: .45rem .9rem; max-height: 12rem; overflow-y: auto; padding: .2rem 0; width: 100%; }
+.dx-pick label { display: flex; align-items: center; gap: .5rem; font-size: .85rem; color: var(--ink); min-width: 0; min-height: 28px; }
 .dx-pick label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dx-pick input { accent-color: var(--ink); width: 16px; height: 16px; flex: none; }
 form[data-dx-form="collection-create"] .dx-field { flex: none; }
-@media (pointer: coarse) { .dx-chip button { width: 36px; height: 36px; } }
+@media (max-width: 520px) {
+  .dx-col { padding: 1rem; }
+  .dx-col-site { grid-template-columns: 1.3rem minmax(0, 1fr); }
+  .dx-col-tools { grid-column: 2; flex-wrap: wrap; }
+  .dx-col-label-form { grid-column: 1 / -1; }
+}
+@media (pointer: coarse) { .dx-pick label { min-height: 44px; } .dx-col-label-form input { min-height: 44px; } }
 `;
 
 export const collectionsScript = String.raw`
   function dxCols() {
     if (!dx.collections) {
-      dx.collections = { loading: false, loaded: false, error: '', list: [], createPending: false, createError: '', draft: { title: '', sites: [] }, pending: {}, errors: {} };
+      dx.collections = { loading: false, loaded: false, error: '', list: [], createPending: false, createError: '', draft: { title: '', sites: [] }, pending: {}, errors: {}, editing: null };
     }
     return dx.collections;
   }
@@ -75,6 +94,33 @@ export const collectionsScript = String.raw`
     else body = '<div class="dx-cols">' + c.list.map(function(col) { return dxRenderCollection(col, published); }).join('') + '</div>';
     return '<div class="page page-collections">' + head + '<section class="set-section">' + body + '</section>' + create + '</div>';
   }
+  function dxColSiteName(m) { return m.slug || m.name || m.siteId; }
+  function dxRenderCollectionSite(col, m, index, busy) {
+    var c = dxCols();
+    var name = dxColSiteName(m);
+    var label = m.label || name;
+    var count = col.sites.length;
+    var editing = c.editing && c.editing.id === col.id && c.editing.site === m.siteId;
+    var ids = ' data-id="' + attr(col.id) + '" data-site="' + attr(m.siteId) + '"';
+    var sub = (m.label ? '<code>' + escapeHtml(name) + '</code>' : '') +
+      (m.expired ? (m.label ? ' · ' : '') + (m.deleted ? 'deleted' : 'no longer live') : '');
+    var tools = '<div class="dx-col-tools">' +
+      '<button type="button" class="iconbtn" data-dx="collection-move" data-dir="up"' + ids + ' aria-label="Move ' + attr(label) + ' up"' + (busy || index === 0 ? ' disabled' : '') + '>↑</button>' +
+      '<button type="button" class="iconbtn" data-dx="collection-move" data-dir="down"' + ids + ' aria-label="Move ' + attr(label) + ' down"' + (busy || index === count - 1 ? ' disabled' : '') + '>↓</button>' +
+      '<button type="button" class="btn ghost btn-xs" data-dx="collection-label-edit"' + ids + ' aria-label="Edit the label of ' + attr(label) + '"' + (busy ? ' disabled' : '') + '>Label</button>' +
+      '<button type="button" class="iconbtn iconbtn-danger" data-dx="collection-remove"' + ids + ' data-name="' + attr(label) + '" aria-label="Remove ' + attr(label) + ' from ' + attr(col.title) + '"' + (busy ? ' disabled' : '') + '>×</button>' +
+    '</div>';
+    var main = editing
+      ? '<form class="dx-col-label-form" data-dx-form="collection-label"' + ids + '>' +
+          '<input name="label" maxlength="120" autocomplete="off" aria-label="Label for ' + attr(name) + '" placeholder="' + attr(name) + '" value="' + attr(c.editing.draft) + '"' + (busy ? ' disabled' : '') + '>' +
+          '<button class="btn solid btn-xs" type="submit"' + (busy ? ' disabled aria-busy="true"' : '') + '>' + (busy ? 'Saving…' : 'Save') + '</button>' +
+          '<button class="btn ghost btn-xs" type="button" data-dx="collection-label-cancel"' + (busy ? ' disabled' : '') + '>Cancel</button>' +
+        '</form>'
+      : '<div class="dx-ellipsis"><div class="dx-col-name dx-ellipsis" title="' + attr(label) + '">' + escapeHtml(label) + '</div>' +
+          (sub ? '<div class="dx-col-sub dx-ellipsis">' + sub + '</div>' : '') + '</div>' + tools;
+    return '<li class="dx-col-site' + (m.expired ? ' gone' : '') + '">' +
+      '<span class="dx-col-pos" aria-hidden="true">' + (index + 1) + '</span>' + main + '</li>';
+  }
   function dxRenderCollection(col, published) {
     var c = dxCols();
     var busy = Boolean(c.pending[col.id]);
@@ -82,11 +128,10 @@ export const collectionsScript = String.raw`
     col.sites.forEach(function(m) { memberIds[m.siteId] = true; });
     var addable = published.filter(function(s) { return !memberIds[s.id]; });
     var expires = parseSqlDate(col.expiresAt);
-    var chips = col.sites.length ? '<ul class="dx-col-sites">' + col.sites.map(function(m) {
-      var label = m.label || m.slug || m.name || m.siteId;
-      return '<li class="dx-chip' + (m.expired ? ' gone' : '') + '" title="' + attr(m.expired ? label + ' (no longer live)' : label) + '"><span>' + escapeHtml(label) + '</span>' +
-        '<button type="button" data-dx="collection-remove" data-id="' + attr(col.id) + '" data-site="' + attr(m.siteId) + '" data-name="' + attr(label) + '" aria-label="Remove ' + attr(label) + ' from ' + attr(col.title) + '"' + (busy ? ' disabled' : '') + '>×</button></li>';
-    }).join('') + '</ul>' : '<div class="dx-note" style="margin:.8rem 0">No sites in this collection. An empty collection vanishes after a day.</div>';
+    var list = col.sites.length
+      ? '<ol class="dx-col-sites" aria-label="Sites in ' + attr(col.title) + ', in gallery order">' +
+          col.sites.map(function(m, i) { return dxRenderCollectionSite(col, m, i, busy); }).join('') + '</ol>'
+      : '<div class="dx-note" style="margin:1rem 0">No sites in this collection. An empty collection vanishes after a day.</div>';
     var add = addable.length
       ? '<form class="dx-form" data-dx-form="collection-add" data-id="' + attr(col.id) + '">' +
           '<label class="dx-field" style="flex:0 1 18rem"><span>Add a site</span><select name="site"' + (busy ? ' disabled' : '') + '>' +
@@ -95,22 +140,22 @@ export const collectionsScript = String.raw`
           '<button class="btn ghost btn-sm" type="submit"' + (busy ? ' disabled' : '') + '>Add</button>' +
         '</form>'
       : '';
-    return '<article class="dx-col' + (col.expired ? ' expired' : '') + '">' +
-      '<div class="dx-col-head"><div style="min-width:0">' +
-        '<div class="dx-col-title">' + escapeHtml(col.title) + '</div>' +
-        '<div class="dx-visits-k">' + col.liveSiteCount + ' of ' + col.siteCount + ' sites live · ' +
+    return '<article class="dx-col' + (col.expired ? ' expired' : '') + '" data-key="collection-' + attr(col.id) + '">' +
+      '<div class="dx-col-head"><div>' +
+        '<h3 class="dx-col-title">' + escapeHtml(col.title) + '</h3>' +
+        '<div class="dx-col-meta">' + col.liveSiteCount + ' of ' + col.siteCount + ' sites live · ' +
           (expires ? 'vanishes ' + fmtDate(expires) : 'no expiry') + '</div>' +
-        '<button class="sd-url" data-action="copy" data-text="' + attr(col.url) + '" data-msg="URL copied" style="margin-top:.3rem">' + escapeHtml(col.url) + '</button>' +
+        '<button class="sd-url" data-action="copy" data-text="' + attr(col.url) + '" data-msg="URL copied">' + escapeHtml(col.url) + '</button>' +
       '</div>' +
       '<div class="dx-col-actions">' +
         '<a class="btn ghost btn-sm" href="' + attr(col.url) + '" target="_blank" rel="noopener">Open ↗</a>' +
         '<button class="btn danger-ghost btn-sm" data-dx="collection-delete" data-id="' + attr(col.id) + '" data-name="' + attr(col.title) + '"' + (busy ? ' disabled' : '') + '>Delete</button>' +
       '</div></div>' +
-      chips + add +
+      list + add +
       (c.errors[col.id] ? '<div style="margin-top:.6rem">' + dxErrorBox(c.errors[col.id]) + '</div>' : '') +
     '</article>';
   }
-  function dxPatchCollection(id, body, okMessage) {
+  function dxPatchCollection(id, body, okMessage, onDone) {
     var c = dxCols();
     c.pending[id] = true;
     delete c.errors[id];
@@ -124,6 +169,7 @@ export const collectionsScript = String.raw`
         c.errors[id] = dxErr(r, 'Unable to update the collection.');
       }
       rerenderMain();
+      if (onDone) onDone(Boolean(r && !r.error && r.id));
     }, function(e) {
       delete c.pending[id];
       if (!dxIsUnauthorized(e)) c.errors[id] = dxNetworkError();
@@ -134,6 +180,61 @@ export const collectionsScript = String.raw`
   dxOnForm('collection-add', function(form) {
     var site = form.querySelector('[name="site"]').value;
     if (site) dxPatchCollection(form.getAttribute('data-id'), { add: [site] }, 'site added');
+  });
+  function dxFindCollection(id) {
+    return dxCols().list.find(function(col) { return col.id === id; }) || null;
+  }
+  dxOn('collection-move', function(el) {
+    var id = el.getAttribute('data-id');
+    var site = el.getAttribute('data-site');
+    var dir = el.getAttribute('data-dir');
+    var col = dxFindCollection(id);
+    if (!col || dxCols().pending[id]) return;
+    var order = col.sites.map(function(m) { return m.siteId; });
+    var from = order.indexOf(site);
+    var to = dir === 'up' ? from - 1 : from + 1;
+    if (from === -1 || to < 0 || to >= order.length) return;
+    order.splice(to, 0, order.splice(from, 1)[0]);
+    dxPatchCollection(id, { reorder: order }, 'order saved', function() {
+      // Keep focus on the moved site; at an end, use the arrow that still works.
+      var base = '[data-dx="collection-move"][data-id="' + id + '"][data-site="' + site + '"]';
+      var same = document.querySelector(base + '[data-dir="' + dir + '"]');
+      if (same && !same.disabled) same.focus();
+      else dxFocus(base + '[data-dir="' + (dir === 'up' ? 'down' : 'up') + '"]');
+    });
+  });
+  dxOn('collection-label-edit', function(el) {
+    var id = el.getAttribute('data-id');
+    var site = el.getAttribute('data-site');
+    var col = dxFindCollection(id);
+    var member = col && col.sites.find(function(m) { return m.siteId === site; });
+    if (!member) return;
+    dxCols().editing = { id: id, site: site, draft: member.label || '' };
+    rerenderMain();
+    var input = document.querySelector('form[data-dx-form="collection-label"] input[name="label"]');
+    if (input) { input.focus(); input.select(); }
+  });
+  dxOn('collection-label-cancel', function() {
+    var editing = dxCols().editing;
+    dxCols().editing = null;
+    rerenderMain();
+    if (editing) dxFocus('[data-dx="collection-label-edit"][data-id="' + editing.id + '"][data-site="' + editing.site + '"]');
+  });
+  dxOnForm('collection-label', function(form) {
+    var c = dxCols();
+    var id = form.getAttribute('data-id');
+    var site = form.getAttribute('data-site');
+    if (c.pending[id]) return;
+    var value = String(form.querySelector('[name="label"]').value || '').trim();
+    var labels = {};
+    labels[site] = value || null;
+    c.editing = { id: id, site: site, draft: value };
+    dxPatchCollection(id, { labels: labels }, value ? 'label saved' : 'label cleared', function(ok) {
+      if (!ok) return;
+      c.editing = null;
+      rerenderMain();
+      dxFocus('[data-dx="collection-label-edit"][data-id="' + id + '"][data-site="' + site + '"]');
+    });
   });
   dxOn('collection-remove', function(el) {
     var id = el.getAttribute('data-id');
