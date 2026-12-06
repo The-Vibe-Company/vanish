@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { Env } from './types.js';
-import { authMiddleware } from './middleware/auth.js';
+import { authMiddleware, personalKeyOnly } from './middleware/auth.js';
 import { rateLimitMiddleware } from './middleware/rate-limit.js';
 import uploadRoutes from './routes/upload.js';
 import serveRoutes from './routes/serve.js';
@@ -40,6 +40,10 @@ app.use('*', customDomainMiddleware);
 
 // Rate limit upload endpoint
 app.use('/upload', rateLimitMiddleware);
+
+// Billing is personal: org service keys cannot reach the creator's Stripe account.
+app.use('/billing/checkout', personalKeyOnly);
+app.use('/billing/portal', personalKeyOnly);
 
 // Health check
 app.get('/health', (c) => c.json({ status: 'ok', version: '0.1.0' }));

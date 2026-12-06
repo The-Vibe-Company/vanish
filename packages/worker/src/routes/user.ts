@@ -72,17 +72,19 @@ user.get('/me', async (c) => {
   const siteBytes = publishedSiteBytes + draftSiteBytes;
   const bundleBytes = bundleStats?.total_bytes || 0;
 
+  // Service keys act for the org, not for the person who created them.
+  const isServiceKey = c.get('apiKeyKind') === 'service';
   return c.json({
-    id: currentUser.id,
-    username: currentUser.github_username,
-    email: currentUser.email,
+    id: isServiceKey ? null : currentUser.id,
+    username: isServiceKey ? null : currentUser.github_username,
+    email: isServiceKey ? null : currentUser.email,
     tier: c.get('tier'),
-    created_at: currentUser.created_at,
+    created_at: isServiceKey ? null : currentUser.created_at,
     org: orgToJson(org),
-    orgs: c.get('apiKeyKind') === 'service' ? [] : await listMemberOrgsJson(c.env, currentUser.id, org.id),
-    key_kind: c.get('apiKeyKind') ?? 'personal',
+    orgs: isServiceKey ? [] : await listMemberOrgsJson(c.env, currentUser.id, org.id),
+    key_kind: isServiceKey ? 'service' : 'personal',
     billing: {
-      has_billing_account: currentUser.stripe_customer_id !== null,
+      has_billing_account: !isServiceKey && currentUser.stripe_customer_id !== null,
     },
     stats: {
       total_uploads: uploadStats?.total_uploads || 0,

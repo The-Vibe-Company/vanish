@@ -266,6 +266,15 @@ describe('organizations', () => {
     expect((await json(await api(ANA, '/sites/channels/demo'))).site.id).not.toBe(
       (await json(await api(ANA_ACME, '/sites/channels/demo'))).site.id,
     );
+
+    // Once the personal site behind the name expires, the name is free again.
+    const stale = await publishSite(ANA, { 'index.html': 'old' }, { channel: 'old-name' });
+    sqlite.prepare("UPDATE sites SET expires_at = datetime('now', '-1 hour') WHERE id = ?").run(stale.id);
+    const reused = await api(ANA_ACME, '/sites', {
+      method: 'POST',
+      body: { rootPath: 'index.html', fileCount: 1, totalBytes: 4, channel: 'old-name' },
+    });
+    expect(reused.status).toBe(201);
   });
 
   describe('domains', () => {
@@ -333,6 +342,13 @@ describe('organizations', () => {
         tier: 'pro',
       });
 
+      // Service keys never act as their creator: no profile, no personal billing.
+      const serviceMe = await json(await api(service.api_key, '/me'));
+      expect(serviceMe).toMatchObject({ id: null, username: null, email: null, orgs: [], billing: { has_billing_account: false } });
+      expect((await api(service.api_key, '/billing/portal', { method: 'POST' })).status).toBe(403);
+      expect((await api(service.api_key, '/billing/checkout', { method: 'POST' })).status).toBe(403);
+      expect((await request(`/billing/portal?key=${service.api_key}`)).status).toBe(403);
+
       // Service keys cannot manage keys, orgs or members.
       expect((await api(service.api_key, '/keys', { method: 'POST', body: {} })).status).toBe(403);
       expect((await api(service.api_key, '/orgs/acme/invites', { method: 'POST', body: {} })).status).toBe(403);
@@ -344,6 +360,30 @@ describe('organizations', () => {
       expect((await api(CY, '/keys?org=acme')).status).toBe(403);
       expect((await api(ANA, `/keys/${service.prefix}`, { method: 'DELETE' })).status).toBe(200);
       expect((await api(service.api_key, '/sites')).status).toBe(401);
+    });
+
+    it('invalidates invites when their issuer is removed or demoted, and lets admins list and revoke them', async () => {
+      // An admin issues an open admin invite, is removed, and tries to rejoin with it.
+      const open = await json(await api(BEN, '/orgs/acme/invites', { method: 'POST', body: { role: 'admin' } }));
+      expect((await json(await api(ANA, '/orgs/acme/invites'))).invites.map((i: { id: string }) => i.id)).toEqual([open.invite.id]);
+      expect((await api(CY, '/orgs/acme/invites')).status).toBe(403);
+      expect((await api(ANA, '/orgs/acme/members/ben', { method: 'DELETE' })).status).toBe(200);
+      expect((await api(BEN, '/orgs/invites/accept', { method: 'POST', body: { token: open.token } })).status).toBe(404);
+
+      // Invites issued by someone who was later demoted stop working.
+      await seedUser('dee', 'free', 'vnsh_dee');
+      sqlite.prepare("UPDATE org_members SET role = 'admin' WHERE org_id = 'org_acme' AND user_id = 'cy'").run();
+      const fromCy = await json(await api(CY, '/orgs/acme/invites', { method: 'POST', body: {} }));
+      expect((await api(ANA, '/orgs/acme/members/cy', { method: 'PATCH', body: { role: 'member' } })).status).toBe(200);
+      const revoked = await api('vnsh_dee', '/orgs/invites/accept', { method: 'POST', body: { token: fromCy.token } });
+      expect(revoked.status).toBe(410);
+      expect(await revoked.json()).toMatchObject({ code: 'invite_revoked' });
+
+      // Owners revoke pending invites explicitly.
+      const pending = await json(await api(ANA, '/orgs/acme/invites', { method: 'POST', body: {} }));
+      expect((await api(ANA, `/orgs/acme/invites/${pending.invite.id}`, { method: 'DELETE' })).status).toBe(200);
+      expect((await api(ANA, `/orgs/acme/invites/${pending.invite.id}`, { method: 'DELETE' })).status).toBe(404);
+      expect((await api('vnsh_dee', '/orgs/invites/accept', { method: 'POST', body: { token: pending.token } })).status).toBe(404);
     });
 
     it('invites by GitHub username, enforces the invitee, and protects the last owner', async () => {

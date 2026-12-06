@@ -37,8 +37,11 @@ interface InviteRow {
   email: string | null;
   github_username: string | null;
   role: OrgRole;
+  invited_by: string | null;
   expires_at: string;
   accepted_at: string | null;
+  /** Current role of the inviter in the org (null once they left). */
+  inviter_role?: OrgRole | null;
 }
 
 /**
@@ -133,8 +136,11 @@ orgs.post('/orgs/invites/accept', async (c) => {
   }
 
   const invite = await c.env.DB.prepare(`
-    SELECT id, org_id, email, github_username, role, expires_at, accepted_at
-    FROM org_invites WHERE token_hash = ?
+    SELECT i.id, i.org_id, i.email, i.github_username, i.role, i.invited_by, i.expires_at, i.accepted_at,
+           m.role AS inviter_role
+    FROM org_invites i
+    LEFT JOIN org_members m ON m.org_id = i.org_id AND m.user_id = i.invited_by
+    WHERE i.token_hash = ?
   `).bind(await hashApiKey(token)).first<InviteRow>();
   if (!invite) {
     return c.json(structuredError('invite_not_found', 'Invite not found', 404), 404);
@@ -144,6 +150,12 @@ orgs.post('/orgs/invites/accept', async (c) => {
   }
   if (new Date(invite.expires_at).getTime() <= Date.now()) {
     return c.json(structuredError('invite_expired', 'This invite has expired', 410), 410);
+  }
+  // An invite is only as good as its issuer's current rights.
+  const inviterStillAllowed = canManageOrg(invite.inviter_role)
+    && (invite.role !== 'owner' || invite.inviter_role === 'owner');
+  if (!inviterStillAllowed) {
+    return c.json(structuredError('invite_revoked', 'This invite is no longer valid', 410), 410);
   }
   if (!inviteMatchesUser(invite, caller.user)) {
     return c.json(structuredError('invite_not_for_you', 'This invite was issued to another account', 403), 403);
@@ -246,6 +258,38 @@ orgs.post('/orgs/:slug/invites', async (c) => {
   }, 201);
 });
 
+/** GET /orgs/:slug/invites — pending invites (owners and admins). */
+orgs.get('/orgs/:slug/invites', async (c) => {
+  const access = await loadMemberOrg(c);
+  if (!access.ok) return access.response;
+  if (!canManageOrg(access.org.role)) {
+    return c.json(structuredError('org_admin_required', 'Only org owners and admins can list invites', 403), 403);
+  }
+  const result = await c.env.DB.prepare(`
+    SELECT i.id, i.email, i.github_username, i.role, i.expires_at, i.created_at, u.github_username AS invited_by
+    FROM org_invites i LEFT JOIN users u ON u.id = i.invited_by
+    WHERE i.org_id = ? AND i.accepted_at IS NULL AND datetime(i.expires_at) > datetime('now')
+    ORDER BY i.created_at DESC
+  `).bind(access.org.id).all();
+  return c.json({ invites: result.results || [] });
+});
+
+/** DELETE /orgs/:slug/invites/:id — revoke a pending invite (owners and admins). */
+orgs.delete('/orgs/:slug/invites/:id', async (c) => {
+  const access = await loadMemberOrg(c);
+  if (!access.ok) return access.response;
+  if (!canManageOrg(access.org.role)) {
+    return c.json(structuredError('org_admin_required', 'Only org owners and admins can revoke invites', 403), 403);
+  }
+  const deleted = await c.env.DB.prepare(`
+    DELETE FROM org_invites WHERE id = ? AND org_id = ? AND accepted_at IS NULL
+  `).bind(c.req.param('id'), access.org.id).run();
+  if (deleted.meta.changes !== 1) {
+    return c.json(structuredError('invite_not_found', 'Invite not found', 404), 404);
+  }
+  return c.json({ ok: true });
+});
+
 /** PATCH /orgs/:slug/members/:userId — change a member's role. */
 orgs.patch('/orgs/:slug/members/:userId', async (c) => {
   const access = await loadMemberOrg(c);
@@ -315,6 +359,10 @@ orgs.delete('/orgs/:slug/members/:userId', async (c) => {
       UPDATE users SET current_org_id = NULL, updated_at = datetime('now')
       WHERE id = ? AND current_org_id = ?
     `).bind(target.user_id, org.id),
+    // Pending invites they issued die with their membership.
+    c.env.DB.prepare(`
+      DELETE FROM org_invites WHERE org_id = ? AND invited_by = ? AND accepted_at IS NULL
+    `).bind(org.id, target.user_id),
   ]);
   return c.json({ ok: true, org: org.slug, user_id: target.user_id });
 });

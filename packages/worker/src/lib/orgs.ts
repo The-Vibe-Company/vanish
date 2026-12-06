@@ -241,7 +241,8 @@ export async function findOrgForMember(
  * site_channels keeps its (user_id, channel) primary key for backward
  * compatibility, so one user cannot hold the same channel name in two orgs.
  * Returns true when writing (userId, orgId, channel) would silently replace
- * the user's mapping in another org.
+ * the user's live mapping in another org. Mappings whose site expired or was
+ * deleted do not count (they are replaced).
  */
 export async function channelClaimedInOtherOrg(
   env: Env,
@@ -250,8 +251,13 @@ export async function channelClaimedInOtherOrg(
   channel: string,
 ): Promise<boolean> {
   const row = await env.DB.prepare(`
-    SELECT 1 AS claimed FROM site_channels
-    WHERE user_id = ? AND channel = ? AND COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?
+    SELECT 1 AS claimed
+    FROM site_channels sc
+    JOIN sites s ON s.id = sc.site_id
+    WHERE sc.user_id = ? AND sc.channel = ?
+      AND COALESCE(sc.org_id, '${PERSONAL_ORG_PREFIX}' || sc.user_id) != ?
+      AND s.deleted_at IS NULL
+      AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime('now'))
     LIMIT 1
   `).bind(userId, channel, orgId).first<{ claimed: number }>();
   return Boolean(row);

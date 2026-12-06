@@ -71,3 +71,14 @@ export const authMiddleware = createMiddleware<{ Bindings: Env }>(async (c, next
 });
 
 export { hashApiKey } from '../lib/api-key.js';
+
+/**
+ * Service keys belong to an org and act as a plain member; they must never
+ * act as the person who created them (e.g. personal Stripe billing).
+ */
+export const personalKeyOnly = createMiddleware<{ Bindings: Env }>(async (c, next) => {
+  if (c.get('apiKeyKind') === 'service') {
+    return c.json({ error: 'Service keys cannot manage billing', code: 'service_key_forbidden' }, 403);
+  }
+  return next();
+});
