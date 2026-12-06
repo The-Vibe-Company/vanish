@@ -39,7 +39,8 @@ export async function getSiteHealth(env: Env, identifier: string, customHostname
         LEFT JOIN site_channels sc ON sc.org_id = d.org_id AND sc.channel = d.channel
         LEFT JOIN idempotency_keys retired ON retired.owner = d.org_id AND retired.idempotency_key = d.channel
           AND retired.scope = ? AND datetime(retired.expires_at) > datetime('now')
-        JOIN sites s ON s.id = COALESCE(sc.site_id, json_extract(retired.response_json, '$.siteId'))
+        LEFT JOIN sites published ON published.id = sc.site_id AND published.published_at IS NOT NULL
+        JOIN sites s ON s.id = COALESCE(published.id, json_extract(retired.response_json, '$.siteId'))
         LEFT JOIN site_access a ON a.site_id = s.id
         WHERE d.hostname = ? AND d.status = 'active'
       `).bind(RETIRED_CHANNEL_SCOPE, customHostname).first<SiteHealthRow>()

@@ -629,19 +629,30 @@ describe('durable demo public seams', () => {
   });
 
   it('keeps retired slug health unchanged when its owner creates a replacement draft', async () => {
-    const published = await create({ slug: 'retired-health' });
+    const published = await create({ slug: 'retired-health', channel: 'retired-health' });
     await publish(published);
+    sqlite.prepare(`
+      INSERT INTO custom_domains (hostname, user_id, channel, status)
+      VALUES ('retired.example.com', 'owner', 'retired-health', 'active')
+    `).run();
     expect((await call(`/sites/${published.id}`, { method: 'DELETE', key: PRO })).status).toBe(200);
-    const hostProbe = new URL('.vanish/health', published.url).href;
-    const before = await call(hostProbe);
-    expect(before.status).toBe(410);
-    const retiredBody = await before.json();
+    const probes = [
+      new URL('.vanish/health', published.url).href,
+      'https://retired.example.com/.vanish/health',
+      '/sites/retired-health/health',
+    ];
+    const previous = await Promise.all(probes.map(async probe => {
+      const response = await call(probe);
+      expect(response.status).toBe(410);
+      return response.json();
+    }));
 
-    const unpublished = await create({ slug: 'retired-health' });
-    const after = await call(hostProbe);
-    expect(after.status).toBe(410);
-    expect(await after.json()).toEqual(retiredBody);
-    expect(await (await call('/sites/retired-health/health')).json()).toEqual(retiredBody);
+    const unpublished = await create({ slug: 'retired-health', channel: 'retired-health' });
+    for (const [index, probe] of probes.entries()) {
+      const after = await call(probe);
+      expect(after.status).toBe(410);
+      expect(await after.json()).toEqual(previous[index]);
+    }
     const byDraftId = await call(`/sites/${unpublished.id}/health`);
     expect(byDraftId.status).toBe(404);
     expect(await byDraftId.json()).toEqual(await (await call('/sites/unknown/health')).json());

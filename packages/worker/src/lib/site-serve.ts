@@ -32,7 +32,8 @@ export async function serveSite(
 
 /**
  * Resolves and serves a published site if `identifier` matches one; returns
- * `null` ONLY when no published site owns `identifier`. An existing site's
+ * `null` when no published site owns `identifier`. The reserved health path
+ * always returns a health response, including for unknown sites. An existing site's
  * 404/410/access-gate response is returned directly so callers never perform
  * an extra D1 read or fall through to a collection on the site hot path.
  */
