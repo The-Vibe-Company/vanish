@@ -1,36 +1,29 @@
+import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/lib/api-key.js';
-import type { CustomDomain, DomainReservation, Env, Site, SiteFile, User } from '../src/types.js';
+import type { CustomDomain, Env } from '../src/types.js';
+import { createSqliteD1 } from './helpers/sqlite-d1.js';
 
 describe('domain routes', () => {
-  let db: DomainDB;
+  let d1: D1Database;
+  let sqlite: DatabaseSync;
   let env: Env;
   let apiKey: string;
 
   beforeEach(async () => {
-    db = new DomainDB();
+    ({ d1, sqlite } = createSqliteD1());
     apiKey = 'vnsh_pro-user';
-    const user: User = {
-      id: 'pro-user',
-      github_id: null,
-      email: 'pro@example.com',
-      github_username: 'pro',
-      tier: 'pro',
-      stripe_customer_id: null,
-      stripe_subscription_id: null,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    };
-    db.apiKeys.set(await hashApiKey(apiKey), user);
-    db.sites.set('site-one', site('site-one'));
-    db.sites.set('site-two', site('site-two'));
-    db.channels.set('pro-user:client-preview', 'site-one');
-    db.files.set('site-one:index.html', file('site-one', 'objects/one'));
-    db.files.set('site-two:index.html', file('site-two', 'objects/two'));
+    sqlite.prepare(`
+      INSERT INTO users (id, email, github_username, tier) VALUES (?, ?, ?, ?)
+    `).run('pro-user', 'pro@example.com', 'pro', 'pro');
+    sqlite.prepare('INSERT INTO api_keys (key_hash, user_id) VALUES (?, ?)').run(await hashApiKey(apiKey), 'pro-user');
+    seedSite('site-one', 'objects/one');
+    seedSite('site-two', 'objects/two');
+    setChannel('client-preview', 'site-one');
 
     env = {
-      DB: db as unknown as D1Database,
+      DB: d1,
       BUCKET: {
         get: async (key: string) => {
           const body = key === 'objects/two' ? '<h1>two</h1>' : '<h1>one</h1>';
@@ -67,6 +60,7 @@ describe('domain routes', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    sqlite.close();
   });
 
   it('provisions one Pro domain and serves whichever site the stable channel targets', async () => {
@@ -94,7 +88,7 @@ describe('domain routes', () => {
     expect(first.status).toBe(200);
     expect(await first.text()).toBe('<h1>one</h1>');
 
-    db.channels.set('pro-user:client-preview', 'site-two');
+    setChannel('client-preview', 'site-two');
     const second = await call('https://preview.example.com/', { headers: { Host: 'preview.example.com' } });
     expect(second.status).toBe(200);
     expect(await second.text()).toBe('<h1>two</h1>');
@@ -112,8 +106,7 @@ describe('domain routes', () => {
   });
 
   it('rejects custom domains for non-Pro users', async () => {
-    const user = db.apiKeys.values().next().value as User;
-    user.tier = 'free';
+    sqlite.prepare(`UPDATE users SET tier = 'free' WHERE id = 'pro-user'`).run();
     const response = await call('https://vanish.sh/domains', {
       method: 'POST',
       headers: {
@@ -149,7 +142,7 @@ describe('domain routes', () => {
     expect([first.status, second.status].sort()).toEqual([201, 409]);
     const conflict = first.status === 409 ? first : second;
     expect(await conflict.json()).toMatchObject({ code: 'domain_limit_exceeded' });
-    expect(db.domains.size).toBe(1);
+    expect(countDomains()).toBe(1);
   });
 
   it('reserves a vanish.sh namespace and serves a site on its child hostname', async () => {
@@ -262,14 +255,12 @@ describe('domain routes', () => {
   });
 
   it('maps an atomic parent-ownership failure to a stable conflict', async () => {
-    db.reservations.set('studio.vanish.sh', {
-      hostname: 'studio.vanish.sh',
-      slug: 'studio',
-      user_id: 'pro-user',
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+    seedReservation('studio');
+    // The namespace is released after the route resolved its parent but before
+    // the INSERT commits; trg_custom_domains_parent_ownership_insert rejects it.
+    beforeStatementOnce('INSERT INTO custom_domains', () => {
+      sqlite.prepare(`DELETE FROM domain_reservations WHERE hostname = 'studio.vanish.sh'`).run();
     });
-    db.rejectNextDomainParent = true;
 
     const response = await call('https://vanish.sh/domains', {
       method: 'POST',
@@ -288,14 +279,12 @@ describe('domain routes', () => {
   });
 
   it('maps a child inserted during namespace release to namespace_not_empty', async () => {
-    db.reservations.set('studio.vanish.sh', {
-      hostname: 'studio.vanish.sh',
-      slug: 'studio',
-      user_id: 'pro-user',
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+    seedReservation('studio');
+    // A child route commits after the empty-namespace check but before the
+    // DELETE; trg_domain_reservations_children_delete rejects the release.
+    beforeStatementOnce('DELETE FROM domain_reservations', () => {
+      seedChildRoute('portfolio.studio.vanish.sh', 'studio.vanish.sh', true);
     });
-    db.rejectNextParentRemoval = true;
 
     const response = await call('https://vanish.sh/domains/reservation', {
       method: 'DELETE',
@@ -307,7 +296,13 @@ describe('domain routes', () => {
   });
 
   it('queues provider cleanup when deletion wins the provisioning race', async () => {
-    db.markDeletingOnProviderCommit = true;
+    // A concurrent DELETE marks the row as deleting right before the
+    // provisioning result is committed.
+    beforeStatementOnce('SET provider_hostname_id = ?, status = ?', () => {
+      sqlite.prepare(`
+        UPDATE custom_domains SET status = 'deleting' WHERE hostname = 'race.example.com'
+      `).run();
+    });
 
     const response = await call('https://vanish.sh/domains', {
       method: 'POST',
@@ -320,7 +315,7 @@ describe('domain routes', () => {
 
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: 'domain_creation_cancelled' });
-    expect(db.domains.get('race.example.com')).toMatchObject({
+    expect(getDomain('race.example.com')).toMatchObject({
       status: 'deleting',
       provider_hostname_id: 'cf-host-race.example.com',
     });
@@ -339,7 +334,11 @@ describe('domain routes', () => {
       }),
     });
     expect(created.status).toBe(201);
-    db.rejectNextParentRemoval = true;
+    // A child route commits after the empty-domain check but before the
+    // deleting mark; trg_custom_domains_children_deleting rejects it.
+    beforeStatementOnce("SET status = 'deleting'", () => {
+      seedChildRoute('portfolio.studio.example.com', 'studio.example.com', false);
+    });
 
     const response = await call('https://vanish.sh/domains/studio.example.com', {
       method: 'DELETE',
@@ -353,276 +352,78 @@ describe('domain routes', () => {
   async function call(url: string, init?: RequestInit): Promise<Response> {
     const pending: Promise<unknown>[] = [];
     const response = await worker.fetch(new Request(url, init), env, {
-      waitUntil: promise => pending.push(Promise.resolve(promise)),
+      waitUntil: (promise: Promise<unknown>) => pending.push(Promise.resolve(promise)),
       passThroughOnException: () => undefined,
     } as unknown as ExecutionContext);
     await Promise.all(pending);
     return response;
   }
+
+  function seedSite(id: string, r2Key: string) {
+    const now = new Date().toISOString();
+    sqlite.prepare(`
+      INSERT INTO sites (
+        id, user_id, name, root_path, size_bytes, file_count, expected_file_count,
+        expires_at, published_at, created_at
+      ) VALUES (?, 'pro-user', ?, 'index.html', 12, 1, 1, ?, ?, ?)
+    `).run(id, id, new Date(Date.now() + 3_600_000).toISOString(), now, now);
+    sqlite.prepare(`
+      INSERT INTO site_files (site_id, path, content_type, size_bytes, r2_key)
+      VALUES (?, 'index.html', 'text/html', 12, ?)
+    `).run(id, r2Key);
+  }
+
+  function setChannel(channel: string, siteId: string) {
+    sqlite.prepare(`
+      INSERT INTO site_channels (user_id, channel, site_id) VALUES ('pro-user', ?, ?)
+      ON CONFLICT (user_id, channel) DO UPDATE SET site_id = excluded.site_id
+    `).run(channel, siteId);
+  }
+
+  function seedReservation(slug: string) {
+    sqlite.prepare(`
+      INSERT INTO domain_reservations (hostname, slug, user_id) VALUES (?, ?, 'pro-user')
+    `).run(`${slug}.vanish.sh`, slug);
+  }
+
+  function seedChildRoute(hostname: string, parentHostname: string, managedDns: boolean) {
+    sqlite.prepare(`
+      INSERT INTO custom_domains (hostname, user_id, channel, parent_hostname, managed_dns, status)
+      VALUES (?, 'pro-user', 'client-preview', ?, ?, 'active')
+    `).run(hostname, parentHostname, managedDns ? 1 : 0);
+  }
+
+  function getDomain(hostname: string): CustomDomain | undefined {
+    const row = sqlite.prepare('SELECT * FROM custom_domains WHERE hostname = ?').get(hostname);
+    return row ? { ...row } as unknown as CustomDomain : undefined;
+  }
+
+  function countDomains(): number {
+    const row = sqlite.prepare('SELECT COUNT(*) AS count FROM custom_domains').get() as { count: number };
+    return Number(row.count);
+  }
+
+  /**
+   * Runs `concurrentWrite` right before the first D1 statement whose SQL
+   * contains `pattern` executes, simulating another request committing between
+   * the route's preflight reads and its guarded write. The real schema
+   * constraints and triggers decide the outcome.
+   */
+  function beforeStatementOnce(pattern: string, concurrentWrite: () => void) {
+    const prepare = d1.prepare.bind(d1);
+    let fired = false;
+    d1.prepare = (sql: string) => {
+      const statement = prepare(sql);
+      if (fired || !sql.replace(/\s+/g, ' ').includes(pattern)) return statement;
+      const run = statement.run.bind(statement);
+      statement.run = (async () => {
+        if (!fired) {
+          fired = true;
+          concurrentWrite();
+        }
+        return run();
+      }) as typeof statement.run;
+      return statement;
+    };
+  }
 });
-
-class DomainDB {
-  apiKeys = new Map<string, User>();
-  sites = new Map<string, Site>();
-  channels = new Map<string, string>();
-  files = new Map<string, SiteFile>();
-  domains = new Map<string, CustomDomain>();
-  reservations = new Map<string, DomainReservation>();
-  rejectNextDomainParent = false;
-  rejectNextParentRemoval = false;
-  markDeletingOnProviderCommit = false;
-
-  prepare(sql: string): DomainStatement {
-    return new DomainStatement(this, sql.replace(/\s+/g, ' ').trim());
-  }
-}
-
-class DomainStatement {
-  private args: unknown[] = [];
-
-  constructor(private db: DomainDB, private sql: string) {}
-
-  bind(...args: unknown[]): this {
-    this.args = args;
-    return this;
-  }
-
-  async first<T>(): Promise<T | null> {
-    if (this.sql.includes('FROM api_keys ak JOIN users u')) {
-      return (this.db.apiKeys.get(String(this.args[0])) || null) as T | null;
-    }
-    if (this.sql.includes('FROM site_channels sc JOIN sites s')) {
-      const [userId, channel] = this.args as [string, string];
-      const siteId = this.db.channels.get(`${userId}:${channel}`);
-      return (siteId ? this.db.sites.get(siteId) || null : null) as T | null;
-    }
-    if (this.sql.includes('SELECT COUNT(*) AS count FROM custom_domains')) {
-      const userId = String(this.args[0]);
-      const parentHostname = this.sql.includes('parent_hostname = ?') ? String(this.args[1]) : null;
-      return {
-        count: Array.from(this.db.domains.values()).filter(domain =>
-          domain.user_id === userId &&
-          domain.status !== 'deleting' &&
-          (this.sql.includes('parent_hostname IS NOT NULL') ? domain.parent_hostname !== null : true) &&
-          (this.sql.includes('parent_hostname IS NULL') ? domain.parent_hostname === null : true) &&
-          (parentHostname ? domain.parent_hostname === parentHostname : true)
-        ).length,
-      } as T;
-    }
-    if (this.sql.includes('SELECT hostname FROM domain_reservations WHERE user_id = ? AND hostname = ?')) {
-      const [userId, hostname] = this.args as [string, string];
-      const reservation = this.db.reservations.get(hostname);
-      return (reservation?.user_id === userId ? { hostname } : null) as T | null;
-    }
-    if (this.sql.includes('FROM domain_reservations WHERE user_id = ?')) {
-      const userId = String(this.args[0]);
-      return (Array.from(this.db.reservations.values()).find(item => item.user_id === userId) || null) as T | null;
-    }
-    if (this.sql.includes('SELECT id FROM sites') && this.sql.includes('(id = ? OR slug = ?)')) {
-      const [id, slug] = this.args as [string, string];
-      return (Array.from(this.db.sites.values()).find(site =>
-        site.deleted_at === null && (site.id === id || site.slug === slug)
-      ) || null) as T | null;
-    }
-    if (this.sql.includes('SELECT hostname FROM custom_domains') && this.sql.includes('parent_hostname IS NULL')) {
-      const [userId, hostname] = this.args as [string, string];
-      const domain = this.db.domains.get(hostname);
-      return (domain?.user_id === userId && domain.parent_hostname === null
-        ? { hostname: domain.hostname }
-        : null) as T | null;
-    }
-    if (this.sql.includes('FROM custom_domains WHERE user_id = ? AND hostname = ?')) {
-      const [userId, hostname] = this.args as [string, string];
-      const domain = this.db.domains.get(hostname);
-      return (domain?.user_id === userId ? domain : null) as T | null;
-    }
-    if (this.sql.includes('SELECT s.id FROM custom_domains d')) {
-      const hostname = String(this.args[0]);
-      const domain = this.db.domains.get(hostname);
-      if (!domain || domain.status !== 'active') return null;
-      const siteId = this.db.channels.get(`${domain.user_id}:${domain.channel}`);
-      return (siteId ? { id: siteId } : null) as T | null;
-    }
-    if (this.sql.includes('FROM sites WHERE id = ?') && this.sql.includes('published_at IS NOT NULL')) {
-      return (this.db.sites.get(String(this.args[0])) || null) as T | null;
-    }
-    if (this.sql.includes('FROM site_access')) return null;
-    if (this.sql.includes('FROM site_files WHERE site_id = ? AND path = ?')) {
-      return (this.db.files.get(`${String(this.args[0])}:${String(this.args[1])}`) || null) as T | null;
-    }
-    throw new Error(`Unhandled first query: ${this.sql}`);
-  }
-
-  async all<T>(): Promise<{ results: T[] }> {
-    if (this.sql.includes('FROM custom_domains WHERE user_id = ?')) {
-      const userId = String(this.args[0]);
-      return { results: Array.from(this.db.domains.values()).filter(domain => domain.user_id === userId) as T[] };
-    }
-    throw new Error(`Unhandled all query: ${this.sql}`);
-  }
-
-  async run(): Promise<void> {
-    if (this.sql.includes('UPDATE api_keys SET last_used_at')) return;
-    if (this.sql.includes('INSERT INTO custom_domains')) {
-      const [hostname, userId, channel, parentHostname, managedDns, createdAt, updatedAt] = this.args as [
-        string, string, string, string | null, number, string, string,
-      ];
-      if (this.db.rejectNextDomainParent) {
-        this.db.rejectNextDomainParent = false;
-        throw new Error('domain_parent_not_owned');
-      }
-      if (this.db.domains.has(hostname)) throw new Error('UNIQUE constraint failed');
-      if (Array.from(this.db.domains.values()).some(domain =>
-        domain.user_id === userId &&
-        domain.status !== 'deleting' &&
-        domain.parent_hostname === null &&
-        parentHostname === null
-      )) {
-        throw new Error('UNIQUE constraint failed: custom_domains.user_id');
-      }
-      this.db.domains.set(hostname, {
-        hostname,
-        user_id: userId,
-        channel,
-        parent_hostname: parentHostname,
-        managed_dns: managedDns,
-        provider_hostname_id: null,
-        status: 'pending_dns',
-        dns_records: '[]',
-        last_error: null,
-        verified_at: null,
-        grace_expires_at: null,
-        created_at: createdAt,
-        updated_at: updatedAt,
-      });
-      return;
-    }
-    if (this.sql.includes('INSERT INTO domain_reservations')) {
-      const [hostname, slug, userId, createdAt, updatedAt] = this.args as [string, string, string, string, string];
-      if (this.db.reservations.has(hostname) || Array.from(this.db.reservations.values()).some(item => item.user_id === userId)) {
-        throw new Error('UNIQUE constraint failed');
-      }
-      this.db.reservations.set(hostname, {
-        hostname,
-        slug,
-        user_id: userId,
-        created_at: createdAt,
-        updated_at: updatedAt,
-      });
-      return;
-    }
-    if (this.sql.includes('DELETE FROM domain_reservations')) {
-      if (this.db.rejectNextParentRemoval) {
-        this.db.rejectNextParentRemoval = false;
-        throw new Error('domain_parent_not_empty');
-      }
-      const [userId, hostname] = this.args as [string, string];
-      const reservation = this.db.reservations.get(hostname);
-      if (reservation?.user_id === userId) this.db.reservations.delete(hostname);
-      return;
-    }
-    if (this.sql.includes("UPDATE custom_domains SET status = 'deleting'")) {
-      if (this.db.rejectNextParentRemoval) {
-        this.db.rejectNextParentRemoval = false;
-        throw new Error('domain_parent_not_empty');
-      }
-      const [hostname, userId] = this.args as [string, string];
-      const domain = this.db.domains.get(hostname);
-      if (domain?.user_id === userId && domain.status !== 'deleting') {
-        domain.status = 'deleting';
-      }
-      return;
-    }
-    if (this.sql.includes('DELETE FROM custom_domains')) {
-      const [hostname, userId] = this.args as [string, string];
-      const domain = this.db.domains.get(hostname);
-      if (domain?.user_id === userId && domain.status === 'deleting') {
-        this.db.domains.delete(hostname);
-      }
-      return;
-    }
-    if (
-      this.sql.includes('UPDATE custom_domains SET provider_hostname_id = ?') &&
-      this.sql.includes('Provisioning completed after deletion was requested')
-    ) {
-      const [providerId, hostname, userId] = this.args as [string, string, string];
-      const domain = this.db.domains.get(hostname);
-      if (domain?.user_id === userId && domain.status === 'deleting') {
-        domain.provider_hostname_id = providerId;
-        domain.last_error = 'Provisioning completed after deletion was requested';
-        return { meta: { changes: 1 } };
-      }
-      return { meta: { changes: 0 } };
-    }
-    if (this.sql.includes('UPDATE custom_domains SET provider_hostname_id = ?')) {
-      const [providerId, status, dnsRecords, error, verifiedStatus, hostname, userId] = this.args as [
-        string,
-        CustomDomain['status'],
-        string,
-        string | null,
-        CustomDomain['status'],
-        string,
-        string,
-      ];
-      const domain = this.db.domains.get(hostname);
-      if (this.db.markDeletingOnProviderCommit && domain) {
-        this.db.markDeletingOnProviderCommit = false;
-        domain.status = 'deleting';
-      }
-      if (!domain || domain.user_id !== userId || domain.status === 'deleting') {
-        return { meta: { changes: 0 } };
-      }
-      Object.assign(domain, {
-        provider_hostname_id: providerId,
-        status,
-        dns_records: dnsRecords,
-        last_error: error,
-        verified_at: verifiedStatus === 'active' ? new Date().toISOString() : null,
-      });
-      return { meta: { changes: 1 } };
-    }
-    if (
-      this.sql.includes("UPDATE custom_domains SET status = 'error'") &&
-      this.sql.includes("status != 'deleting'")
-    ) {
-      const [message, hostname, userId] = this.args as [string, string, string];
-      const domain = this.db.domains.get(hostname);
-      if (domain?.user_id === userId && domain.status !== 'deleting') {
-        domain.status = 'error';
-        domain.last_error = message;
-        return { meta: { changes: 1 } };
-      }
-      return { meta: { changes: 0 } };
-    }
-    throw new Error(`Unhandled run query: ${this.sql}`);
-  }
-}
-
-function site(id: string): Site {
-  return {
-    id,
-    user_id: 'pro-user',
-    name: id,
-    root_path: 'index.html',
-    slug: null,
-    upload_token: null,
-    size_bytes: 12,
-    file_count: 1,
-    expected_file_count: 1,
-    expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-    published_at: new Date().toISOString(),
-    created_at: new Date().toISOString(),
-    deleted_at: null,
-  };
-}
-
-function file(siteId: string, r2Key: string): SiteFile {
-  return {
-    site_id: siteId,
-    path: 'index.html',
-    content_type: 'text/html',
-    size_bytes: 12,
-    r2_key: r2Key,
-    created_at: new Date().toISOString(),
-  };
-}

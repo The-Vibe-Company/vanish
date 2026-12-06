@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import { customAlphabet, nanoid } from 'nanoid';
 import type { Context } from 'hono';
 import type { Bundle, BundleFile, Env, Tier } from '../types.js';
-import { ALLOWED_IMAGE_EXTENSIONS, BLOCKED_EXTENSIONS, TIER_LIMITS } from '../types.js';
+import { ALLOWED_IMAGE_EXTENSIONS, BLOCKED_EXTENSIONS, TIER_LIMITS, isPaidTier } from '../types.js';
+import { orgOwnsResource, requestOrgId } from '../lib/orgs.js';
 import { calculateExpiry, isExpired } from '../lib/expiry.js';
 import { guessContentType } from '../lib/content-type.js';
 import { ensureStorageAvailable } from '../lib/storage.js';
@@ -94,12 +95,12 @@ bundles.post('/bundles', rateLimitMiddleware, async (c) => {
     }
   }
 
-  const quota = await ensureStorageAvailable(c.env, tier, user?.id || null, totalBytes);
+  const quota = await ensureStorageAvailable(c.env, tier, requestOrgId(c), totalBytes);
   if (!quota.ok) {
     return c.json({
       ...structuredError('storage_quota_exceeded', quota.error, 413, {
         limits: { maxTotalBytes: quota.maxTotalBytes, usedBytes: quota.usedBytes },
-        upgradeRequired: tier !== 'pro',
+        upgradeRequired: !isPaidTier(tier),
       }),
       maxTotalBytes: quota.maxTotalBytes,
       usedBytes: quota.usedBytes,
@@ -131,9 +132,9 @@ bundles.post('/bundles', rateLimitMiddleware, async (c) => {
   try {
     const statements: D1PreparedStatement[] = [
       c.env.DB.prepare(`
-        INSERT INTO bundles (id, user_id, name, upload_token, size_bytes, file_count, expected_file_count, expires_at)
-        VALUES (?, ?, ?, ?, 0, 0, ?, ?)
-      `).bind(id, user?.id || null, name, uploadToken, plannedFileCount, expiresAt),
+        INSERT INTO bundles (id, user_id, org_id, name, upload_token, size_bytes, file_count, expected_file_count, expires_at)
+        VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
+      `).bind(id, user?.id || null, requestOrgId(c), name, uploadToken, plannedFileCount, expiresAt),
     ];
 
     if (idempotencyKey) {
@@ -214,7 +215,7 @@ bundles.put('/bundles/:id/files', async (c) => {
     return c.json({
       ...structuredError('file_too_large', `File too large for ${auth.tier} tier.`, 413, {
         limits: { maxBytes: limits.maxFileSize },
-        upgradeRequired: auth.tier !== 'pro',
+        upgradeRequired: !isPaidTier(auth.tier),
       }),
       maxBytes: limits.maxFileSize,
     }, 413);
@@ -226,14 +227,14 @@ bundles.put('/bundles/:id/files', async (c) => {
   `).bind(bundle.id, path).first<{ size_bytes: number }>();
 
   const nextBundleSize = bundle.size_bytes - (existingFile?.size_bytes || 0) + size;
-  const quota = await ensureStorageAvailable(c.env, auth.tier, auth.userId, nextBundleSize, {
+  const quota = await ensureStorageAvailable(c.env, auth.tier, auth.orgId, nextBundleSize, {
     excludeBundleId: bundle.id,
   });
   if (!quota.ok) {
     return c.json({
       ...structuredError('storage_quota_exceeded', quota.error, 413, {
         limits: { maxTotalBytes: quota.maxTotalBytes, usedBytes: quota.usedBytes },
-        upgradeRequired: auth.tier !== 'pro',
+        upgradeRequired: !isPaidTier(auth.tier),
       }),
       maxTotalBytes: quota.maxTotalBytes,
       usedBytes: quota.usedBytes,
@@ -388,14 +389,14 @@ bundles.post('/bundles/:id/publish', async (c) => {
     ), 400);
   }
 
-  const quota = await ensureStorageAvailable(c.env, auth.tier, auth.userId, freshBundle.size_bytes, {
+  const quota = await ensureStorageAvailable(c.env, auth.tier, auth.orgId, freshBundle.size_bytes, {
     excludeBundleId: bundle.id,
   });
   if (!quota.ok) {
     return c.json({
       ...structuredError('storage_quota_exceeded', quota.error, 413, {
         limits: { maxTotalBytes: quota.maxTotalBytes, usedBytes: quota.usedBytes },
-        upgradeRequired: auth.tier !== 'pro',
+        upgradeRequired: !isPaidTier(auth.tier),
       }),
       maxTotalBytes: quota.maxTotalBytes,
       usedBytes: quota.usedBytes,
@@ -452,17 +453,17 @@ bundles.get('/bundles', async (c) => {
   const activeOnly = c.req.query('active') !== 'false';
 
   let query = `
-    SELECT id, user_id, name, upload_token, size_bytes, file_count, expected_file_count,
+    SELECT id, user_id, org_id, name, upload_token, size_bytes, file_count, expected_file_count,
            expires_at, published_at, created_at, deleted_at
     FROM bundles
-    WHERE user_id = ?
+    WHERE org_id = ?
   `;
   if (activeOnly) {
     query += ` AND deleted_at IS NULL AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))`;
   }
   query += ` ORDER BY created_at DESC LIMIT ? OFFSET ?`;
 
-  const result = await c.env.DB.prepare(query).bind(user.id, limit, offset).all<Bundle>();
+  const result = await c.env.DB.prepare(query).bind(requestOrgId(c), limit, offset).all<Bundle>();
   return c.json({ bundles: (result.results || []).map(bundleToJson(c.env.BASE_URL)), limit, offset });
 });
 
@@ -476,8 +477,8 @@ bundles.get('/bundles/:id', async (c) => {
   if (!bundle) {
     return c.json(structuredError('bundle_not_found', 'Bundle not found', 404), 404);
   }
-  if (bundle.user_id !== user.id) {
-    return c.json(structuredError('not_authorized', 'Not authorized', 403), 403);
+  if (!orgOwnsResource(c.get('org'), bundle)) {
+    return c.json(structuredError('bundle_not_found', 'Bundle not found', 404), 404);
   }
 
   const files = await listBundleFiles(c.env, bundle.id);
@@ -496,8 +497,10 @@ bundles.delete('/bundles/:id', async (c) => {
   if (bundle.user_id && !user && !tokenCanDeleteDraft) {
     return c.json(structuredError('auth_required', 'Authentication required', 401), 401);
   }
-  if (bundle.user_id !== user?.id && !tokenCanDeleteDraft) {
-    return c.json(structuredError('not_authorized', 'Not authorized', 403), 403);
+  if (!orgOwnsResource(c.get('org'), bundle) && !tokenCanDeleteDraft) {
+    return bundle.user_id
+      ? c.json(structuredError('bundle_not_found', 'Bundle not found', 404), 404)
+      : c.json(structuredError('not_authorized', 'Not authorized', 403), 403);
   }
 
   await deleteBundleObjectsAndMarkDeleted(c.env, bundle.id);
@@ -569,17 +572,18 @@ bundles.get('/b/:id', async (c) => {
 function authorizeBundleMutation(
   c: AppContext,
   bundle: Bundle,
-): { ok: true; tier: Tier; userId: string | null } | { ok: false; error: string; code: string; status: 401 | 403 } {
+): { ok: true; tier: Tier; userId: string | null; orgId: string | null } | { ok: false; error: string; code: string; status: 401 | 404 } {
   const user = c.get('user');
+  const org = c.get('org');
 
   if (bundle.user_id) {
-    if (!user) {
+    if (!user || !org) {
       return { ok: false, error: 'Authentication required', code: 'auth_required', status: 401 };
     }
-    if (user.id !== bundle.user_id) {
-      return { ok: false, error: 'Not authorized', code: 'not_authorized', status: 403 };
+    if (!orgOwnsResource(org, bundle)) {
+      return { ok: false, error: 'Bundle not found', code: 'bundle_not_found', status: 404 };
     }
-    return { ok: true, tier: user.tier, userId: user.id };
+    return { ok: true, tier: c.get('tier'), userId: user.id, orgId: org.id };
   }
 
   const token = c.req.header('X-Bundle-Token');
@@ -587,14 +591,14 @@ function authorizeBundleMutation(
     return { ok: false, error: 'Bundle token required', code: 'bundle_token_required', status: 401 };
   }
 
-  return { ok: true, tier: 'anonymous', userId: null };
+  return { ok: true, tier: 'anonymous', userId: null, orgId: null };
 }
 
 async function getBundlePublishIdempotencyOwner(c: AppContext, bundle: Bundle): Promise<string | null> {
   const user = c.get('user');
 
   if (bundle.user_id) {
-    if (user?.id !== bundle.user_id) {
+    if (!user || !orgOwnsResource(c.get('org'), bundle)) {
       return null;
     }
     return getIdempotencyOwner(user, c.req.header('CF-Connecting-IP') || null, c.req.header('X-Forwarded-For') || null);
@@ -613,7 +617,7 @@ async function getBundlePublishIdempotencyOwner(c: AppContext, bundle: Bundle): 
 
 async function getBundle(env: Env, id: string): Promise<Bundle | null> {
   return env.DB.prepare(`
-    SELECT id, user_id, name, upload_token, size_bytes, file_count, expected_file_count,
+    SELECT id, user_id, org_id, name, upload_token, size_bytes, file_count, expected_file_count,
            expires_at, published_at, created_at, deleted_at
     FROM bundles
     WHERE id = ? AND deleted_at IS NULL
@@ -622,7 +626,7 @@ async function getBundle(env: Env, id: string): Promise<Bundle | null> {
 
 async function getPublishedBundle(env: Env, id: string): Promise<Bundle | null> {
   return env.DB.prepare(`
-    SELECT id, user_id, name, upload_token, size_bytes, file_count, expected_file_count,
+    SELECT id, user_id, org_id, name, upload_token, size_bytes, file_count, expected_file_count,
            expires_at, published_at, created_at, deleted_at
     FROM bundles
     WHERE id = ?

@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
 import { nanoid } from 'nanoid';
 import type { Env } from '../types.js';
-import { TIER_LIMITS, BLOCKED_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS } from '../types.js';
+import { TIER_LIMITS, BLOCKED_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS, isPaidTier } from '../types.js';
+import { requestOrgId } from '../lib/orgs.js';
 import { calculateExpiry } from '../lib/expiry.js';
 import { guessContentType } from '../lib/content-type.js';
 import { getActiveStorageBytes } from '../lib/storage.js';
@@ -83,7 +84,7 @@ upload.post('/upload', async (c) => {
     return c.json({
       ...structuredError('file_too_large', `File too large. Max ${maxMB}MB for ${tier} tier.`, 413, {
         limits: { maxBytes: limits.maxFileSize },
-        upgradeRequired: tier !== 'pro',
+        upgradeRequired: !isPaidTier(tier),
       }),
       maxBytes: limits.maxFileSize,
     }, 413);
@@ -91,15 +92,16 @@ upload.post('/upload', async (c) => {
   const { body, size } = requestBody;
 
   // Check total storage quota
-  if (limits.maxTotalStorage && user) {
-    const currentUsage = await getActiveStorageBytes(c.env, user.id);
+  const orgId = requestOrgId(c);
+  if (limits.maxTotalStorage && orgId) {
+    const currentUsage = await getActiveStorageBytes(c.env, orgId);
     if (currentUsage + size > limits.maxTotalStorage) {
       const maxMB = Math.round(limits.maxTotalStorage / (1024 * 1024));
       const usedMB = Math.round(currentUsage / (1024 * 1024));
       return c.json({
         ...structuredError('storage_quota_exceeded', `Storage quota exceeded. ${usedMB}MB used of ${maxMB}MB for ${tier} tier.`, 413, {
           limits: { maxTotalBytes: limits.maxTotalStorage, usedBytes: currentUsage },
-          upgradeRequired: tier !== 'pro',
+          upgradeRequired: !isPaidTier(tier),
         }),
         maxTotalBytes: limits.maxTotalStorage,
         usedBytes: currentUsage,
@@ -182,9 +184,9 @@ upload.post('/upload', async (c) => {
 
     // Record in D1
     const insertUpload = c.env.DB.prepare(`
-      INSERT INTO uploads (id, user_id, filename, content_type, size_bytes, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).bind(id, user?.id || null, filename, contentType, size, expiresAt);
+      INSERT INTO uploads (id, user_id, org_id, filename, content_type, size_bytes, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).bind(id, user?.id || null, orgId, filename, contentType, size, expiresAt);
     if (preparedAccess?.ok) {
       await c.env.DB.batch([insertUpload, preparedAccess.statement]);
     } else {

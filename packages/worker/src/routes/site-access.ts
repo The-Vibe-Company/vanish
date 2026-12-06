@@ -22,6 +22,7 @@ import {
   type AccessSubject,
 } from '../lib/site-access.js';
 import { getSiteByIdentifier } from './sites.js';
+import { orgOwnsResource } from '../lib/orgs.js';
 
 type AppContext = Context<{ Bindings: Env }>;
 
@@ -276,13 +277,13 @@ async function getOwnedSubject(
   if (kind === 'site') {
     const site = await getSiteByIdentifier(c.env, c.req.param('id') || '');
     if (!site) return { ok: false, error: 'Site not found', code: 'site_not_found', status: 404 };
-    if (site.user_id !== user.id) return { ok: false, error: 'Not authorized', code: 'forbidden', status: 403 };
+    if (!orgOwnsResource(c.get('org'), site)) return { ok: false, error: 'Site not found', code: 'site_not_found', status: 404 };
     return { ok: true, subject: { kind: 'site', id: site.id }, published: Boolean(site.published_at) };
   }
 
   const upload = await getLiveUpload(c.env, (c.req.param('id') || '').replace(/\.[^.]+$/, ''));
   if (!upload) return { ok: false, error: 'File not found', code: 'file_not_found', status: 404 };
-  if (upload.user_id !== user.id) return { ok: false, error: 'Not authorized', code: 'forbidden', status: 403 };
+  if (!orgOwnsResource(c.get('org'), upload)) return { ok: false, error: 'File not found', code: 'file_not_found', status: 404 };
   return { ok: true, subject: { kind: 'upload', id: upload.id }, published: true };
 }
 

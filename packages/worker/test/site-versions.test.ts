@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index.js';
 import { handleCleanup } from '../src/cron/cleanup.js';
 import { hashApiKey } from '../src/lib/api-key.js';
+import { personalOrgId } from '../src/lib/orgs.js';
 import { getActiveStorageBytes } from '../src/lib/storage.js';
 import {
   buildRollbackSiteVersionStatements,
@@ -453,7 +454,7 @@ describe('site deploy history and rollback', () => {
     const { published: p1 } = await publishNewSite(FREE_KEY, { 'index.html': v1Body });
 
     // Only v1 exists and matches live site -> versionsBytes = 0, total storage = 1000.
-    expect(await getActiveStorageBytes(env, 'free-user')).toBe(1000);
+    expect(await getActiveStorageBytes(env, personalOrgId('free-user'))).toBe(1000);
     const me1 = await (await fetchWorker('/me', { headers: { Authorization: `Bearer ${FREE_KEY}` } })).json() as {
       stats: { site_bytes: number; site_versions_bytes: number; total_bytes: number };
       limits: { versionsKept: number };
@@ -465,7 +466,7 @@ describe('site deploy history and rollback', () => {
 
     // Replace with v2 -> live = 2000, non-live retained v1 = 1000, total = 3000.
     await replaceSite(FREE_KEY, p1.id, { 'index.html': v2Body });
-    expect(await getActiveStorageBytes(env, 'free-user')).toBe(3000);
+    expect(await getActiveStorageBytes(env, personalOrgId('free-user'))).toBe(3000);
     const me2 = await (await fetchWorker('/me', { headers: { Authorization: `Bearer ${FREE_KEY}` } })).json() as {
       stats: { site_bytes: number; site_versions_bytes: number; total_bytes: number };
     };
@@ -479,7 +480,7 @@ describe('site deploy history and rollback', () => {
       headers: { Authorization: `Bearer ${FREE_KEY}` },
     });
     expect(rb.status).toBe(200);
-    expect(await getActiveStorageBytes(env, 'free-user')).toBe(3000);
+    expect(await getActiveStorageBytes(env, personalOrgId('free-user'))).toBe(3000);
   });
 
   it('enforces quota including retained non-live versions and credits bytes freed by pruning', async () => {
@@ -499,7 +500,7 @@ describe('site deploy history and rollback', () => {
     sqlite.prepare('UPDATE site_versions SET size_bytes = ? WHERE site_id = ?').run(2 * 1024 * 1024, p1.id);
     sqlite.prepare('UPDATE site_version_files SET size_bytes = ?').run(2 * 1024 * 1024);
 
-    expect(await getActiveStorageBytes(env, 'free-user')).toBe(freeLimit);
+    expect(await getActiveStorageBytes(env, personalOrgId('free-user'))).toBe(freeLimit);
 
     // Replacing with a 3 MB v4 exceeds 50 MB even after pruning v1 (2 MB): 50 - 2 + 3 = 51 > 50 -> 413!
     const tooLarge = await fetchWorker(`/sites/${p1.id}/replacements`, {
@@ -601,14 +602,14 @@ describe('site deploy history and rollback', () => {
     expect((await fetchWorker(`/sites/${p1.id}/versions`)).status).toBe(401);
     expect((await fetchWorker(`/sites/${p1.id}/versions/1/rollback`, { method: 'POST' })).status).toBe(401);
 
-    // Non-owner
+    // Non-member (different org) receives 404 site_not_found matching routes/sites.ts
     expect((await fetchWorker(`/sites/${p1.id}/versions`, {
       headers: { Authorization: `Bearer ${OTHER_KEY}` },
-    })).status).toBe(403);
+    })).status).toBe(404);
     expect((await fetchWorker(`/sites/${p1.id}/versions/1/rollback`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${OTHER_KEY}` },
-    })).status).toBe(403);
+    })).status).toBe(404);
 
     // Missing site
     expect((await fetchWorker('/sites/does-not-exist/versions', {
@@ -926,7 +927,8 @@ describe('site deploy history and rollback', () => {
 
     expect(sqlite.prepare('SELECT COUNT(*) AS c FROM site_versions WHERE site_id = ?').get(p1.id)).toEqual({ c: 6 });
 
-    // Downgrade user from Pro (20 kept) to Free (3 kept)
+    // Downgrade personal org plan from Pro (20 kept) to Free (3 kept)
+    sqlite.prepare("UPDATE orgs SET plan = 'free' WHERE id = ?").run(personalOrgId('pro-user'));
     sqlite.prepare("UPDATE users SET tier = 'free' WHERE id = 'pro-user'").run();
 
     // Next replace (v7) prunes v1..v4 down to 3 kept versions: [7, 6, 5]
@@ -997,6 +999,74 @@ describe('site deploy history and rollback', () => {
     expect(await (await fetchWorker('/s/routed-demo/about')).text()).toBe('<h1>about-v1</h1>');
     expect(await (await fetchWorker('/s/routed-demo/legacy/old')).text()).toBe('<h1>about-v1</h1>');
     expect(await (await fetchWorker('/s/routed-demo/client/route')).text()).toBe('<h1>spa-v1</h1>');
+  });
+
+  it('allows two members of one org to share version history, rollback, and unlimited tier (50 kept) while blocking outsiders with 404', async () => {
+    // Seed a team org on the unlimited plan with two members (alice = owner, bob = member) plus an outsider (other-user).
+    const aliceKey = 'vnsh_org_alice_versions_key';
+    const bobKey = 'vnsh_org_bob_versions_key';
+    sqlite.prepare("INSERT INTO users (id, github_username, tier) VALUES ('alice', 'alice', 'free'), ('bob', 'bob', 'free')").run();
+    sqlite.prepare("INSERT INTO orgs (id, slug, name, plan, personal) VALUES ('org_tvc', 'tvc', 'The Vibe Company', 'unlimited', 0)").run();
+    sqlite.prepare("INSERT INTO org_members (org_id, user_id, role) VALUES ('org_tvc', 'alice', 'owner'), ('org_tvc', 'bob', 'member')").run();
+    sqlite.prepare("INSERT INTO api_keys (key_hash, user_id, org_id, source, kind) VALUES (?, 'alice', 'org_tvc', 'cli', 'personal')").run(await hashApiKey(aliceKey));
+    sqlite.prepare("INSERT INTO api_keys (key_hash, user_id, org_id, source, kind) VALUES (?, 'bob', 'org_tvc', 'cli', 'personal')").run(await hashApiKey(bobKey));
+
+    // Alice publishes v1 and replaces with v2 inside org_tvc
+    const { published: p1 } = await publishNewSite(aliceKey, { 'index.html': '<h1>org-v1</h1>' }, {
+      slug: 'tvc-tender',
+      label: 'alice v1',
+    });
+    await replaceSite(aliceKey, 'tvc-tender', { 'index.html': '<h1>org-v2</h1>' }, { label: 'alice v2' });
+
+    // Bob (another member of org_tvc) can list versions, sees unlimited versionsKept = 50, and sees org storage in GET /me
+    const bobListRes = await fetchWorker(`/sites/${p1.id}/versions`, {
+      headers: { Authorization: `Bearer ${bobKey}` },
+    });
+    expect(bobListRes.status).toBe(200);
+    const bobList = await bobListRes.json() as {
+      versionsKept: number;
+      versionsBytes: number;
+      versions: Array<{ number: number; createdBy: string | null; label: string | null }>;
+    };
+    expect(bobList.versionsKept).toBe(50);
+    expect(bobList.versionsBytes).toBe(new TextEncoder().encode('<h1>org-v1</h1>').byteLength);
+    expect(bobList.versions.map(v => [v.number, v.createdBy, v.label])).toEqual([
+      [2, 'alice', 'alice v2'],
+      [1, 'alice', 'alice v1'],
+    ]);
+
+    const bobMe = await (await fetchWorker('/me', {
+      headers: { Authorization: `Bearer ${bobKey}` },
+    })).json() as { stats: { site_versions_bytes: number }; limits: { versionsKept: number } };
+    expect(bobMe.stats.site_versions_bytes).toBe(new TextEncoder().encode('<h1>org-v1</h1>').byteLength);
+    expect(bobMe.limits.versionsKept).toBe(50);
+
+    // Bob can roll back Alice's site to v1; createdBy records Bob
+    const bobRollbackRes = await fetchWorker(`/sites/${p1.id}/versions/1/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bobKey}` },
+    });
+    expect(bobRollbackRes.status).toBe(200);
+    expect(await bobRollbackRes.json()).toMatchObject({
+      ok: true,
+      rolledBackTo: 1,
+      version: { number: 3, createdBy: 'bob', label: 'rollback of 1' },
+    });
+    expect(await (await fetchWorker('/s/tvc-tender/')).text()).toBe('<h1>org-v1</h1>');
+
+    // Outsider gets 404 site_not_found on both GET /versions and POST /rollback (matching routes/sites.ts)
+    const outsiderList = await fetchWorker(`/sites/${p1.id}/versions`, {
+      headers: { Authorization: `Bearer ${OTHER_KEY}` },
+    });
+    expect(outsiderList.status).toBe(404);
+    expect(await outsiderList.json()).toMatchObject({ code: 'site_not_found' });
+
+    const outsiderRollback = await fetchWorker(`/sites/${p1.id}/versions/2/rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OTHER_KEY}` },
+    });
+    expect(outsiderRollback.status).toBe(404);
+    expect(await outsiderRollback.json()).toMatchObject({ code: 'site_not_found' });
   });
 });
 

@@ -64,6 +64,7 @@ export async function handleCleanup(env: Env): Promise<void> {
     WHERE expires_at IS NOT NULL
       AND datetime(expires_at) < datetime('now')
       AND deleted_at IS NULL
+    ORDER BY datetime(expires_at) ASC, id ASC
     LIMIT ?
   `).bind(MAX_EXPIRED_SITES_PER_RUN).all<{ id: string }>();
 

@@ -579,9 +579,9 @@ export async function getSiteVersionsBytes(db: D1Database, siteId: string): Prom
 
 /**
  * Bytes occupied by retained versions across all active, non-expired sites owned
- * by `userId` that are NOT shared with their site's live `site_files`.
+ * by `orgId` that are NOT shared with their site's live `site_files`.
  */
-export async function getUserVersionsBytes(db: D1Database, userId: string): Promise<number> {
+export async function getOrgVersionsBytes(db: D1Database, orgId: string): Promise<number> {
   try {
     const row = await db.prepare(`
       SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes
@@ -590,7 +590,7 @@ export async function getUserVersionsBytes(db: D1Database, userId: string): Prom
         FROM site_version_files svf
         JOIN site_versions sv ON sv.id = svf.version_id
         JOIN sites s ON s.id = sv.site_id
-        WHERE s.user_id = ?
+        WHERE s.org_id = ?
           AND s.deleted_at IS NULL
           AND (s.expires_at IS NULL OR datetime(expires_at) > datetime('now'))
           AND NOT EXISTS (
@@ -601,7 +601,7 @@ export async function getUserVersionsBytes(db: D1Database, userId: string): Prom
           )
         GROUP BY svf.r2_key
       )
-    `).bind(userId).first<{ total_bytes: number }>();
+    `).bind(orgId).first<{ total_bytes: number }>();
     return row?.total_bytes ?? 0;
   } catch (err) {
     if (isMissingTableError(err, 'site_versions') || isMissingTableError(err, 'site_version_files')) {
@@ -706,16 +706,15 @@ export function buildLegacyBackfillVersionStatements(
 /**
  * Delete all retained `site_versions` and `site_version_files` for a site and
  * queue their DISTINCT non-live R2 objects for bulk deletion (skipping keys
- * still present in live `site_files` or in `skipKeys` so live objects are not
- * deleted twice). When `deferR2Delete` is false (default), deletes up to
- * `maxDeleteBatches` chunks of 1,000 keys immediately via `BUCKET.delete(keys)`
- * and leaves any overflow safely in `pending_r2_deletions` for cron.
+ * still present in live `site_files` so live objects are not deleted twice).
+ * When `deferR2Delete` is false (default), deletes up to `maxDeleteBatches`
+ * chunks of 1,000 keys immediately via `BUCKET.delete(keys)` and leaves any
+ * overflow safely in `pending_r2_deletions` for cron.
  */
 export async function deleteSiteVersionsAndObjects(
   env: Env,
   siteId: string,
   options: {
-    skipKeys?: ReadonlySet<string>;
     maxDeleteBatches?: number;
     deferR2Delete?: boolean;
   } = {},
@@ -759,9 +758,7 @@ export async function deleteSiteVersionsAndObjects(
 
         const rows = page.results || [];
         for (const row of rows) {
-          if (!options.skipKeys?.has(row.r2_key)) {
-            immediateKeys.push(row.r2_key);
-          }
+          immediateKeys.push(row.r2_key);
         }
         if (rows.length < pageLimit) {
           break;
@@ -793,10 +790,6 @@ export async function deleteSiteVersionsAndObjects(
       env.DB.prepare('DELETE FROM site_versions WHERE site_id = ?').bind(siteId),
     ]);
 
-    if (options.skipKeys && options.skipKeys.size > 0) {
-      await deletePendingR2KeyRows(env.DB, Array.from(options.skipKeys));
-    }
-
     if (immediateKeys.length > 0) {
       await deleteQueuedR2KeysInChunks(env, immediateKeys, maxDeleteBatches);
     }
@@ -811,7 +804,8 @@ export async function deleteSiteVersionsAndObjects(
 /**
  * Sweep orphaned versions belonging to sites that were soft-deleted outside the
  * direct delete route (for example, expired on read in `serveSite`). Bounded per
- * cron invocation and isolated per site so one failure cannot abort other jobs.
+ * cron invocation, ordered oldest-deleted first, and isolated per site so one
+ * failure cannot abort or starve other jobs.
  */
 export async function cleanupDeletedSiteVersions(
   env: Env,
@@ -821,10 +815,12 @@ export async function cleanupDeletedSiteVersions(
   let cleanedSites = 0;
   try {
     const rows = await env.DB.prepare(`
-      SELECT DISTINCT sv.site_id AS site_id
+      SELECT sv.site_id AS site_id
       FROM site_versions sv
       JOIN sites s ON s.id = sv.site_id
       WHERE s.deleted_at IS NOT NULL
+      GROUP BY sv.site_id
+      ORDER BY MIN(datetime(s.deleted_at)) ASC, sv.site_id ASC
       LIMIT ?
     `).bind(maxSites).all<{ site_id: string }>();
 

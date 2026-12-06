@@ -410,7 +410,7 @@ class BillingStatement {
 
   async all<T>(): Promise<{ results: T[] }> {
     const sql = normalizeSql(this.sql);
-    if (sql.includes('FROM custom_domains WHERE user_id = ?')) {
+    if (sql.includes('FROM custom_domains WHERE org_id = ?')) {
       return { results: [] };
     }
     throw new Error(`Unhandled all query: ${sql}`);

@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import type { Env, Upload } from '../types.js';
+import { orgOwnsResource } from '../lib/orgs.js';
 import { isExpired } from '../lib/expiry.js';
 import { getUploadAccess, hasAccess, isProtectedPolicy, renderAccessGate } from '../lib/site-access.js';
 
@@ -70,7 +71,7 @@ serve.get('/f/:id{.+}', async (c) => {
   return new Response(object.body, { headers });
 });
 
-// DELETE /f/:id — requires auth and ownership
+// DELETE /f/:id — requires auth; any member of the owning org may delete
 serve.delete('/f/:id{.+}', async (c) => {
   const id = c.req.param('id').replace(/\.[^.]+$/, '');
   const user = c.get('user');
@@ -87,8 +88,8 @@ serve.delete('/f/:id{.+}', async (c) => {
     return c.json({ error: 'File not found' }, 404);
   }
 
-  if (upload.user_id !== user.id) {
-    return c.json({ error: 'Not authorized' }, 403);
+  if (!orgOwnsResource(c.get('org'), upload)) {
+    return c.json({ error: 'File not found' }, 404);
   }
 
   // Delete from R2 and mark deleted in D1

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import type { Env, PaidTier, Tier } from '../types.js';
+import type { Env, PurchasableTier as PaidTier, Tier } from '../types.js';
 import { TIER_LIMITS } from '../types.js';
 import { StripeClient, verifyWebhookSignature } from '../lib/stripe.js';
 import { logProductEvent } from '../lib/events.js';

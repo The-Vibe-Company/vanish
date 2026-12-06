@@ -221,8 +221,9 @@ class UploadStatement {
     }
 
     if (sql.includes('INSERT INTO uploads')) {
-      const [id, userId, filename, contentType, sizeBytes, expiresAt] = this.args as [
+      const [id, userId, orgId, filename, contentType, sizeBytes, expiresAt] = this.args as [
         string,
+        string | null,
         string | null,
         string,
         string,
@@ -232,6 +233,7 @@ class UploadStatement {
       this.db.uploads.set(id, {
         id,
         user_id: userId,
+        org_id: orgId,
         filename,
         content_type: contentType,
         size_bytes: sizeBytes,

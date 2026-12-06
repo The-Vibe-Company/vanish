@@ -5,6 +5,7 @@ import { isExpired } from '../lib/expiry.js';
 import { structuredError } from '../lib/api-response.js';
 import { buildSiteUrl } from '../lib/site-url.js';
 import { deleteSiteObjectsAndMarkDeleted } from '../lib/site-serve.js';
+import { orgOwnsResource } from '../lib/orgs.js';
 import {
   buildRollbackSiteVersionStatements,
   deleteSiteVersionsAndObjects,
@@ -28,11 +29,8 @@ siteVersionRoutes.get('/sites/:id/versions', async (c) => {
   }
 
   const site = await getSiteByIdentifier(c.env, c.req.param('id'));
-  if (!site) {
+  if (!site || !orgOwnsResource(c.get('org'), site)) {
     return c.json(structuredError('site_not_found', 'Site not found', 404), 404);
-  }
-  if (site.user_id !== user.id) {
-    return c.json(structuredError('forbidden', 'Not authorized', 403), 403);
   }
   if (isExpired(site.expires_at)) {
     await deleteSiteVersionsAndObjects(c.env, site.id);
@@ -51,7 +49,7 @@ siteVersionRoutes.get('/sites/:id/versions', async (c) => {
     siteId: site.id,
     url: buildSiteUrl(c.env.BASE_URL, identifier),
     currentVersion,
-    versionsKept: TIER_LIMITS[user.tier].versionsKept,
+    versionsKept: TIER_LIMITS[c.get('tier')].versionsKept,
     versionsBytes,
     versions: versions.map(version => serializeSiteVersion(version, currentVersion)),
   });
@@ -64,11 +62,8 @@ siteVersionRoutes.post('/sites/:id/versions/:number/rollback', async (c) => {
   }
 
   const site = await getSiteByIdentifier(c.env, c.req.param('id'));
-  if (!site) {
+  if (!site || !orgOwnsResource(c.get('org'), site)) {
     return c.json(structuredError('site_not_found', 'Site not found', 404), 404);
-  }
-  if (site.user_id !== user.id) {
-    return c.json(structuredError('forbidden', 'Not authorized', 403), 403);
   }
   if (!site.published_at) {
     return c.json(structuredError('site_not_published', 'Only published sites can be rolled back', 409), 409);
@@ -94,7 +89,7 @@ siteVersionRoutes.post('/sites/:id/versions/:number/rollback', async (c) => {
     return c.json(structuredError('version_empty', `Version ${versionNumber} has no files to restore`, 409), 409);
   }
 
-  const versionsKept = TIER_LIMITS[user.tier].versionsKept;
+  const versionsKept = TIER_LIMITS[c.get('tier')].versionsKept;
   const prunableCandidates = versionsKept > 0
     ? await listPrunableVersionObjectKeys(c.env.DB, site.id, Math.max(0, versionsKept - 1))
     : [];

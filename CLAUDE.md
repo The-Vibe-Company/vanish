@@ -73,6 +73,11 @@ Three tiers with different limits defined in `TIER_LIMITS` (`packages/worker/src
 - **anonymous**: Images only for file uploads, 300MB max file, static mini-sites up to 300MB, 24h retention, 10 uploads/hour
 - **free**: All files, 50MB max file, 50MB total storage shared across files and mini-sites, 48h retention, 50/hour
 - **pro**: All files, 1GB max file, 10GB total storage shared across files and mini-sites, up to 5,000 files per site, 30-day default retention (configurable up to 365 days via `--days`), custom site slugs, 500/hour
+- **unlimited** (org plan assigned by ops, never sold; forced for slugs in `UNLIMITED_ORG_SLUGS`): no total storage cap, 5GB max file, 50,000 files per site, no forced expiry, 5,000/hour, 500 custom domains/routes
+
+### Organizations
+
+Resources (`uploads`, `sites`, `site_channels`, `bundles`, `custom_domains`, `domain_reservations`, `collections`, `api_keys`) carry `org_id`; `user_id` means "created by". Every user has a personal org with id `porg_<userId>` (created by trigger). The auth middleware (`lib/orgs.ts` `resolveApiKey`) sets `c.get('org')` and `tier` from the org plan (`user.tier` in context is that effective plan). Ownership checks use `orgOwnsResource`, quotas/listings/rate limits use the org id. Billing still writes `users.tier`, mirrored onto the personal org by trigger.
 
 ### Key Patterns
 
@@ -104,4 +109,4 @@ Tests use **Vitest** with `globals: true` (no need to import describe/it/expect)
 - **TypeScript**: Strict mode, ES2022 target, ESM throughout
 - **Worker secrets** (set via `wrangler secret put`): `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID` (rollback compatibility), `STRIPE_PRO_PRICE_ID_EUR_10`, `ACCESS_SESSION_SECRET`, `RESEND_API_KEY` (optional, email allowlists)
 - **Access protection** (`lib/site-access.ts`, `routes/site-access.ts`): `site_access` and `upload_access` hold `link`, `password` or `email` (Pro) policies; every change bumps `policy_version`, revoking visitor cookies. Site cookies are host-only on `/`; file cookies are scoped to `/f/`. Gates post to `/.vanish/access`, `/.vanish/access/request-code` and `/.vanish/access/verify-code` with a `site` or `upload` field.
-- **Worker vars** (in `wrangler.toml`): `BASE_URL`, `SELF_HOSTED`, `DEFAULT_TIER`; optional `POSTHOG_KEY` / `POSTHOG_HOST` for PostHog analytics (`lib/posthog.ts`, landing + dashboard pages, server-side `signed_up`)
+- **Worker vars** (in `wrangler.toml`): `BASE_URL`, `SELF_HOSTED`, `DEFAULT_TIER`, `UNLIMITED_ORG_SLUGS`; optional `POSTHOG_KEY` / `POSTHOG_HOST` for PostHog analytics (`lib/posthog.ts`, landing + dashboard pages, server-side `signed_up`)
