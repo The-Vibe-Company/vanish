@@ -10,6 +10,7 @@ import { fail, failWithUnknownError } from '../lib/output.js';
 import { isPasswordGate, unlockSiteForVerification } from '../lib/site-access-session.js';
 import { effectiveSiteRouting, isSiteConfigPath, resolveSiteConfig } from '../lib/site-config.js';
 import type { SiteRoutingConfig } from '../lib/site-config.js';
+import { describePresentation, parsePresentation } from '../lib/presentation.js';
 
 const ANONYMOUS_SITE_MAX_BYTES = 300 * 1024 * 1024;
 const BLOCKED_SITE_EXTENSIONS = new Set([
@@ -35,6 +36,7 @@ export interface SiteOptions {
   spa?: boolean;
   cleanUrls?: boolean;
   notFound?: string;
+  present?: string;
 }
 
 interface SiteFile {
@@ -76,6 +78,9 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
     fail(`Error: Root file not found inside folder: ${rootPath}`, options, 'root_not_found');
   }
 
+  const presentation = options.present === undefined ? undefined : parsePresentation(options.present, options);
+  const publishSettings = presentation ? { presentation } : undefined;
+
   const inspection = inspectFiles(folderPath);
   if (!options.dryRun && inspection.errors.length > 0) {
     fail(inspection.errors[0], options, 'invalid_site_files');
@@ -111,6 +116,9 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
   }
   if (options.dryRun && (options.domain || options.passwordStdin || allowedEmails)) {
     fail('Error: --domain, --password-stdin and --allow-email cannot be used with --dry-run.', options, 'dry_run_configuration_conflict');
+  }
+  if (presentation && presentation !== 'none' && !config.api_key) {
+    fail('Error: --present requires login. Use: vanish login', options, 'presentation_requires_auth');
   }
   if ((options.domain || options.passwordStdin || allowedEmails) && !config.api_key) {
     fail('Error: --domain, --password-stdin and --allow-email require login. Use: vanish login', options, 'auth_required');
@@ -197,6 +205,9 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       canManageSite,
       routing: effectiveSiteRouting(routing.patch, currentRouting),
     });
+    if (presentation) {
+      Object.assign(dryRun, { presentation });
+    }
 
     if (options.json) {
       console.log(JSON.stringify(dryRun, null, 2));
@@ -270,10 +281,11 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       : allowedEmails
         ? { mode: 'email' as const, emails: allowedEmails }
         : undefined;
+    const settingsPatch = { ...routing.patch, ...publishSettings };
     const publishOptions = {
       access: publishAccess,
       ...(options.label !== undefined ? { label: options.label } : {}),
-      ...(Object.keys(routing.patch).length ? { settings: routing.patch } : {}),
+      ...(Object.keys(settingsPatch).length ? { settings: settingsPatch } : {}),
     };
     const published = isUpdate
       ? (options.idempotencyKey
@@ -339,6 +351,7 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       domainError: domainError || undefined,
       access,
       version: published.version,
+      presentation: published.settings?.presentation ?? presentation,
       updateCommand: canManageSite
         ? buildUpdateCommand(folder, rootPath, published.id)
         : undefined,
@@ -390,6 +403,9 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       }
       if (access && access.mode !== 'link') {
         process.stderr.write(`${describeAccessMode(access)}\n`);
+      }
+      if (result.presentation && result.presentation !== 'none') {
+        process.stderr.write(`Presentation: ${describePresentation(result.presentation)}\n`);
       }
     }
   } catch (err) {
