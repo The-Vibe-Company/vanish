@@ -1,0 +1,33 @@
+fixtures {"clickjack":"eghxm3pf4anv","desktop":"w098eqc7z2f0","missing":"j6kvkumahh48","plain":"u0yh2mt5cai2","counted":"jvbzo1tb1ov1","password":"bswu3ltm43hq","email":"azopi8qi5jln"}
+PASS item1: shell first, then raw page for anti-clickjacking site — shell=true → http://localhost:8787/s/eghxm3pf4anv/?frame=0 after 1549 ms, body visible: Guarded app
+PASS item1: fallback waits >1.5 s — 1549 ms
+PASS item3: clickjack fallback counted once (shell only) — visits=1
+PASS item1: next page of the unframeable site opens directly (no 1.5 s blank) — http://localhost:8787/s/eghxm3pf4anv/page2.html?frame=0 in 63 ms, visible: Second page
+PASS item3: next page counted once — visits=2
+PASS item1: visible page stays framed — http://localhost:8787/s/jvbzo1tb1ov1/
+PASS item4: desktop address shows host + path — localhost:8787/s/w098eqc7z2f0/
+PASS item2: 2nd shell load within 3 s (target=_top click) keeps the shell — http://localhost:8787/s/w098eqc7z2f0/about.html shell=true address=localhost:8787/s/w098eqc7z2f0/about.html
+PASS item2: 3rd shell load within 3 s falls back to ?frame=0 — http://localhost:8787/s/w098eqc7z2f0/?frame=0
+PASS item5: missing stored page is a 404 without shell — status=404 shell=false text=Page not found
+PASS item5: unknown path is a 404 without shell — status=404
+PASS item5: existing page still framed
+PASS item5: 404 not counted, shell counted — visits=1
+PASS item3: ?frame=0 on a site without presentation counts — visits=1
+PASS item3: shell counts once (iframe load not counted) — visits after 2nd shell=2 (1 from item1 check + 1)
+PASS item3: raw link opened by the visitor counts on a presented site — visits=3
+PASS item6: password gate en-US neutral — title="Protected page" text="Protected page This page is protected. Enter the password to continue. Password Continue"
+PASS item6: password gate fr-FR neutral — title="Page protégée" text="Page protégée Cette page est protégée. Saisissez le mot de passe pour continuer. Mot de passe Continuer"
+PASS item6: email gate en-US neutral — title="Protected page" text="Protected page This page is shared with specific people. Enter your email address to receive a one-time code. Email address Send code"
+PASS item6: email gate fr-FR neutral — title="Page protégée" text="Page protégée Cette page est réservée à certaines personnes. Saisissez votre adresse e-mail pour recevoir un code à usage unique. Adresse e-mail Recevoir un code"
+PASS item6: FR error message — Ce mot de passe n’est pas valide.
+PASS item6: password unlocks the shell, iframe authorised
+PASS item6: FR code step — Si l’adresse ana@example.com est autorisée, un code à 6 chiffres vient de lui être envoyé. Il expire dans 10 minutes.
+PASS item7: file gate 401 + required + mode — 401 required password
+file-gate:50: <form method="post" action="/.vanish/access">
+site-gate:50: <form method="post" action="/.vanish/access/request-code">
+shell:2: html lang="en" data-mode="desktop" data-vanish-showcase>
+shell:12: ment.documentElement.hasAttribute('data-vanish-showcase')){raw();return;}}ca
+PASS grep: only attribute occurrences of "vanish" in gate and shell HTML
+PASS item7: CLI recognises the file gate
+
+26/26 checks passed
