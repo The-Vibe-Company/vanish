@@ -217,7 +217,10 @@ describe('email allowlists and protected files', () => {
       expect(first.access).toMatchObject({ uploadId: first.id, mode: 'password', passwordConfigured: true });
 
       const gate = await request(`/f/${first.id}.pdf`);
-      expect(gate.headers.get('X-Vanish-Access')).toBe('password-required');
+      // Same answer as a protected site.
+      expect(gate.status).toBe(401);
+      expect(gate.headers.get('X-Vanish-Access')).toBe('required');
+      expect(gate.headers.get('X-Vanish-Access-Mode')).toBe('password');
       expect(gate.headers.get('Cache-Control')).toBe('private, no-store');
       const gateHtml = await gate.text();
       expect(gateHtml).toContain(`name="upload" value="${first.id}"`);
@@ -235,7 +238,7 @@ describe('email allowlists and protected files', () => {
       expect(file.headers.get('Cache-Control')).toBe('private, no-store');
 
       const other = await request(`/f/${second.id}.pdf`, { headers: { Cookie: cookie } });
-      expect(other.headers.get('X-Vanish-Access')).toBe('password-required');
+      expect(other.headers.get('X-Vanish-Access')).toBe('required');
     });
 
     it('does not accept a site session for a file with the same id', async () => {
@@ -246,7 +249,7 @@ describe('email allowlists and protected files', () => {
       const forged = siteCookie.replace('vnsh_access_', 'vnsh_file_access_');
 
       const response = await request(`/f/${file.id}.pdf`, { headers: { Cookie: forged } });
-      expect(response.headers.get('X-Vanish-Access')).toBe('password-required');
+      expect(response.headers.get('X-Vanish-Access')).toBe('required');
     });
 
     it('accepts percent-encoded non-ASCII passwords', async () => {
@@ -263,7 +266,9 @@ describe('email allowlists and protected files', () => {
       expect(file.access).toMatchObject({ mode: 'email', emailCount: 2 });
 
       const gate = await request(`/f/${file.id}.pdf`);
-      expect(gate.headers.get('X-Vanish-Access')).toBe('email-required');
+      expect(gate.status).toBe(401);
+      expect(gate.headers.get('X-Vanish-Access')).toBe('required');
+      expect(gate.headers.get('X-Vanish-Access-Mode')).toBe('email');
 
       const cookie = await signInByEmail({ upload: file.id }, 'bo@example.com');
       expect(await (await request(`/f/${file.id}.pdf`, { headers: { Cookie: cookie } })).text()).toBe('%PDF-deck');
@@ -276,7 +281,7 @@ describe('email allowlists and protected files', () => {
 
       const change = await api(FREE_KEY, `/uploads/${file.id}/access`, { method: 'PATCH', body: { mode: 'password', password: 'another-secret' } });
       expect(change.status).toBe(200);
-      expect((await request(`/f/${file.id}.pdf`, { headers: { Cookie: cookie } })).headers.get('X-Vanish-Access')).toBe('password-required');
+      expect((await request(`/f/${file.id}.pdf`, { headers: { Cookie: cookie } })).headers.get('X-Vanish-Access')).toBe('required');
 
       expect((await api(FREE_KEY, `/uploads/${file.id}.pdf/access`, { method: 'PATCH', body: { mode: 'link' } })).status).toBe(200);
       const open = await request(`/f/${file.id}.pdf`);
@@ -311,6 +316,89 @@ describe('email allowlists and protected files', () => {
   });
 
   // --- helpers -----------------------------------------------------------
+
+  describe('neutral gate page', () => {
+    // The only product word left is the form endpoint (an attribute), never visible text or the title.
+    const branded = (html: string) => html.replace(/action="\/\.vanish\/access[a-z/-]*"/g, '').match(/vanish/gi);
+    const visibleText = (html: string) => html.replace(/<head>[\s\S]*?<\/head>/g, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+    it('shows a neutral, localized password gate for sites and files with unchanged headers', async () => {
+      const site = await publishSite(FREE_KEY, { mode: 'password', password: 'client-secret' });
+      const file = await upload(FREE_KEY, 'report.pdf', '%PDF-secret', { 'X-Access-Mode': 'password', 'X-Access-Password': 'client-secret' });
+
+      const en = await request(`/s/${site.id}/`, { headers: { 'Accept-Language': 'en-US,en;q=0.9' } });
+      expect(en.status).toBe(401);
+      expect(en.headers.get('X-Vanish-Access')).toBe('required');
+      expect(en.headers.get('X-Vanish-Access-Mode')).toBe('password');
+      const enHtml = await en.text();
+      expect(enHtml).toContain('<html lang="en">');
+      expect(enHtml).toContain('<title>Protected page</title>');
+      expect(visibleText(enHtml)).toBe('Protected page This page is protected. Enter the password to continue. Password Continue');
+      expect(enHtml).toContain('<svg');
+      expect(branded(enHtml)).toBeNull();
+
+      const fr = await request(`/f/${file.id}.pdf`, { headers: { 'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8' } });
+      expect(fr.status).toBe(401);
+      expect(fr.headers.get('X-Vanish-Access')).toBe('required');
+      expect(fr.headers.get('X-Vanish-Access-Mode')).toBe('password');
+      expect(fr.headers.get('Content-Language')).toBe('fr');
+      const frHtml = await fr.text();
+      expect(frHtml).toContain('<html lang="fr">');
+      expect(frHtml).toContain('<title>Fichier protégé</title>');
+      expect(visibleText(frHtml)).toBe('Fichier protégé Ce fichier est protégé. Saisissez le mot de passe pour continuer. Mot de passe Continuer');
+      expect(branded(frHtml)).toBeNull();
+
+      const wrong = await request('/.vanish/access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept-Language': 'fr' },
+        body: new URLSearchParams({ site: site.id, password: 'wrong-password' }).toString(),
+      });
+      expect(wrong.status).toBe(401);
+      expect(wrong.headers.get('X-Vanish-Access')).toBe('password-required');
+      const wrongHtml = await wrong.text();
+      expect(wrongHtml).toContain('<p class="error" id="password-error" role="alert">Ce mot de passe n’est pas valide.</p>');
+      expect(wrongHtml).toContain('aria-invalid="true"');
+      expect(branded(wrongHtml)).toBeNull();
+    });
+
+    it('localizes the email and code steps', async () => {
+      const site = await publishSite(PRO_KEY, { mode: 'email', emails: ['ana@example.com'] });
+      const gate = await request(`/s/${site.id}/`, { headers: { 'Accept-Language': 'fr' } });
+      expect(gate.headers.get('X-Vanish-Access-Mode')).toBe('email');
+      const gateHtml = await gate.text();
+      expect(visibleText(gateHtml)).toContain('Cette page est réservée à certaines personnes.');
+      expect(gateHtml).toContain('>Recevoir un code</button>');
+      expect(branded(gateHtml)).toBeNull();
+
+      const requested = await request('/.vanish/access/request-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept-Language': 'fr' },
+        body: new URLSearchParams({ site: site.id, email: 'ana@example.com' }).toString(),
+      });
+      expect(requested.headers.get('X-Vanish-Access')).toBe('email-required');
+      const codeHtml = await requested.text();
+      expect(visibleText(codeHtml)).toContain('Si l’adresse ana@example.com est autorisée, un code à 6 chiffres');
+      expect(codeHtml).toContain('>Envoyer un nouveau code</button>');
+      expect(branded(codeHtml)).toBeNull();
+
+      const english = await request('/.vanish/access/verify-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ site: site.id, email: 'ana@example.com', code: '000000' }).toString(),
+      });
+      const englishHtml = await english.text();
+      expect(englishHtml).toMatch(/That code is not valid\.|This code has expired/);
+      expect(englishHtml).toContain('<html lang="en">');
+    });
+
+    it('escapes the visitor email on the code step', async () => {
+      const site = await publishSite(PRO_KEY, { mode: 'email', emails: ['ana@example.com'] });
+      const { renderAccessGate } = await import('../src/lib/site-access.js');
+      const html = await renderAccessGate({ kind: 'site', id: site.id }, 'code', '/', { email: '"<b>x@y.co' }).text();
+      expect(html).toContain('<strong>&quot;&lt;b&gt;x@y.co</strong>');
+      expect(html).not.toContain('<b>x@y.co');
+    });
+  });
 
   async function createDraft(key: string) {
     const created = await api(key, '/sites', { method: 'POST', body: { rootPath: 'index.html', fileCount: 2, totalBytes: 60 } });

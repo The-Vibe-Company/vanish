@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { Env, Upload } from '../types.js';
 import { orgOwnsResource } from '../lib/orgs.js';
 import { isExpired } from '../lib/expiry.js';
-import { getUploadAccess, hasAccess, isProtectedPolicy, renderAccessGate } from '../lib/site-access.js';
+import { accessRequired, getUploadAccess, hasAccess, isProtectedPolicy } from '../lib/site-access.js';
 
 const serve = new Hono<{ Bindings: Env }>();
 
@@ -33,7 +33,8 @@ serve.get('/f/:id{.+}', async (c) => {
   if (protectedFile) {
     const subject = { kind: 'upload' as const, id: upload.id };
     if (!(await hasAccess(c.req.raw, c.env, subject, access))) {
-      return renderAccessGate(subject, access.mode === 'email' ? 'email' : 'password', new URL(c.req.url).pathname);
+      // Same answer as a protected site: 401 + X-Vanish-Access: required + mode.
+      return accessRequired(c.req.raw, subject, access, new URL(c.req.url).pathname);
     }
   }
 

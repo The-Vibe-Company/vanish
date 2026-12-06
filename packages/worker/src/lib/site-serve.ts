@@ -13,7 +13,7 @@ import {
   getSiteAccess,
   hasSiteAccess,
   isProtectedPolicy,
-  renderAccessGate,
+  accessRequired,
 } from './site-access.js';
 
 type AppContext = Context<{ Bindings: Env }>;
@@ -61,10 +61,7 @@ export async function serveSiteIfFound(
   const access = await getSiteAccess(c.env, site.id);
   const protectedSite = isProtectedPolicy(access);
   if (protectedSite && !(await hasSiteAccess(c.req.raw, c.env, access))) {
-    const gate = renderAccessGate({ kind: 'site', id: site.id }, access.mode === 'email' ? 'email' : 'password', browserReturnPath);
-    gate.headers.set('X-Vanish-Access-Mode', access.mode);
-    gate.headers.set('X-Vanish-Access', 'required');
-    return new Response(gate.body, { status: 401, headers: gate.headers });
+    return accessRequired(c.req.raw, { kind: 'site', id: site.id }, access, browserReturnPath);
   }
 
   const request = decodeRoutingPath(pathname);
@@ -120,15 +117,17 @@ async function serveFile(
   if (status === 404) headers.set('Vary', 'Accept');
   if (status === 404 || fallback) headers.set('Cache-Control', 'no-store');
 
+  const object = await c.env.BUCKET.get(file.r2_key);
+  if (!object) return null;
+
+  // Only a resolved HTML 200 is wrapped, so the shell never frames a 404.
   const showcase = status === 200 ? await serveShowcase(c, site.presentation, headers) : null;
   if (showcase) {
+    c.executionCtx.waitUntil(object.body.cancel().catch(() => undefined));
     // The shell is the top-level visit; the framed page load is not counted again.
     recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, showcase, site, c.get('user')?.id);
     return showcase;
   }
-
-  const object = await c.env.BUCKET.get(file.r2_key);
-  if (!object) return null;
 
   const response = new Response(object.body, { status, headers });
   if (status === 200) {

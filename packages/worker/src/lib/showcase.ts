@@ -4,6 +4,9 @@ import { DESKTOP_MIN_WIDTH, DEVICE_FRAME_CSS, DEVICE_SPECS, deviceFrameMarkup, t
 import { qrSvg } from './qr.js';
 import { RAW_PARAM, RAW_VALUE, isRawPageRequest, withoutRawParams } from './showcase-params.js';
 import { isAutomatedAgent } from './visits.js';
+import { pickLocale, type Locale } from './locale.js';
+
+export { pickLocale };
 
 type AppContext = Context<{ Bindings: Env }>;
 
@@ -25,8 +28,6 @@ export const SHOWCASE_IFRAME_SANDBOX = [
   'allow-downloads',
   'allow-top-navigation-by-user-activation',
 ].join(' ');
-
-type Locale = 'en' | 'fr';
 
 const STRINGS: Record<Locale, Record<
   'display' | 'mobile' | 'tablet' | 'desktop' | 'full' | 'exitFull' | 'rotate' | 'phone' | 'scan' | 'close' | 'frameTitle' | 'openPage',
@@ -68,8 +69,8 @@ const FRAMED = new Set<string>(['mobile', 'tablet', 'desktop']);
 
 /**
  * Presentation hook for `serveSite`. Called with the site's already-loaded
- * presentation once a 200 file is resolved and its headers are built, before
- * the object body is fetched. It never reads the database.
+ * presentation once a 200 file and its stored object are resolved (a missing
+ * object is a 404, never a shell). It never reads the database.
  *
  * - Non-HTML files and sites without a presentation are untouched.
  * - HTML of a presented site gets `Vary: Sec-Fetch-Dest`, so a page cached from
@@ -77,6 +78,9 @@ const FRAMED = new Set<string>(['mobile', 'tablet', 'desktop']);
  * - Top-level document navigations get the showcase shell, which frames the very
  *   same URL; iframe loads, `?frame=0`, bots and link previews, and real
  *   phones/tablets get the page.
+ * - A framed page whose body stays hidden for HIDDEN_PAGE_FALLBACK_MS after load
+ *   (anti-clickjacking `body{display:none}` until `self === top`) makes the
+ *   shell fall back to the page itself with `?frame=0`.
  */
 export async function serveShowcase(
   c: AppContext,
@@ -107,7 +111,6 @@ export async function serveShowcase(
     presentation: device,
     locale: pickLocale(request.headers.get('Accept-Language')),
     baseHeaders: headers,
-    showHost: !isPlatformHost(url.hostname, c.env.BASE_URL),
   });
 }
 
@@ -135,36 +138,9 @@ function handheldClass(headers: Headers): 'phone' | 'tablet' | null {
   return null;
 }
 
-export function pickLocale(acceptLanguage: string | null | undefined): Locale {
-  if (!acceptLanguage) return 'en';
-  const ranked = acceptLanguage
-    .split(',')
-    .map((part, index) => {
-      const [tag, ...params] = part.trim().split(';');
-      const qParam = params.map(p => p.trim()).find(p => p.startsWith('q='));
-      const q = qParam ? Number(qParam.slice(2)) : 1;
-      return { lang: tag.trim().toLowerCase().split('-')[0], q: Number.isFinite(q) ? q : 0, index };
-    })
-    .filter(entry => entry.q > 0 && (entry.lang === 'fr' || entry.lang === 'en'))
-    .sort((a, b) => b.q - a.q || a.index - b.index);
-  return ranked[0]?.lang === 'fr' ? 'fr' : 'en';
-}
-
 function isHtmlContentType(contentType: string | null): boolean {
   const type = (contentType || '').split(';')[0].trim().toLowerCase();
   return type === 'text/html' || type === 'application/xhtml+xml';
-}
-
-/** Platform hosts (vanish.sh subdomains, local /s/ URLs) are not shown in the frame's address field. */
-function isPlatformHost(hostname: string, baseUrl: string): boolean {
-  let base: string;
-  try {
-    base = new URL(baseUrl).hostname.toLowerCase();
-  } catch {
-    return false;
-  }
-  const host = hostname.toLowerCase();
-  return host === base || host.endsWith(`.${base}`);
 }
 
 interface ShowcaseInput {
@@ -172,24 +148,26 @@ interface ShowcaseInput {
   presentation: FramedDevice;
   locale: Locale;
   baseHeaders: Headers;
-  /** Show the host in the desktop frame's address field (custom domains only). */
-  showHost?: boolean;
 }
 
-export function renderShowcase({ url, presentation, locale, baseHeaders, showHost = false }: ShowcaseInput): Response {
+/** Hidden body this long after load: the page hides itself when framed (anti-clickjacking). */
+export const HIDDEN_PAGE_FALLBACK_MS = 1500;
+
+export function renderShowcase({ url, presentation, locale, baseHeaders }: ShowcaseInput): Response {
   const t = STRINGS[locale];
   const nonce = randomNonce();
   const cleanUrl = withoutRawParams(url);
   const qrCode = safeQrSvg(qrTargetUrl(cleanUrl));
   // Relative, so no platform host is printed in the markup.
   const rawHref = `${cleanUrl.pathname}${cleanUrl.search ? `${cleanUrl.search}&` : '?'}${RAW_PARAM}=${RAW_VALUE}`;
-  const address = `${showHost ? cleanUrl.host : ''}${cleanUrl.pathname}${cleanUrl.search}`;
+  // The desktop frame's address field reads like a real browser: host + path.
+  const address = `${cleanUrl.host}${cleanUrl.pathname}${cleanUrl.search}`;
 
   const config = {
     mode: presentation,
     rawParam: RAW_PARAM,
     rawValue: RAW_VALUE,
-    showHost,
+    hiddenMs: HIDDEN_PAGE_FALLBACK_MS,
     desktopMin: DESKTOP_MIN_WIDTH,
     specs: DEVICE_SPECS,
   };
@@ -254,22 +232,23 @@ ${deviceFrameMarkup(iframe, escapeHtml(address), url.protocol === 'https:')}
 /**
  * Runs first in <head>:
  * - a shell nested in our own shell (browsers without Sec-Fetch) shows the page;
- * - loop guard: a second scripted navigation to a shell within 3 seconds in this
+ * - loop guard: a third scripted navigation to a shell within 3 seconds in this
  *   tab (e.g. a frame-busting page in a browser that ignores the sandbox) falls
- *   back to the page itself. User reloads and history moves are not counted.
+ *   back to the page itself. Two loads (arriving, then a `target=_top` link) are
+ *   legitimate. User reloads and history moves are not counted.
  */
 function guardScript(): string {
   const param = JSON.stringify(RAW_PARAM);
   const value = JSON.stringify(RAW_VALUE);
   return `(function(){
-function raw(){var u=new URL(location.href);u.searchParams.set(${param},${value});location.replace(u.href);}
+function raw(){var u=new URL(location.href);if(u.searchParams.getAll(${param}).indexOf(${value})<0)u.searchParams.append(${param},${value});location.replace(u.href);}
 try{if(window.parent!==window&&window.parent.document.documentElement.hasAttribute('data-vanish-showcase')){raw();return;}}catch(e){}
 try{
 var nav=performance.getEntriesByType&&performance.getEntriesByType('navigation')[0];
 if(nav&&nav.type!=='navigate')return;
 var key='vs-shell-loads',now=Date.now(),loads=JSON.parse(sessionStorage.getItem(key)||'[]').filter(function(t){return typeof t==='number'&&now-t>=0&&now-t<3000;});
 loads.push(now);
-if(loads.length>=2){sessionStorage.removeItem(key);raw();return;}
+if(loads.length>=3){sessionStorage.removeItem(key);raw();return;}
 sessionStorage.setItem(key,JSON.stringify(loads));
 }catch(e){}
 })();`;
@@ -452,7 +431,7 @@ function sync(){
     if(u.searchParams.getAll(cfg.rawParam).indexOf(cfg.rawValue)>=0){var kept=new URLSearchParams();u.searchParams.forEach(function(v,k){if(!(k===cfg.rawParam&&v===cfg.rawValue))kept.append(k,v);});u.search=kept.toString();}
     var next=u.pathname+u.search+u.hash;
     if(next!==here())history.replaceState(history.state,'',next);
-    addr.textContent=(cfg.showHost?location.host:'')+u.pathname+u.search;
+    addr.textContent=location.host+u.pathname+u.search;
     var title=w.document.title;
     document.title=title||defaultTitle;
     frame.title=title||defaultTitle;
@@ -470,7 +449,28 @@ function hook(){
   }catch(e){}
 }
 addEventListener('hashchange',function(){try{var w=frame.contentWindow;if(w.location.hash!==location.hash)w.location.hash=location.hash;}catch(e){}});
-frame.addEventListener('load',function(){hook();sync();});
+function hidden(w){
+  var d=w.document;
+  if(!d.body)return false;
+  return [d.documentElement,d.body].some(function(el){var s=w.getComputedStyle(el);return s.display==='none'||s.visibility==='hidden';});
+}
+var hideTimer=0;
+function watchHidden(){
+  clearInterval(hideTimer);
+  var start=Date.now();
+  hideTimer=setInterval(function(){
+    try{
+      var w=frame.contentWindow;
+      if(w.location.protocol==='about:'||!hidden(w)){clearInterval(hideTimer);return;}
+      if(Date.now()-start<cfg.hiddenMs)return;
+      clearInterval(hideTimer);
+      var u=new URL(w.location.href);
+      if(u.searchParams.getAll(cfg.rawParam).indexOf(cfg.rawValue)<0)u.searchParams.append(cfg.rawParam,cfg.rawValue);
+      location.replace(u.href);
+    }catch(e){clearInterval(hideTimer);}
+  },100);
+}
+frame.addEventListener('load',function(){hook();sync();watchHidden();});
 layout();
 frame.src=location.href;
 })();`;

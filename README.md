@@ -180,6 +180,8 @@ vanish files access https://vanish.sh/f/a1b2c3d4e5f6.pdf --mode link
 
 Every access change signs out everyone who opened the link before. Protected files cannot be embedded in GitHub or Markdown previews.
 
+Visitors see a neutral gate page (a small lock, "Protected page" / "Page protégée", no product name) in French or English from `Accept-Language`, in light or dark mode. Protected sites and files answer the first request the same way: HTTP `401` with `X-Vanish-Access: required` and `X-Vanish-Access-Mode: password` or `email`. Form steps after it keep `X-Vanish-Access: password-required` / `email-required`; the CLI accepts both.
+
 ### Presentation mode
 
 Show a mobile app as a mobile app: with `--present`, a laptop visitor sees the site inside a realistic device frame at device width, while a real phone opens it full screen with no frame. Requires login (any plan except anonymous); any member of the organization that owns the site can change it.
@@ -196,14 +198,16 @@ vanish sites info quiet-river-42                         # Presentation: desktop
 How it is served (same URL, same host, so access cookies and custom domains just work):
 
 - A top-level HTML navigation (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-*` headers and `Accept: text/html`) gets a small showcase page that embeds the very same URL in an iframe; the iframe request (`Sec-Fetch-Dest: iframe`) gets the real page. Scripts, styles, images and `fetch()` calls are never wrapped.
-- `?frame=0` always returns the real page (the older `?vanish-raw=1` still works but is never generated). When the showcase is itself framed by another tool, that frame gets the real page too.
+- On a site with a presentation, `?frame=0` always returns the real page (the older `?vanish-raw=1` still works but is never generated). On other sites `frame` is an ordinary query parameter. When the showcase is itself framed by another tool, that frame gets the real page too.
 - Phones (and tablets, except for `mobile`) get the page directly. Bots, link previews (Slack, Teams, Outlook, WhatsApp...), mail scanners and headless browsers get the page too (the same agent list as visit counting), so unfurls keep the page's title and preview image.
 - A browser window too small for the frame (short side up to 500 px, touch screens up to 1100 px for `tablet`/`desktop`, or at most 820 px wide for `tablet`) shows the page full-bleed with no frame and no controls.
 - The address bar follows in-frame navigation, including hash routes such as `#e=ecran`, so a copied deep link reopens on the same screen.
-- Visitors can switch between mobile, tablet, desktop and full screen, and open a QR code of the page's clean URL ("Open on my phone" / "Ouvrir sur mon téléphone", picked from `Accept-Language`); a phone gets the page itself. The QR code is rendered on the server as inline SVG. The showcase loads no external resources and never shows the product name: the desktop frame's address field shows the host only for custom domains.
-- The framed page runs in a sandboxed iframe that allows scripts, same-origin access, forms, popups, modals, downloads and user-clicked `target="_top"` links, but blocks scripted top navigation, so frame-busting code (`if (top !== self) top.location = ...`) stays inside the frame instead of reloading the showcase. As a second safety net, a second scripted load of the showcase within 3 seconds in the same tab falls back to the page with `?frame=0`.
+- Visitors can switch between mobile, tablet, desktop and full screen, and open a QR code of the page's clean URL ("Open on my phone" / "Ouvrir sur mon téléphone", picked from `Accept-Language`); a phone gets the page itself. The QR code is rendered on the server as inline SVG. The showcase loads no external resources and never shows the product name in its own wording; the desktop frame's address field shows the full host and path, like a browser.
+- The framed page runs in a sandboxed iframe that allows scripts, same-origin access, forms, popups, modals, downloads and user-clicked `target="_top"` links, but blocks scripted top navigation, so frame-busting code (`if (top !== self) top.location = ...`) stays inside the frame instead of reloading the showcase. As a second safety net, a third scripted load of the showcase within 3 seconds in the same tab falls back to the page with `?frame=0` (two loads, such as arriving and then clicking a `target="_top"` link, are normal).
+- A page that hides itself when framed (the classic anti-clickjacking snippet: `body{display:none}` until `self === top`) would leave a blank screen. If the framed page's `<html>` or `<body>` still computes to `display:none` or `visibility:hidden` 1.5 seconds after it loads, the showcase switches to the page itself with `?frame=0` for that visit.
+- The page is looked up before the showcase is sent: only an existing HTML page answered with 200 is framed, so a missing page is a plain 404.
 - A site whose service worker answers navigations cache-first may show without the frame on later visits, because the worker serves the cached page before the request reaches Vanish.
-- Site visits count the showcase page as the visit; the framed page load is not counted again. SPA fallback routes are framed too; custom 404 pages never are.
+- Site visits count the showcase page as the visit; the framed page load and the showcase's own scripted switch to `?frame=0` are not counted again. A `?frame=0` link opened by a visitor counts normally. SPA fallback routes are framed too; custom 404 pages never are.
 - The showcase sends the same `noindex` and `no-referrer` headers as the site, `Cache-Control: private, no-store`, and never `X-Frame-Options`. HTML pages of presented sites add `Vary: Sec-Fetch-Dest`.
 
 ### Custom domains
@@ -358,8 +362,8 @@ Each qualifying request can count again when someone reloads. Cached opens
 may be missed, and device classes are inferred. Visit counts require the
 browser's `Sec-Fetch-Dest: document` header, which excludes iframe embeds.
 Filters also exclude recognized bots, link previews, mail scanners,
-prefetch and prerender requests, requests without a user agent, raw showcase
-requests, probes marked with `X-Vanish-Probe: 1`, and requests carrying the
+prefetch and prerender requests, requests without a user agent, the
+presentation showcase's own scripted fallback to `?frame=0`, probes marked with `X-Vanish-Probe: 1`, and requests carrying the
 owner's API key. Visit statistics store only aggregate counts and first/last
 timestamps, with no cookies, IP addresses, user agents, or referrers. Cleanup
 removes daily aggregates older than 400 days and all visit data for deleted sites.

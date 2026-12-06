@@ -89,7 +89,7 @@ accessRoutes.post('/.vanish/access', async (c) => {
         code: 'invalid_password',
       }, 400);
     }
-    return renderAccessGate(subject, 'password', returnPath, { error: 'That password is not valid.' });
+    return gate(c, subject, 'password', returnPath, { error: 'invalid_password' });
   }
 
   const passwordAction = subject.kind === 'site' ? `site-password:${subject.id}` : `upload-password:${subject.id}`;
@@ -102,7 +102,7 @@ accessRoutes.post('/.vanish/access', async (c) => {
     if (isJson) {
       return c.json({ error: 'Invalid password', code: 'invalid_password' }, 401);
     }
-    return renderAccessGate(subject, 'password', returnPath, { error: 'That password is not valid.' });
+    return gate(c, subject, 'password', returnPath, { error: 'invalid_password' });
   }
 
   return signedIn(c, subject, access, returnPath, isJson);
@@ -132,7 +132,7 @@ accessRoutes.post('/.vanish/access/request-code', async (c) => {
   const email = normalizeEmail(fields.email || '');
   if (!isValidEmail(email)) {
     if (isJson) return c.json({ error: 'Enter a valid email address', code: 'invalid_email' }, 400);
-    return renderAccessGate(subject, 'email', returnPath, { error: 'Enter a valid email address.', status: 400 });
+    return gate(c, subject, 'email', returnPath, { error: 'invalid_email', status: 400 });
   }
 
   const emailHash = await hashApiKey(email);
@@ -141,7 +141,7 @@ accessRoutes.post('/.vanish/access/request-code', async (c) => {
   const emailAllowed = ipAllowed && await reserveRateLimit(c, `email:${emailHash}`, `access-code:${scope}`, CODE_REQUESTS_PER_EMAIL_HOUR, '-1 hour');
   if (!ipAllowed || !emailAllowed) {
     if (isJson) return c.json({ error: 'Too many codes requested', code: 'rate_limit_exceeded' }, 429);
-    return renderAccessGate(subject, 'email', returnPath, { error: 'Too many codes requested. Try again later.', status: 429 });
+    return gate(c, subject, 'email', returnPath, { error: 'rate_limited', status: 429 });
   }
 
   // Do the same work for every address (a code row is stored either way and
@@ -165,7 +165,7 @@ accessRoutes.post('/.vanish/access/request-code', async (c) => {
   }
 
   if (isJson) return c.json({ ok: true });
-  return renderAccessGate(subject, 'code', returnPath, { email });
+  return gate(c, subject, 'code', returnPath, { email });
 });
 
 accessRoutes.post('/.vanish/access/verify-code', async (c) => {
@@ -205,13 +205,13 @@ accessRoutes.post('/.vanish/access/verify-code', async (c) => {
     : null;
   if (!row || (reserved?.meta?.changes || 0) !== 1) {
     if (isJson) return c.json({ error: 'This code has expired', code: 'code_expired' }, 401);
-    return renderAccessGate(subject, 'email', returnPath, { error: 'This code has expired. Request a new one.' });
+    return gate(c, subject, 'email', returnPath, { error: 'code_expired' });
   }
 
   const matches = row.code_hash === await hashCode(subject, email, code);
   if (!matches || !allowedEmails(access).includes(email)) {
     if (isJson) return c.json({ error: 'Invalid code', code: 'invalid_code' }, 401);
-    return renderAccessGate(subject, 'code', returnPath, { email, error: 'That code is not valid.' });
+    return gate(c, subject, 'code', returnPath, { email, error: 'invalid_code' });
   }
 
   await c.env.DB.prepare(`
@@ -220,6 +220,17 @@ accessRoutes.post('/.vanish/access/verify-code', async (c) => {
 
   return signedIn(c, subject, access, returnPath, isJson);
 });
+
+/** Gate page in the visitor's language (French or English). */
+function gate(
+  c: AppContext,
+  subject: AccessSubject,
+  step: Parameters<typeof renderAccessGate>[1],
+  returnPath: string,
+  options: Omit<NonNullable<Parameters<typeof renderAccessGate>[3]>, 'acceptLanguage'>,
+): Response {
+  return renderAccessGate(subject, step, returnPath, { ...options, acceptLanguage: c.req.header('Accept-Language') });
+}
 
 async function updateAccess(c: AppContext, subject: AccessSubject): Promise<Response> {
   const payload = await c.req.json<{ mode?: unknown; password?: unknown; emails?: unknown }>().catch(() => null);

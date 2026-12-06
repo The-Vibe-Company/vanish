@@ -48,12 +48,27 @@ function getDevice(userAgent: string, mobileHint: string | null): Device {
   return 'other';
 }
 
+/**
+ * The presentation shell's own switch to the page itself (`?frame=0` after the
+ * loop guard or a page that hides itself when framed): the shell visit was
+ * already counted. It is a scripted, same-origin navigation; a raw link the
+ * visitor opens or clicks (Sec-Fetch-User: ?1, or from another site) counts.
+ * `frame` is only a switch on sites with a presentation; elsewhere it is the
+ * demo's own parameter.
+ */
+function isShellFallback(request: Request, presentation: string | null | undefined): boolean {
+  if (!presentation || presentation === 'none' || !isRawPageRequest(new URL(request.url))) {
+    return false;
+  }
+  return request.headers.get('Sec-Fetch-Site') === 'same-origin' && request.headers.get('Sec-Fetch-User') !== '?1';
+}
+
 export function recordSiteVisit(
   db: D1Database,
   ctx: ExecutionContext,
   request: Request,
   response: Response,
-  site: Site,
+  site: Site & { presentation?: string | null },
   viewerId: string | undefined,
 ): void {
   const headers = request.headers;
@@ -71,7 +86,7 @@ export function recordSiteVisit(
     isAutomatedAgent(userAgent) ||
     SPECULATIVE_PURPOSE.test(headers.get('Purpose') ?? '') ||
     SPECULATIVE_PURPOSE.test(headers.get('Sec-Purpose') ?? '') ||
-    isRawPageRequest(new URL(request.url))
+    isShellFallback(request, site.presentation)
   ) {
     return;
   }

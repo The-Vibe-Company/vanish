@@ -1,6 +1,7 @@
 import { scryptAsync } from '@noble/hashes/scrypt.js';
 import type { AccessMode, AccessPolicy, Env, SiteAccess, Tier, UploadAccess } from '../types.js';
 import { isPaidTier } from '../types.js';
+import { pickLocale, type Locale } from './locale.js';
 
 const SCRYPT_OPTIONS = {
   N: 2 ** 14,
@@ -164,87 +165,173 @@ export function isValidEmail(value: string): boolean {
 }
 
 export function renderPasswordGate(siteId: string, returnPath: string, invalid = false): Response {
-  return renderAccessGate({ kind: 'site', id: siteId }, 'password', returnPath, invalid ? { error: 'That password is not valid.' } : {});
+  return renderAccessGate({ kind: 'site', id: siteId }, 'password', returnPath, invalid ? { error: 'invalid_password' } : {});
 }
 
 type GateStep = 'password' | 'email' | 'code';
+export type GateError = 'invalid_password' | 'invalid_email' | 'rate_limited' | 'code_expired' | 'invalid_code';
+
+interface GateStrings {
+  title: Record<AccessSubject['kind'], string>;
+  password: Record<AccessSubject['kind'], string>;
+  email: Record<AccessSubject['kind'], string>;
+  code: (email: string) => string;
+  passwordLabel: string;
+  emailLabel: string;
+  codeLabel: string;
+  open: string;
+  sendCode: string;
+  resend: string;
+  errors: Record<GateError, string>;
+}
+
+/** Jury-facing wording: neutral, no product name. */
+const GATE_STRINGS: Record<Locale, GateStrings> = {
+  en: {
+    title: { site: 'Protected page', upload: 'Protected file' },
+    password: {
+      site: 'This page is protected. Enter the password to continue.',
+      upload: 'This file is protected. Enter the password to continue.',
+    },
+    email: {
+      site: 'This page is shared with specific people. Enter your email address to receive a one-time code.',
+      upload: 'This file is shared with specific people. Enter your email address to receive a one-time code.',
+    },
+    code: email => `If ${email} is allowed, a 6-digit code is on its way. It expires in 10 minutes.`,
+    passwordLabel: 'Password',
+    emailLabel: 'Email address',
+    codeLabel: 'Code',
+    open: 'Continue',
+    sendCode: 'Send code',
+    resend: 'Send a new code',
+    errors: {
+      invalid_password: 'That password is not valid.',
+      invalid_email: 'Enter a valid email address.',
+      rate_limited: 'Too many codes requested. Try again later.',
+      code_expired: 'This code has expired. Request a new one.',
+      invalid_code: 'That code is not valid.',
+    },
+  },
+  fr: {
+    title: { site: 'Page protégée', upload: 'Fichier protégé' },
+    password: {
+      site: 'Cette page est protégée. Saisissez le mot de passe pour continuer.',
+      upload: 'Ce fichier est protégé. Saisissez le mot de passe pour continuer.',
+    },
+    email: {
+      site: 'Cette page est réservée à certaines personnes. Saisissez votre adresse e-mail pour recevoir un code à usage unique.',
+      upload: 'Ce fichier est réservé à certaines personnes. Saisissez votre adresse e-mail pour recevoir un code à usage unique.',
+    },
+    code: email => `Si l’adresse ${email} est autorisée, un code à 6 chiffres vient de lui être envoyé. Il expire dans 10 minutes.`,
+    passwordLabel: 'Mot de passe',
+    emailLabel: 'Adresse e-mail',
+    codeLabel: 'Code',
+    open: 'Continuer',
+    sendCode: 'Recevoir un code',
+    resend: 'Envoyer un nouveau code',
+    errors: {
+      invalid_password: 'Ce mot de passe n’est pas valide.',
+      invalid_email: 'Saisissez une adresse e-mail valide.',
+      rate_limited: 'Trop de codes demandés. Réessayez plus tard.',
+      code_expired: 'Ce code a expiré. Demandez-en un nouveau.',
+      invalid_code: 'Ce code n’est pas valide.',
+    },
+  },
+};
+
+const LOCK_MARK = '<svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.75"/><path d="M5.5 7.25V5a2.5 2.5 0 0 1 5 0v2.25"/></svg>';
+
+/**
+ * First gate of a protected site or file: HTTP 401 with the stable
+ * `X-Vanish-Access: required` and `X-Vanish-Access-Mode` headers.
+ */
+export function accessRequired(
+  request: Request,
+  subject: AccessSubject,
+  policy: AccessPolicy,
+  returnPath: string,
+): Response {
+  const gate = renderAccessGate(subject, policy.mode === 'email' ? 'email' : 'password', returnPath, {
+    status: 401,
+    acceptLanguage: request.headers.get('Accept-Language'),
+  });
+  gate.headers.set('X-Vanish-Access-Mode', policy.mode);
+  gate.headers.set('X-Vanish-Access', 'required');
+  return gate;
+}
 
 /**
  * Renders the visitor gate. `password` asks for the shared password, `email`
- * asks for an address, `code` asks for the emailed one-time code.
+ * asks for an address, `code` asks for the emailed one-time code. The visible
+ * page is neutral (no product name) and follows `Accept-Language` (fr/en).
  */
 export function renderAccessGate(
   subject: AccessSubject,
   step: GateStep,
   returnPath: string,
-  options: { error?: string; email?: string; status?: number } = {},
+  options: { error?: GateError; email?: string; status?: number; acceptLanguage?: string | null } = {},
 ): Response {
+  const locale = pickLocale(options.acceptLanguage);
+  const t = GATE_STRINGS[locale];
   const safeReturnPath = sanitizeReturnPath(returnPath);
   const hidden = `<input type="hidden" name="${subject.kind === 'site' ? 'site' : 'upload'}" value="${escapeHtml(subject.id)}">
 <input type="hidden" name="return" value="${escapeHtml(safeReturnPath)}">`;
   const error = options.error
-    ? `<p class="error" id="${step}-error" role="alert">${escapeHtml(options.error)}</p>`
+    ? `<p class="error" id="${step}-error" role="alert">${escapeHtml(t.errors[options.error])}</p>`
     : '';
   const invalidAttrs = options.error ? ` aria-invalid="true" aria-describedby="${step}-error"` : '';
-  const noun = subject.kind === 'site' ? 'handoff' : 'file';
 
   let intro: string;
   let form: string;
   if (step === 'password') {
-    intro = `This ${noun} is password protected. Enter the shared password to continue.`;
+    intro = escapeHtml(t.password[subject.kind]);
     form = `<form method="post" action="/.vanish/access">
 ${hidden}
-<label for="password">Password</label>
+<label for="password">${escapeHtml(t.passwordLabel)}</label>
 <input id="password" name="password" type="password" minlength="8" maxlength="128" autocomplete="current-password" required autofocus${invalidAttrs}>
-<button type="submit">Open preview</button>
+<button type="submit">${escapeHtml(t.open)}</button>
 </form>`;
   } else if (step === 'email') {
-    intro = `This ${noun} is shared with specific people. Enter your email to receive a one-time code.`;
+    intro = escapeHtml(t.email[subject.kind]);
     form = `<form method="post" action="/.vanish/access/request-code">
 ${hidden}
-<label for="email">Email</label>
+<label for="email">${escapeHtml(t.emailLabel)}</label>
 <input id="email" name="email" type="email" maxlength="254" autocomplete="email" required autofocus${invalidAttrs}>
-<button type="submit">Send code</button>
+<button type="submit">${escapeHtml(t.sendCode)}</button>
 </form>`;
   } else {
-    intro = `If ${escapeHtml(options.email || 'this address')} is allowed, a 6-digit code is on its way. It expires in 10 minutes.`;
+    intro = t.code(`<strong>${escapeHtml(options.email || '')}</strong>`);
     const emailField = `<input type="hidden" name="email" value="${escapeHtml(options.email || '')}">`;
     form = `<form method="post" action="/.vanish/access/verify-code">
 ${hidden}
 ${emailField}
-<label for="code">Code</label>
+<label for="code">${escapeHtml(t.codeLabel)}</label>
 <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7" required autofocus${invalidAttrs}>
-<button type="submit">Open preview</button>
+<button type="submit">${escapeHtml(t.open)}</button>
 </form>
 <form method="post" action="/.vanish/access/request-code" class="secondary">
 ${hidden}
 ${emailField}
-<button type="submit" class="link">Send a new code</button>
+<button type="submit" class="link">${escapeHtml(t.resend)}</button>
 </form>`;
   }
 
+  const title = escapeHtml(t.title[subject.kind]);
   const html = `<!doctype html>
-<html lang="en">
+<html lang="${locale}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow,noarchive">
-<title>Protected preview · vanish</title>
-<style>
-:root{color-scheme:dark;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#08090a;color:#dee3e9}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px}
-main{width:min(420px,100%);border:1px solid #2b3035;border-radius:10px;padding:28px;background:#0f1113}
-h1{font-size:20px;margin:0 0 8px}p{color:#8b929a;font-size:13px;line-height:1.6}
-label{display:block;font-size:12px;margin:22px 0 8px}
-input{width:100%;padding:12px;border:1px solid #343a40;border-radius:6px;background:#08090a;color:#fff;font:inherit}
-button{width:100%;margin-top:12px;padding:12px;border:0;border-radius:6px;background:#d4a850;color:#08090a;font:700 13px inherit;cursor:pointer}
-.secondary button.link{background:none;color:#8b929a;font-weight:400;text-decoration:underline;margin-top:4px}
-.error{color:#e37b7b}.mark{color:#d4a850}
-</style>
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>${title}</title>
+<style>${GATE_CSS}</style>
 </head>
 <body><main>
-<h1><span class="mark">vanish</span> protected preview</h1>
-<p>${intro}</p>
+<div class="mark">${LOCK_MARK}</div>
+<h1>${title}</h1>
+<p class="intro">${intro}</p>
 ${error}
 ${form}
 </main></body></html>`;
@@ -254,6 +341,8 @@ ${form}
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'private, no-store',
+      'Content-Language': locale,
+      Vary: 'Accept-Language',
       'X-Vanish-Access': step === 'password' ? 'password-required' : 'email-required',
       'X-Robots-Tag': 'noindex, nofollow, noarchive',
       'Referrer-Policy': 'no-referrer',
@@ -261,6 +350,41 @@ ${form}
     },
   });
 }
+
+const GATE_CSS = `
+:root{
+  color-scheme:light dark;
+  --bg:oklch(96.5% .004 85);--card:oklch(100% 0 0);--ink:oklch(25% .006 85);--soft:oklch(47% .006 85);
+  --edge:oklch(20% .01 85 / .1);--field:oklch(100% 0 0);--field-edge:oklch(20% .01 85 / .24);
+  --btn:oklch(25% .006 85);--btn-ink:oklch(98.5% .002 85);--focus:oklch(57% .17 255);--error:oklch(50% .17 27);
+  --shadow:0 1px 2px rgba(20,18,12,.06),0 18px 40px -20px rgba(20,18,12,.28);
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:oklch(16.5% .003 85);--card:oklch(21.5% .004 85);--ink:oklch(94% .004 85);--soft:oklch(73% .005 85);
+  --edge:oklch(100% 0 0 / .09);--field:oklch(17.5% .003 85);--field-edge:oklch(100% 0 0 / .18);
+  --btn:oklch(94% .004 85);--btn-ink:oklch(20% .004 85);--focus:oklch(72% .14 255);--error:oklch(74% .14 27);
+  --shadow:0 1px 2px rgba(0,0,0,.4),0 18px 40px -20px rgba(0,0,0,.7);
+}}
+*,*::before,*::after{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:24px 16px;color:var(--ink);font:400 15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+main{width:min(400px,100%);padding:32px 28px 28px;border-radius:16px;background:var(--card);box-shadow:0 0 0 1px var(--edge),var(--shadow)}
+.mark{display:grid;place-items:center;width:40px;height:40px;margin-bottom:20px;border-radius:12px;background:var(--bg);color:var(--soft);box-shadow:inset 0 0 0 1px var(--edge)}
+h1{margin:0 0 6px;font-size:19px;line-height:1.3;font-weight:600;letter-spacing:-.01em}
+p{margin:0}
+.intro{color:var(--soft);font-size:14.5px;overflow-wrap:anywhere}
+.intro strong{color:var(--ink);font-weight:500}
+label{display:block;margin:22px 0 7px;font-size:13px;font-weight:500}
+input{display:block;width:100%;height:44px;padding:0 12px;border:0;border-radius:10px;background:var(--field);color:var(--ink);font:inherit;font-size:16px;box-shadow:inset 0 0 0 1px var(--field-edge)}
+input:focus{outline:2px solid var(--focus);outline-offset:1px}
+input[aria-invalid=true]{box-shadow:inset 0 0 0 1.5px var(--error)}
+button{display:block;width:100%;height:44px;margin-top:12px;border:0;border-radius:10px;background:var(--btn);color:var(--btn-ink);font:inherit;font-weight:600;font-size:14.5px;cursor:pointer}
+button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.secondary button{height:auto;margin:14px auto 0;padding:4px 6px;width:auto;background:none;color:var(--soft);font-weight:400;font-size:13.5px;text-decoration:underline;text-underline-offset:3px}
+.secondary button:hover{color:var(--ink)}
+.error{margin-top:14px;color:var(--error);font-size:13.5px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+`;
 
 export function sanitizeReturnPath(value: string | null | undefined): string {
   if (!value || !value.startsWith('/') || value.startsWith('//') || /[\r\n]/.test(value)) {
