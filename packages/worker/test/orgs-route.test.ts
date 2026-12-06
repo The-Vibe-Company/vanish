@@ -97,6 +97,13 @@ describe('organizations', () => {
     expect(sqlite.prepare('SELECT COUNT(*) AS n FROM site_channels WHERE site_id = ?').get(site.id)).toEqual({ n: 0 });
   });
 
+  it('lets members read visit stats of a colleague site; outsiders get 404', async () => {
+    const site = await publishSite(ANA_ACME, { 'index.html': '<h1>stats</h1>' });
+    expect((await api(BEN_ACME, `/sites/${site.id}/visits`)).status).toBe(200);
+    await seedUserTier('cy', 'pro');
+    expect((await api(CY, `/sites/${site.id}/visits`)).status).toBe(404);
+  });
+
   it('shares files and bundles across members and hides them from outsiders', async () => {
     const upload = await json(await uploadFile(ANA_ACME, 'a.png', 'png-bytes'));
     expect(sqlite.prepare('SELECT user_id, org_id FROM uploads WHERE id = ?').get(upload.id))
