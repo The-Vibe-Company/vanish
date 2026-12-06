@@ -1,5 +1,6 @@
 import { createMiddleware } from 'hono/factory';
 import type { ActiveOrg, ApiKeyKind, Env, Tier, User } from '../types.js';
+import { isPublicSiteHealthRequest } from '../lib/site-health.js';
 import { hashApiKey } from '../lib/api-key.js';
 import { resolveApiKey } from '../lib/orgs.js';
 
@@ -33,7 +34,8 @@ export const authMiddleware = createMiddleware<{ Bindings: Env }>(async (c, next
   c.set('org', null);
   c.set('apiKeyKind', null);
 
-  if ((!authHeader || !authHeader.startsWith('Bearer ')) && !queryKey) {
+  if (((!authHeader || !authHeader.startsWith('Bearer ')) && !queryKey) ||
+      isPublicSiteHealthRequest(c.req.raw, c.env.BASE_URL)) {
     return next();
   }
 

@@ -2,8 +2,8 @@ import { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { CustomDomain, DomainReservation, Env, Site, Tier } from '../types.js';
 import { DOMAIN_LIMITS, isPaidTier } from '../types.js';
-import { PERSONAL_ORG_PREFIX, requestOrgId } from '../lib/orgs.js';
-import { checkSlugAvailability, validateChildDomainLabel } from '../lib/slug-namespace.js';
+import { requestOrgId } from '../lib/orgs.js';
+import { buildAssertSlugAvailableForReservationStatement, checkSlugAvailability, isSlugClaimConflictError, isSlugTombstoneConflictError, slugTombstoneError, validateChildDomainLabel } from '../lib/slug-namespace.js';
 import {
   adoptOrCreateProviderHostname,
   customDomainsConfigured,
@@ -15,6 +15,9 @@ import {
   requestCustomHostname,
   syncDomain,
 } from '../lib/custom-domains.js';
+import { SITE_HEALTH_PATH } from '../lib/site-health.js';
+import { siteSlugActorId } from '../lib/site-slug.js';
+import { siteHealthResponse } from './site-health.js';
 import { serveSite } from '../lib/site-serve.js';
 import { getSiteByChannel } from './sites.js';
 
@@ -39,6 +42,8 @@ export const customDomainMiddleware = createMiddleware<{ Bindings: Env }>(async 
   if (c.req.method !== 'GET' && c.req.method !== 'HEAD') return next();
   const hostname = requestCustomHostname(c.env, c.req.header('Host') || new URL(c.req.url).host);
   if (!hostname) return next();
+  const pathname = new URL(c.req.url).pathname;
+  if (pathname === SITE_HEALTH_PATH) return siteHealthResponse(c, hostname, hostname);
 
   const result = await c.env.DB.prepare(`
     SELECT s.id
@@ -56,7 +61,7 @@ export const customDomainMiddleware = createMiddleware<{ Bindings: Env }>(async 
     return c.html(`<!doctype html><html><head><meta name="robots" content="noindex"><title>No active preview</title></head><body style="font:16px system-ui;max-width:600px;margin:15vh auto;padding:24px"><h1>No active preview</h1><p>This Vanish domain is ready, but its channel has no active handoff.</p></body></html>`, 404);
   }
 
-  return serveSite(c, result.id, new URL(c.req.url).pathname);
+  return serveSite(c, result.id, pathname);
 });
 
 domains.post('/domains', async (c) => {
@@ -222,7 +227,9 @@ domains.post('/domains/reservation', async (c) => {
   }
   const payload = await c.req.json<{ slug?: string }>().catch(() => null);
   const rawSlug = typeof payload?.slug === 'string' ? payload.slug : '';
-  const availability = await checkSlugAvailability(c.env, rawSlug, { actorOrgId: orgId });
+  const actorUserId = siteSlugActorId(c);
+  const claim = { actorOrgId: orgId, actorUserId };
+  const availability = await checkSlugAvailability(c.env, rawSlug, claim);
   if (!availability.available) {
     if (availability.reason === 'invalid' || availability.reason === 'reserved') {
       return c.json({
@@ -230,13 +237,12 @@ domains.post('/domains/reservation', async (c) => {
         code: 'invalid_namespace',
       }, 400);
     }
+    if (availability.reason === 'tombstone' && availability.slug) {
+      return c.json(slugTombstoneError(availability.slug), 409);
+    }
     const targetName = availability.reason === 'site'
       ? 'a site'
-      : availability.reason === 'collection'
-        ? 'a collection'
-        : availability.reason === 'tombstone'
-          ? 'a recently deleted resource'
-          : 'another reservation';
+      : availability.reason === 'collection' ? 'a collection' : 'another reservation';
     return c.json({
       error: `The namespace "${availability.slug}" is already used by ${targetName}`,
       code: 'namespace_already_exists',
@@ -247,26 +253,18 @@ domains.post('/domains/reservation', async (c) => {
   const hostname = `${slug}.${baseHostname}`;
   const now = new Date().toISOString();
   try {
-    const inserted = await c.env.DB.prepare(`
-      INSERT INTO domain_reservations (hostname, slug, user_id, org_id, created_at, updated_at)
-      SELECT ?, ?, ?, ?, ?, ?
-      WHERE NOT EXISTS (
-        SELECT 1 FROM sites
-        WHERE deleted_at IS NULL AND (id = ? OR slug = ?)
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM collections
-        WHERE (deleted_at IS NULL AND (id = ? OR slug = ?))
-           OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
-      )
-    `).bind(hostname, slug, user.id, orgId, now, now, slug, slug, slug, slug, slug, orgId).run();
-    if (inserted?.meta && inserted.meta.changes !== 1) {
-      return c.json({
-        error: `The namespace "${slug}" was claimed concurrently`,
-        code: 'namespace_already_exists',
-      }, 409);
+    await c.env.DB.batch([
+      buildAssertSlugAvailableForReservationStatement(c.env.DB, { ...claim, slug }),
+      c.env.DB.prepare(`
+        INSERT INTO domain_reservations (hostname, slug, user_id, org_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).bind(hostname, slug, user.id, orgId, now, now),
+    ]);
+  } catch (error) {
+    if (isSlugTombstoneConflictError(error)) return c.json(slugTombstoneError(slug), 409);
+    if (isSlugClaimConflictError(error)) {
+      return c.json({ error: `The namespace "${slug}" was claimed concurrently`, code: 'namespace_already_exists' }, 409);
     }
-  } catch {
     const owned = await findReservation(c.env, orgId);
     return c.json(owned ? {
       error: `The ${planLabel(tier)} plan includes one Vanish namespace`,

@@ -3,7 +3,9 @@ import type { Context } from 'hono';
 import { customAlphabet, nanoid } from 'nanoid';
 import type { Env, Site, SiteSettings, Tier } from '../types.js';
 import { BLOCKED_EXTENSIONS, TIER_LIMITS, isPaidTier } from '../types.js';
-import { calculateExpiry, isExpired } from '../lib/expiry.js';
+import { calculateExpiry, isExpired, validateSiteDateExpiry } from '../lib/expiry.js';
+import { markCustomSiteSlug, SLUG_ADJECTIVES, SLUG_NOUNS, siteSlugActorId } from '../lib/site-slug.js';
+import { buildSiteConfigUpdate, expiryFromSettings, expiringWindow, preserveRelativeKeepUntil, validateRetentionPatch } from '../lib/site-retention.js';
 import { guessContentType } from '../lib/content-type.js';
 import { ensureStorageAvailable } from '../lib/storage.js';
 import { getSizedRequestBody } from '../lib/request-body.js';
@@ -22,6 +24,8 @@ import {
   buildAssertSlugAvailableForSiteStatement,
   checkSlugAvailability,
   isSlugClaimConflictError,
+  isSlugTombstoneConflictError,
+  slugTombstoneError,
   validateSlugLabel,
 } from '../lib/slug-namespace.js';
 import {
@@ -33,7 +37,6 @@ import {
   isSiteRewriteConflict,
   mergeSiteSettings,
   prepareSiteRoutingPublish,
-  upsertSiteSettings,
   validateSettingsInput,
   type SiteSettingsInput,
 } from '../lib/site-settings.js';
@@ -52,8 +55,10 @@ import {
   validateVersionLabel,
 } from '../lib/site-versions.js';
 import { utcDay, visitDayLimit } from '../lib/visits.js';
+import { archiveRetiredChannel, retireSiteChannel } from '../lib/site-health.js';
+import { siteHealthResponse } from './site-health.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
-import { orgOwnsResource, requestOrgId, resolveChannelHolder } from '../lib/orgs.js';
+import { orgOwnsResource, personalOrgId, requestOrgId, resolveChannelHolder } from '../lib/orgs.js';
 import {
   getIdempotencyKey,
   getIdempotencyOwner,
@@ -67,17 +72,6 @@ const SITE_ID = customAlphabet('0123456789abcdefghijklmnopqrstuvwxyz', 12);
 const SLUG_SUFFIX = customAlphabet('0123456789abcdefghijklmnopqrstuvwxyz', 2);
 const SITE_TOKEN_PREFIX = 'vnst_';
 const REPLACEMENT_NAME_PREFIX = '__replace__:';
-const SLUG_ADJECTIVES = [
-  'amber', 'brave', 'calm', 'clear', 'cosmic', 'crisp', 'daring', 'dusky',
-  'fuzzy', 'gentle', 'golden', 'happy', 'hidden', 'lively', 'lucky', 'mellow',
-  'neon', 'nimble', 'quiet', 'rapid', 'silver', 'solar', 'tiny', 'velvet',
-];
-const SLUG_NOUNS = [
-  'atlas', 'brook', 'canyon', 'comet', 'delta', 'ember', 'field', 'forest',
-  'harbor', 'island', 'lagoon', 'meadow', 'nova', 'orbit', 'pixel', 'river',
-  'signal', 'spark', 'stone', 'summit', 'tempo', 'valley', 'wave', 'willow',
-];
-
 const sites = new Hono<{ Bindings: Env }>();
 type AppContext = Context<{ Bindings: Env }>;
 
@@ -88,6 +82,7 @@ interface CreateSiteRequest {
   totalBytes?: number;
   slug?: string;
   days?: number;
+  until?: string;
   channel?: string;
   settings?: unknown;
 }
@@ -96,6 +91,7 @@ interface PatchSiteRequest {
   rootPath?: string;
   slug?: string;
   days?: number;
+  until?: string;
   access?: SiteAccessRequest;
 }
 
@@ -121,7 +117,7 @@ sites.use('*', async (c, next) => {
     return next();
   }
 
-  const identifier = getSiteIdentifierFromHost(c.env.BASE_URL, c.req.header('Host') || null);
+  const identifier = getSiteIdentifierFromHost(c.env.BASE_URL, c.req.header('Host') || new URL(c.req.url).host);
   if (!identifier) {
     return next();
   }
@@ -185,6 +181,11 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     }, 413);
   }
 
+  const dateExpiry = payload.until === undefined ? null : validateSiteDateExpiry(tier, payload.until, payload.days);
+  if (dateExpiry && !dateExpiry.ok) {
+    return c.json(structuredError(dateExpiry.code, dateExpiry.error, dateExpiry.status), dateExpiry.status);
+  }
+
   let customDays: number | undefined;
   if (payload.days !== undefined) {
     customDays = parsePositiveInteger(payload.days) ?? undefined;
@@ -213,18 +214,38 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     settingsPatch = validatedSettings.value;
   }
 
+  if (dateExpiry) {
+    settingsPatch = { ...settingsPatch, keepUntil: dateExpiry.keepUntil };
+  }
+
+  const slugActor = siteSlugActorId(c);
   let slug: string | null;
   if (payload.slug) {
     if (!isPaidTier(tier) || !user) {
       return c.json({ error: 'Custom vanish.sh slugs are only available on paid plans' }, 403);
     }
 
-    const availability = await checkSlugAvailability(c.env, payload.slug, { actorOrgId: orgId });
+    const claim = { actorOrgId: orgId, actorUserId: slugActor };
+    let availability = await checkSlugAvailability(c.env, payload.slug, claim);
+    if (!availability.available && availability.reason === 'site' && availability.slug) {
+      const existing = await getSiteByIdentifier(c.env, availability.slug);
+      if (existing?.slug === availability.slug && isExpired(existing.expires_at)) {
+        const personalMove = slugActor && existing.user_id === slugActor && existing.org_id === personalOrgId(slugActor);
+        if (!(orgOwnsResource(c.get('org'), existing) || personalMove)) {
+          return c.json(slugTombstoneError(availability.slug), 409);
+        }
+        await deleteSiteAndVersions(c.env, existing.id);
+        availability = await checkSlugAvailability(c.env, payload.slug, claim);
+      }
+    }
     if (!availability.available) {
       if (availability.reason === 'invalid' || availability.reason === 'reserved') {
         return c.json({
           error: 'Invalid slug. Use 1-63 lowercase letters, numbers, or hyphens, and avoid reserved names.',
         }, 400);
+      }
+      if (availability.reason === 'tombstone' && availability.slug) {
+        return c.json(slugTombstoneError(availability.slug), 409);
       }
       return c.json({ error: `Slug "${availability.slug}" is already taken` }, 409);
     }
@@ -276,7 +297,9 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
 
   const id = await generateAvailableSiteId(c.env, orgId);
   const uploadToken = SITE_TOKEN_PREFIX + nanoid(32);
-  const expiresAt = calculateExpiry(tier, customDays);
+  const configuredExpiry = expiryFromSettings(settingsPatch);
+  const expiresAt = dateExpiry ? dateExpiry.expiresAt
+    : configuredExpiry === undefined ? calculateExpiry(tier, customDays) : configuredExpiry;
   const name = sanitizeSiteName(payload.name || id);
   const identifier = slug || id;
   const settings = settingsPatch
@@ -307,7 +330,7 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
   try {
     const actorUserId = user?.id ?? null;
     const statements: D1PreparedStatement[] = [
-      buildAssertSlugAvailableForSiteStatement(c.env.DB, { id, slug, actorOrgId: orgId }),
+      buildAssertSlugAvailableForSiteStatement(c.env.DB, { id, slug, actorOrgId: orgId, actorUserId: slugActor }),
       c.env.DB.prepare(`
         INSERT INTO sites (id, user_id, org_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count, expires_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
@@ -315,10 +338,11 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     ];
 
     if (settingsPatch && hasSettingsPatch(settingsPatch)) {
-      statements.push(buildUpsertSiteSettingsStatement(c.env.DB, id, settingsPatch));
+      statements.push(buildUpsertSiteSettingsStatement(c.env.DB, id, settingsPatch, { requirePreviousChange: true }));
     }
 
-    if (user && channel && channelHolderUserId) {
+    if (user && channel && channelHolderUserId && orgId) {
+      statements.push(archiveRetiredChannel(c.env.DB, orgId, channel));
       statements.push(c.env.DB.prepare(`
         DELETE FROM site_channels
         WHERE ((user_id = ? AND channel = ?) OR (org_id = ? AND channel = ?))
@@ -345,9 +369,11 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
           AND owner = ?
           AND idempotency_key = ?
           AND status = 409
-      `).bind(201, JSON.stringify(result), 'site-create', idempotencyOwner, idempotencyKey));
+          AND EXISTS (SELECT 1 FROM sites WHERE id = ?)
+      `).bind(201, JSON.stringify(result), 'site-create', idempotencyOwner, idempotencyKey, id));
     }
 
+    if (payload.slug) statements.push(markCustomSiteSlug(c.env.DB, id));
     await c.env.DB.batch(statements);
   } catch (err) {
     if (idempotencyKey) {
@@ -355,13 +381,15 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
         console.error('Failed to clear site create idempotency reservation:', clearErr);
       });
     }
+    if (isSlugTombstoneConflictError(err)) return c.json(slugTombstoneError(slug), 409);
     if (isSlugClaimConflictError(err)) {
       return c.json(structuredError('slug_already_taken', `Slug "${slug}" is already taken`, 409), 409);
     }
     if (isNamespaceClaimConflict(err)) {
-      return c.json({
-        ...structuredError('slug_already_taken', `Slug "${slug}" is reserved as a Vanish namespace`, 409),
-      }, 409);
+      return c.json(structuredError('slug_already_taken', `Slug "${slug}" is reserved as a Vanish namespace`, 409), 409);
+    }
+    if (isSiteSlugClaimConflict(err)) {
+      return c.json(structuredError('slug_already_taken', `Slug "${slug}" is already taken`, 409), 409);
     }
     if (channel && isChannelConflict(err)) {
       const existingInOrg = orgId ? await getSiteByChannel(c.env, orgId, channel) : null;
@@ -421,45 +449,29 @@ sites.patch('/sites/:id', async (c) => {
 
   const patch = await validateSiteConfigPatch(c, site, payload);
   if (!patch.ok) {
-    return c.json({ error: patch.error }, patch.status);
+    return c.json({ error: patch.error, code: patch.code }, patch.status);
   }
 
   try {
-    const actorOrgId = requestOrgId(c);
-    const patchStatements: D1PreparedStatement[] = [];
-    if (patch.slug && patch.slug !== site.slug) {
-      patchStatements.push(buildAssertSlugAvailableForSiteStatement(c.env.DB, {
-        slug: patch.slug,
-        actorOrgId,
-      }));
+    await c.env.DB.batch(buildSiteConfigUpdate(c.env.DB, site, requestOrgId(c), siteSlugActorId(c), patch, payload.days !== undefined));
+    const updated = await getSite(c.env, site.id);
+    if (!updated || isExpired(updated.expires_at)) {
+      return c.json({ error: 'This site has expired or was deleted', code: 'site_unavailable' }, 410);
     }
-    patchStatements.push(c.env.DB.prepare(`
-      UPDATE sites
-      SET root_path = ?, slug = ?, expires_at = ?
-      WHERE id = ? AND deleted_at IS NULL
-    `).bind(patch.rootPath, patch.slug, patch.expiresAt, site.id));
-    const results = await c.env.DB.batch(patchStatements);
-    const updatedConfig = results[results.length - 1];
-    if (updatedConfig?.meta && updatedConfig.meta.changes !== 1) {
-      return c.json({ error: 'Site not found', code: 'site_not_found' }, 404);
-    }
+    return c.json(siteToJson(c.env.BASE_URL)({ ...updated, settings: await getSiteSettings(c.env.DB, site.id) }));
   } catch (error) {
+    if (patch.slug && isSlugTombstoneConflictError(error)) return c.json(slugTombstoneError(patch.slug), 409);
     if (isSlugClaimConflictError(error)) {
       return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is already taken`, 409), 409);
     }
     if (isNamespaceClaimConflict(error)) {
-      return c.json({
-        error: `Slug "${patch.slug}" is reserved as a Vanish namespace`,
-        code: 'slug_already_taken',
-      }, 409);
+      return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is reserved as a Vanish namespace`, 409), 409);
+    }
+    if (isSiteSlugClaimConflict(error)) {
+      return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is already taken`, 409), 409);
     }
     throw error;
   }
-
-  const updated = await getSite(c.env, site.id);
-  const targetSite = updated || site;
-  const settings = await getSiteSettings(c.env.DB, targetSite.id);
-  return c.json(siteToJson(c.env.BASE_URL)({ ...targetSite, settings }));
 });
 
 sites.patch('/sites/:id/settings', async (c) => {
@@ -492,8 +504,19 @@ sites.patch('/sites/:id/settings', async (c) => {
     return c.json(structuredError(validated.code, validated.error, validated.status), validated.status);
   }
 
-  const settings = await upsertSiteSettings(c.env.DB, site.id, validated.value);
-  return c.json({ siteId: site.id, settings });
+  const expiresAt = expiryFromSettings(validated.value);
+  const statements = [c.env.DB.prepare(`
+    UPDATE sites SET expires_at = CASE WHEN ? THEN ? ELSE expires_at END
+    WHERE id = ? AND deleted_at IS NULL
+      AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
+  `).bind(Number(expiresAt !== undefined), expiresAt ?? null, site.id), buildUpsertSiteSettingsStatement(
+    c.env.DB, site.id, validated.value, { requirePreviousChange: true },
+  )];
+  const [updated] = await c.env.DB.batch(statements);
+  if (!updated.meta.changes) {
+    return c.json(structuredError('site_unavailable', 'This site has expired or was deleted', 410), 410);
+  }
+  return c.json({ siteId: site.id, settings: await getSiteSettings(c.env.DB, site.id) });
 });
 
 sites.post('/sites/:id/replacements', async (c) => {
@@ -555,6 +578,13 @@ sites.post('/sites/:id/replacements', async (c) => {
     }, 413);
   }
 
+  if (payload.until !== undefined) {
+    const dateExpiry = validateSiteDateExpiry(user.tier, payload.until, payload.days);
+    if (!dateExpiry.ok) {
+      return c.json(structuredError(dateExpiry.code, dateExpiry.error, dateExpiry.status), dateExpiry.status);
+    }
+  }
+
   if ((payload.slug || payload.days !== undefined) && !isPaidTier(user.tier)) {
     return c.json({
       error: `${payload.slug ? 'Custom vanish.sh slugs' : 'Custom TTL'} are only available on paid plans`,
@@ -608,7 +638,7 @@ sites.post('/sites/:id/replacements', async (c) => {
       max_bytes: limits.maxTotalStorage,
       is_update: true,
       slug_requested: Boolean(payload.slug),
-      custom_ttl_requested: payload.days !== undefined,
+      custom_ttl_requested: payload.days !== undefined || payload.until !== undefined,
     },
   });
 
@@ -872,13 +902,14 @@ sites.post('/sites/:id/publish', async (c) => {
         initialOnly: true,
       })
     : null;
+  const expiry = expiryFromSettings(settingsPatch);
   const publishStatements = [
     ...routing.statements,
     c.env.DB.prepare(`
       UPDATE sites
-      SET published_at = ?, upload_token = NULL
+      SET published_at = ?, upload_token = NULL, expires_at = CASE WHEN ? THEN ? ELSE expires_at END
       WHERE id = ?
-    `).bind(publishedAt, site.id),
+    `).bind(publishedAt, Number(expiry !== undefined), expiry ?? null, site.id),
   ];
   if (versionSnapshot) publishStatements.push(...versionSnapshot.statements);
   if (preparedAccess.statement) publishStatements.push(preparedAccess.statement);
@@ -907,7 +938,7 @@ sites.post('/sites/:id/publish', async (c) => {
     size: freshSite.size_bytes,
     fileCount: freshSite.file_count,
     expectedFileCount: freshSite.expected_file_count,
-    expires: freshSite.expires_at,
+    expires: expiry === undefined ? (await getSite(c.env, site.id))?.expires_at ?? null : expiry,
     settings,
     ...(createdVersion ? { version: serializeSiteVersion(createdVersion, createdVersion.number) } : {}),
     ...(accessResponse ? { access: accessResponse } : {}),
@@ -968,9 +999,10 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
   const patch = await validateSiteConfigPatch(c, target, {
     slug: payload.slug,
     days: payload.days,
+    until: payload.until,
   });
   if (!patch.ok) {
-    return c.json({ error: patch.error }, patch.status);
+    return c.json({ error: patch.error, code: patch.code }, patch.status);
   }
 
   const validatedLabel = validateVersionLabel(payload.label);
@@ -1000,6 +1032,10 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     settingsPatch = validatedSettings.value;
   }
 
+  if (patch.keepUntil !== undefined) {
+    settingsPatch = { ...settingsPatch, keepUntil: patch.keepUntil };
+  }
+
   const routing = await prepareSiteRoutingPublish(c.env.DB, freshDraft, target.id, settingsPatch ?? {});
   if (!routing.ok) {
     return c.json(structuredError(routing.code, routing.error, 400), 400);
@@ -1010,6 +1046,8 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     return c.json({ error: preparedAccess.error, code: preparedAccess.code }, preparedAccess.status);
   }
 
+  const settingsExpiry = expiryFromSettings(settingsPatch);
+  const expiry = settingsExpiry === undefined ? patch.expiresAt : settingsExpiry;
   const oldFiles = versionsKept === 0 ? await listSiteObjectKeys(c.env, target.id) : [];
   const existingVersionCount = versionsKept > 0 ? await countSiteVersions(c.env.DB, target.id) : 0;
   const prunableCandidates = versionsKept > 0
@@ -1028,13 +1066,16 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       })
     : null;
 
+  const newSlug = patch.slug === target.slug ? undefined : patch.slug;
   const replacementStatements: D1PreparedStatement[] = [];
-  if (patch.slug && patch.slug !== target.slug) {
+  if (newSlug) {
     // First-statement transaction guard: aborts the ENTIRE batch before any
     // routing/file/version/draft/access change commits if a collection claimed patch.slug.
     replacementStatements.push(buildAssertSlugAvailableForSiteStatement(c.env.DB, {
-      slug: patch.slug,
+      slug: newSlug,
       actorOrgId: requestOrgId(c),
+      actorUserId: siteSlugActorId(c),
+      excludeSiteId: target.id,
     }));
   }
   replacementStatements.push(...routing.statements);
@@ -1058,17 +1099,18 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     `).bind(target.id, freshDraft.id),
     c.env.DB.prepare(`
       UPDATE sites
-      SET name = ?, root_path = ?, slug = ?, size_bytes = ?, file_count = ?, expected_file_count = ?,
-          expires_at = ?, upload_token = NULL
+      SET name = ?, root_path = ?, slug = COALESCE(?, slug), size_bytes = ?, file_count = ?, expected_file_count = ?,
+          expires_at = CASE WHEN ? THEN ? ELSE expires_at END, upload_token = NULL
       WHERE id = ?
     `).bind(
       stripReplacementName(freshDraft.name),
       freshDraft.root_path,
-      patch.slug,
+      newSlug ?? null,
       freshDraft.size_bytes,
       freshDraft.file_count,
       freshDraft.expected_file_count,
-      patch.expiresAt,
+      Number(expiry !== undefined),
+      expiry ?? null,
       target.id,
     ),
     c.env.DB.prepare(`
@@ -1090,9 +1132,14 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     replacementStatements.push(...buildPruneSiteVersionsStatements(c.env.DB, target.id, versionsKept));
   }
   if (preparedAccess.statement) replacementStatements.push(preparedAccess.statement);
+  if (newSlug) replacementStatements.push(markCustomSiteSlug(c.env.DB, target.id));
+  if (payload.days !== undefined && settingsPatch?.keepUntil === undefined) {
+    replacementStatements.push(preserveRelativeKeepUntil(c.env.DB, target.id));
+  }
   try {
     await c.env.DB.batch(replacementStatements);
   } catch (error) {
+    if (patch.slug && isSlugTombstoneConflictError(error)) return c.json(slugTombstoneError(patch.slug), 409);
     if (isSlugClaimConflictError(error)) {
       return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is already taken`, 409), 409);
     }
@@ -1100,10 +1147,10 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       return c.json(structuredError('site_rewrites_changed', 'Site routing changed during publish. Retry publish.', 409, { retryable: true }), 409);
     }
     if (isNamespaceClaimConflict(error)) {
-      return c.json({
-        error: `Slug "${patch.slug}" is reserved as a Vanish namespace`,
-        code: 'slug_already_taken',
-      }, 409);
+      return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is reserved as a Vanish namespace`, 409), 409);
+    }
+    if (isSiteSlugClaimConflict(error)) {
+      return c.json(structuredError('slug_already_taken', `Slug "${patch.slug}" is already taken`, 409), 409);
     }
     throw error;
   }
@@ -1130,7 +1177,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     size: updated?.size_bytes || freshDraft.size_bytes,
     fileCount: updated?.file_count || freshDraft.file_count,
     expectedFileCount: updated?.expected_file_count || freshDraft.expected_file_count,
-    expires: updated?.expires_at || patch.expiresAt,
+    expires: updated?.expires_at ?? null,
     settings,
     ...(createdVersion ? { version: serializeSiteVersion(createdVersion, createdVersion.number) } : {}),
     ...(accessResponse ? { access: accessResponse } : {}),
@@ -1146,6 +1193,10 @@ sites.get('/sites', async (c) => {
   const limit = parseBoundedInteger(c.req.query('limit'), 50, 1, 100);
   const offset = parseBoundedInteger(c.req.query('offset'), 0, 0, Number.MAX_SAFE_INTEGER);
   const activeOnly = c.req.query('active') !== 'false';
+  const expiryWindow = expiringWindow(c.req.query('expiring'));
+  if (!expiryWindow) {
+    return c.json(structuredError('invalid_expiring', 'expiring must be a positive integer', 400), 400);
+  }
 
   let query = `
     SELECT s.id, s.user_id, s.org_id, s.name, s.root_path, s.slug, s.upload_token, s.size_bytes,
@@ -1162,10 +1213,14 @@ sites.get('/sites', async (c) => {
   if (activeOnly) {
     query += ` AND s.deleted_at IS NULL AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime('now'))`;
   }
-  query += ` ORDER BY s.created_at DESC LIMIT ? OFFSET ?`;
+  if (expiryWindow.length) {
+    query += ` AND s.deleted_at IS NULL AND s.published_at IS NOT NULL
+      AND julianday(s.expires_at) > julianday(?) AND julianday(s.expires_at) <= julianday(?)`;
+  }
+  query += ` ORDER BY s.created_at DESC, s.id LIMIT ? OFFSET ?`;
 
   const since = utcDay(visitDayLimit(c.get('tier')) - 1);
-  const result = await c.env.DB.prepare(query).bind(since, requestOrgId(c), limit, offset)
+  const result = await c.env.DB.prepare(query).bind(since, requestOrgId(c), ...expiryWindow, limit, offset)
     .all<Site & { visit_total: number; visit_last_at: string | null }>();
   const rows = result.results || [];
   const settingsMap = await getSiteSettingsMap(c.env.DB, rows.map(site => site.id));
@@ -1226,6 +1281,8 @@ sites.get('/sites/:id/files', async (c) => {
   });
 });
 
+sites.get('/sites/:id/health', (c) => siteHealthResponse(c, c.req.param('id')));
+
 sites.get('/sites/:id', async (c) => {
   const user = c.get('user');
   if (!user) {
@@ -1271,14 +1328,7 @@ sites.delete('/sites/:id', async (c) => {
   }
 
   await deleteSiteAndVersions(c.env, site.id);
-  if (site.user_id) {
-    try {
-      await c.env.DB.prepare('DELETE FROM site_channels WHERE site_id = ?')
-        .bind(site.id).run();
-    } catch {
-      // Older self-hosted schemas and tests may not have channels yet.
-    }
-  }
+  if (site.org_id) await retireSiteChannel(c.env.DB, site.id);
 
   return c.json({ ok: true });
 });
@@ -1425,16 +1475,15 @@ async function validateSiteConfigPatch(
   site: Site,
   payload: PatchSiteRequest,
 ): Promise<
-  | { ok: true; rootPath: string; slug: string | null; expiresAt: string | null }
-  | { ok: false; error: string; status: 400 | 403 | 409 }
+  | { ok: true; rootPath?: string; slug?: string; expiresAt?: string | null; keepUntil?: string }
+  | { ok: false; error: string; code?: string; status: 400 | 403 | 409 }
 > {
   const user = c.get('user');
   if (!user) {
     return { ok: false, error: 'Authentication required', status: 403 };
   }
-  const limits = TIER_LIMITS[user.tier];
 
-  let rootPath = site.root_path;
+  let rootPath: string | undefined;
   if (payload.rootPath !== undefined) {
     const normalizedRootPath = normalizeSiteRootPath(payload.rootPath);
     if (!normalizedRootPath) {
@@ -1450,7 +1499,7 @@ async function validateSiteConfigPatch(
     rootPath = normalizedRootPath;
   }
 
-  let slug = site.slug;
+  let slug: string | undefined;
   if (payload.slug !== undefined) {
     if (!isPaidTier(user.tier)) {
       return { ok: false, error: 'Custom vanish.sh slugs are only available on paid plans', status: 403 };
@@ -1465,6 +1514,7 @@ async function validateSiteConfigPatch(
       const availability = await checkSlugAvailability(c.env, payload.slug, {
         excludeSiteId: site.id,
         actorOrgId: requestOrgId(c),
+        actorUserId: siteSlugActorId(c),
       });
       if (!availability.available) {
         if (availability.reason === 'invalid' || availability.reason === 'reserved') {
@@ -1474,32 +1524,17 @@ async function validateSiteConfigPatch(
             status: 400,
           };
         }
+        if (availability.reason === 'tombstone' && availability.slug) {
+          return { ok: false, ...slugTombstoneError(availability.slug), status: 409 };
+        }
         return { ok: false, error: `Slug "${availability.slug}" is already taken`, status: 409 };
       }
       slug = availability.slug;
     }
   }
 
-  let expiresAt = site.expires_at;
-  if (payload.days !== undefined) {
-    const customDays = parsePositiveInteger(payload.days);
-    if (!customDays) {
-      return { ok: false, error: 'days must be a positive integer', status: 400 };
-    }
-    if (!limits.customTtl) {
-      return { ok: false, error: 'Custom TTL is only available on paid plans', status: 403 };
-    }
-    if (customDays > limits.maxCustomExpiryDays) {
-      return {
-        ok: false,
-        error: `Maximum custom TTL is ${limits.maxCustomExpiryDays} days.`,
-        status: 400,
-      };
-    }
-    expiresAt = calculateExpiry(user.tier, customDays);
-  }
-
-  return { ok: true, rootPath, slug, expiresAt };
+  const retention = validateRetentionPatch(user.tier, payload);
+  return retention.ok ? { ...retention, rootPath, slug } : retention;
 }
 
 async function generateAvailableSiteId(env: Env, actorOrgId: string | null): Promise<string> {
@@ -1779,6 +1814,10 @@ function getExtension(path: string): string {
 async function deleteSiteAndVersions(env: Env, siteId: string): Promise<void> {
   await deleteSiteVersionsAndObjects(env, siteId);
   await deleteSiteObjectsAndMarkDeleted(env, siteId);
+}
+
+function isSiteSlugClaimConflict(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('UNIQUE constraint failed: sites.slug');
 }
 
 function isNamespaceClaimConflict(error: unknown): boolean {

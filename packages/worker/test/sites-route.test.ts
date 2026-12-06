@@ -671,9 +671,9 @@ describe('site routes', () => {
     });
 
     const gate = await request(env, `/s/${draft.id}/asset.js`);
-    expect(gate.status).toBe(200);
+    expect(gate.status).toBe(401);
     expect(gate.headers.get('Cache-Control')).toBe('private, no-store');
-    expect(gate.headers.get('X-Vanish-Access')).toBe('password-required');
+    expect(gate.headers.get('X-Vanish-Access')).toBe('required');
     const gateHtml = await gate.text();
     expect(gateHtml).toContain('protected preview');
     expect(gateHtml).toContain(`value="/s/${draft.id}/asset.js"`);

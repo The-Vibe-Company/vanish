@@ -904,7 +904,8 @@ describe('site settings contract and serveSite extraction', () => {
       expect(access.status).toBe(200);
       for (const path of ['/docs', '/client/route']) {
         const gate = await request(path, { headers: { Accept: 'application/json' } }, origin);
-        expect(gate.headers.get('X-Vanish-Access')).toBe('password-required');
+        expect(gate.status).toBe(401);
+        expect(gate.headers.get('X-Vanish-Access')).toBe('required');
         expect(gate.headers.get('Location')).toBeNull();
         expect(gate.headers.get('Cache-Control')).toContain('no-store');
       }

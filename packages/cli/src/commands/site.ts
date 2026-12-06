@@ -24,6 +24,7 @@ export interface SiteOptions {
   json?: boolean;
   clipboard?: boolean;
   days?: number;
+  until?: string;
   update?: string;
   dryRun?: boolean;
   idempotencyKey?: string;
@@ -99,6 +100,10 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
 
   if (isSiteConfigPath(rootPath) || (!files.some(file => file.sitePath === rootPath) && !options.dryRun)) {
     fail(`Error: Root file is not included in site files: ${rootPath}`, options, 'root_not_included');
+  }
+
+  if (options.days !== undefined && options.until !== undefined) {
+    fail('Error: Use either --days or --until for site retention.', options, 'conflicting_retention');
   }
 
   const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
@@ -183,7 +188,7 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       }
     } catch (err) {
       if (err instanceof CliExit) throw err;
-      if (isUpdate || options.slug || options.days || options.domain || config.org || totalBytes > ANONYMOUS_SITE_MAX_BYTES) {
+      if (isUpdate || options.slug || options.days || options.until !== undefined || options.domain || config.org || totalBytes > ANONYMOUS_SITE_MAX_BYTES) {
         failWithUnknownError(err, options, 'Failed to check account limits');
       }
       accountTier = 'anonymous';
@@ -235,6 +240,7 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       totalBytes,
       slug: options.slug,
       days: options.days,
+      until: options.until,
     };
 
     if (isUpdate) {
@@ -293,11 +299,13 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
         ? await client.publishSiteReplacement(updateTarget!, draft.id, draft.token, {
           slug: options.slug,
           days: options.days,
+          until: options.until,
           ...publishOptions,
         }, { idempotencyKey: `${options.idempotencyKey}:publish` })
         : await client.publishSiteReplacement(updateTarget!, draft.id, draft.token, {
           slug: options.slug,
           days: options.days,
+          until: options.until,
           ...publishOptions,
         }))
       : (options.idempotencyKey

@@ -322,7 +322,8 @@ describe('site deploy history and rollback', () => {
 
     // Unauthenticated visitor still hits the password gate (access policy intact)
     const gated = await fetchWorker(`/s/tender-demo/`);
-    expect(gated.headers.get('X-Vanish-Access')).toBe('password-required');
+    expect(gated.status).toBe(401);
+    expect(gated.headers.get('X-Vanish-Access')).toBe('required');
 
     // Site settings intact + GET /sites/:id exposes versionsBytes (only v2 objects, not live v1 objects!)
     const siteInfoRes = await fetchWorker(`/sites/${p1.id}`, {

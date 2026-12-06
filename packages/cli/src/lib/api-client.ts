@@ -475,6 +475,7 @@ export class VanishClient {
     totalBytes: number;
     slug?: string;
     days?: number;
+    until?: string;
     channel?: string;
   }, options?: RequestOptions): Promise<CreateSiteResult> {
     const response = await fetch(`${this.apiUrl}/sites`, {
@@ -497,6 +498,7 @@ export class VanishClient {
     totalBytes: number;
     slug?: string;
     days?: number;
+    until?: string;
   }, options?: RequestOptions): Promise<CreateReplacementResult> {
     const response = await fetch(`${this.apiUrl}/sites/${encodeURIComponent(siteIdOrSlug)}/replacements`, {
       method: 'POST',
@@ -578,6 +580,7 @@ export class VanishClient {
     options?: {
       slug?: string;
       days?: number;
+      until?: string;
       access?: Exclude<AccessInput, { mode: 'link' }>;
       label?: string;
       settings?: Partial<SiteSettingsInfo>;
@@ -602,11 +605,12 @@ export class VanishClient {
     return response.json() as Promise<PublishSiteResult>;
   }
 
-  async listSites(options: { active?: boolean; limit?: number; offset?: number } = {}): Promise<{ sites: SiteInfo[]; limit: number; offset: number }> {
+  async listSites(options: { active?: boolean; limit?: number; offset?: number; expiring?: number } = {}): Promise<{ sites: SiteInfo[]; limit: number; offset: number }> {
     const params = new URLSearchParams();
     if (options.active !== undefined) params.set('active', String(options.active));
     if (options.limit !== undefined) params.set('limit', String(options.limit));
     if (options.offset !== undefined) params.set('offset', String(options.offset));
+    if (options.expiring !== undefined) params.set('expiring', String(options.expiring));
     const query = params.toString() ? `?${params.toString()}` : '';
     const response = await fetch(`${this.apiUrl}/sites${query}`, {
       headers: this.authHeaders(),
@@ -698,7 +702,7 @@ export class VanishClient {
     return response.json() as Promise<{ channel: string; site: SiteInfo }>;
   }
 
-  async patchSite(siteIdOrSlug: string, input: { rootPath?: string; slug?: string; days?: number }): Promise<SiteInfo> {
+  async patchSite(siteIdOrSlug: string, input: { rootPath?: string; slug?: string; days?: number; until?: string }): Promise<SiteInfo> {
     const response = await fetch(`${this.apiUrl}/sites/${encodeURIComponent(siteIdOrSlug)}`, {
       method: 'PATCH',
       headers: this.jsonHeaders(),

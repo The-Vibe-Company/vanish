@@ -1,5 +1,7 @@
 import type { Context } from 'hono';
 import type { Env, Site, SiteFile } from '../types.js';
+import { SITE_HEALTH_PATH } from './site-health.js';
+import { siteHealthResponse } from '../routes/site-health.js';
 import { isExpired } from './expiry.js';
 import { guessContentType } from './content-type.js';
 import { recordSiteVisit } from './visits.js';
@@ -30,7 +32,8 @@ export async function serveSite(
 
 /**
  * Resolves and serves a published site if `identifier` matches one; returns
- * `null` ONLY when no published site owns `identifier`. An existing site's
+ * `null` when no published site owns `identifier`. The reserved health path
+ * always returns a health response, including for unknown sites. An existing site's
  * 404/410/access-gate response is returned directly so callers never perform
  * an extra D1 read or fall through to a collection on the site hot path.
  */
@@ -40,6 +43,10 @@ export async function serveSiteIfFound(
   pathname: string,
   browserReturnPath = pathname,
 ): Promise<Response | null> {
+  if (pathname === SITE_HEALTH_PATH) {
+    return siteHealthResponse(c, identifier);
+  }
+
   const site = await getPublishedSiteByIdentifier(c.env, identifier);
 
   if (!site) {
@@ -54,7 +61,10 @@ export async function serveSiteIfFound(
   const access = await getSiteAccess(c.env, site.id);
   const protectedSite = isProtectedPolicy(access);
   if (protectedSite && !(await hasSiteAccess(c.req.raw, c.env, access))) {
-    return renderAccessGate({ kind: 'site', id: site.id }, access.mode === 'email' ? 'email' : 'password', browserReturnPath);
+    const gate = renderAccessGate({ kind: 'site', id: site.id }, access.mode === 'email' ? 'email' : 'password', browserReturnPath);
+    gate.headers.set('X-Vanish-Access-Mode', access.mode);
+    gate.headers.set('X-Vanish-Access', 'required');
+    return new Response(gate.body, { status: 401, headers: gate.headers });
   }
 
   const request = decodeRoutingPath(pathname);
@@ -187,7 +197,7 @@ export async function deleteSiteObjectsAndMarkDeleted(env: Env, id: string): Pro
 
 async function markSiteDeleted(env: Env, id: string): Promise<void> {
   await env.DB.prepare(`
-    UPDATE sites SET deleted_at = datetime('now') WHERE id = ?
+    UPDATE sites SET deleted_at = datetime('now') WHERE id = ? AND deleted_at IS NULL
   `).bind(id).run();
 }
 

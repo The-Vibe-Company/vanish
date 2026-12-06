@@ -84,6 +84,41 @@ vanish site ./demo --root index.html --days 90
 # Pro, up to 365 days
 ```
 
+Keep a demo available until a calendar date:
+
+```bash
+vanish site ./demo --root index.html --slug tender-demo --until 2027-03-31
+vanish sites extend tender-demo --until 2027-06-30
+vanish sites ls --expiring 30 --json
+```
+
+`--until` keeps the demo available through the end of that date in UTC,
+including the final second. Vanish validates the date against your plan's retention limit (365 days from
+now on Pro) and reports the latest permitted date if the request exceeds it.
+Unlimited plans accept any future date or `--until never` to remove expiry.
+`--days` remains available for relative expiration. Extending an active demo
+keeps its URL. Before sharing, use link access for anonymous visitors. Vanish
+serves the uploaded page unchanged, allows iframe embedding for link-access
+sites, and sends a no-index header.
+
+Vanish sends at most one expiry digest per paid organization each UTC day to
+its owners and admins. A new 14-day or 2-day threshold triggers the digest,
+which lists every durable site expiring in the next 14 days and its days
+remaining. An explicit keep-until date, custom slug, channel, or attached
+custom domain qualifies a site. Extending a durable site with `--until` or
+`--days` starts a new reminder cycle. After deletion or
+expiry, a different owner must wait 400 days from soft deletion to claim
+the Vanish site hostname. The original owner can reclaim the slug immediately.
+
+For automated monitoring, request `GET /sites/<id>/health` on the API host or
+`GET /.vanish/health` on the demo hostname, including an attached custom
+domain. Both are public, rate limited, and excluded from visit tracking.
+The JSON fields are `ok`, `status`, `url`, `expiresAt`, and `daysLeft`.
+Live and protected sites return HTTP 200, expired or deleted sites return
+410. Drafts and unknown sites return the same 404. Days remaining round up
+to a whole day. Protected pages return 401 with `X-Vanish-Access: required`
+until the visitor signs in.
+
 JSON output:
 
 ```bash
@@ -349,7 +384,7 @@ Sites support an optional `settings` object that survives site replacements (key
 - `spaFallback`: boolean (default `false`)
 - `rewrites`: array of `{ "source": "/...", "destination": "/..." }` rules (up to 100, default `[]`)
 - `notFoundPath`: relative site file path (e.g. `"404.html"`) or `null` (default `null`)
-- `keepUntil`: ISO-8601 date (`YYYY-MM-DD`) or UTC timestamp, or `null` (default `null`)
+- `keepUntil`: future ISO-8601 date (`YYYY-MM-DD`) or UTC timestamp that updates site expiry. Unlimited sites can use `"never"` to remove expiry. Use `null` to clear the setting and retain the current expiration (default `null`).
 
 `POST /sites`, `POST /sites/:id/publish`, and `POST /sites/:id/replacements/:draftId/publish` accept an optional `settings` object. Authenticated owners can update settings directly with `PATCH /sites/:id/settings`:
 

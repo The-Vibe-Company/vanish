@@ -83,7 +83,7 @@ describe('email allowlists and protected files', () => {
       expect(site.access).toMatchObject({ mode: 'email', emailCount: 1 });
 
       const gate = await request(`/s/${site.id}/app.js`);
-      expect(gate.headers.get('X-Vanish-Access')).toBe('email-required');
+      expect(gate.headers.get('X-Vanish-Access')).toBe('required');
       expect(gate.headers.get('Cache-Control')).toBe('private, no-store');
       const gateHtml = await gate.text();
       expect(gateHtml).toContain('action="/.vanish/access/request-code"');
@@ -166,7 +166,7 @@ describe('email allowlists and protected files', () => {
       expect(await change.json()).toMatchObject({ mode: 'email', emailCount: 1, allowedEmails: ['bo@example.com'] });
 
       const after = await request(`/s/${site.id}/`, { headers: { Cookie: cookie } });
-      expect(after.headers.get('X-Vanish-Access')).toBe('email-required');
+      expect(after.headers.get('X-Vanish-Access')).toBe('required');
     });
 
     it('returns the allowlist to the owner only', async () => {
