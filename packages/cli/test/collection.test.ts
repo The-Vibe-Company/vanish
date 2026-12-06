@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
     patchCollection: vi.fn(),
     deleteCollection: vi.fn(),
     getSiteChannel: vi.fn(),
+    getSite: vi.fn(),
   },
 }));
 
@@ -90,6 +91,9 @@ describe('collection CLI commands', () => {
     mocks.client.patchCollection.mockReset();
     mocks.client.deleteCollection.mockReset();
     mocks.client.getSiteChannel.mockReset().mockResolvedValue(null);
+    mocks.client.getSite.mockReset().mockRejectedValue(new VanishApiError('Site not found', {
+      error: 'Site not found', status: 404,
+    }));
 
     mocks.loadConfig.mockReturnValue({
       api_url: 'https://vanish.sh',
@@ -197,6 +201,19 @@ describe('collection CLI commands', () => {
     await collectionCreateCommand('Directions', [url], { json: true });
 
     expect(mocks.client.createCollection).toHaveBeenCalledWith({ title: 'Directions', sites: [url] });
+  });
+
+  it('prefers an existing site slug when a channel has the same name', async () => {
+    mocks.client.getSiteChannel.mockResolvedValue({ site: { id: 'channel-site' } });
+    mocks.client.getSite.mockResolvedValue({ id: 'original-site' });
+    mocks.client.createCollection.mockResolvedValue(sampleCollection);
+    mocks.client.patchCollection.mockResolvedValue(sampleCollection);
+
+    await collectionCreateCommand('Directions', ['dir-a'], { json: true });
+    await collectionAddCommand('directions-ft', ['dir-a'], { json: true });
+
+    expect(mocks.client.createCollection).toHaveBeenCalledWith({ title: 'Directions', sites: ['dir-a'] });
+    expect(mocks.client.patchCollection).toHaveBeenCalledWith('directions-ft', { add: ['dir-a'] });
   });
 
   it.each([
