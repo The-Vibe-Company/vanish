@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.24](https://github.com/The-Vibe-Company/vanish/compare/vanish-cli-v0.1.23...vanish-cli-v0.1.24) (2026-12-06)
+
+
+### Features
+
+* add privacy-light site visit reporting ([#90](https://github.com/The-Vibe-Company/vanish/issues/90)) ([b735e0e](https://github.com/The-Vibe-Company/vanish/commit/b735e0e0f5d13c43ca7c478ebe28519822959583))
+* **cli:** support organization switching and service keys ([#97](https://github.com/The-Vibe-Company/vanish/issues/97)) ([31951e5](https://github.com/The-Vibe-Company/vanish/commit/31951e5aff27a53a47ccb95635a7b258422faa09))
+* **collections:** add gallery collections API, host page, and CLI ([#96](https://github.com/The-Vibe-Company/vanish/issues/96)) ([5fff14f](https://github.com/The-Vibe-Company/vanish/commit/5fff14ff3bd90de318345531be96bfa121ed9b7d))
+* presentation mode with device frames (vanish site --present) ([#92](https://github.com/The-Vibe-Company/vanish/issues/92)) ([e3e737a](https://github.com/The-Vibe-Company/vanish/commit/e3e737aed854d8fde9c3ffc9d9c188637ca310f8))
+* **sites:** add deploy history and one-command rollback ([#94](https://github.com/The-Vibe-Company/vanish/issues/94)) ([005efbf](https://github.com/The-Vibe-Company/vanish/commit/005efbfdf1364d46fc507e487a894571c10f7af2))
+* support durable demo retention and health ([#93](https://github.com/The-Vibe-Company/vanish/issues/93)) ([cffe8b8](https://github.com/The-Vibe-Company/vanish/commit/cffe8b8f513556e85ffd6f804628020a672eb5b9))
+* support static mini-site routing ([#91](https://github.com/The-Vibe-Company/vanish/issues/91)) ([ba65d3e](https://github.com/The-Vibe-Company/vanish/commit/ba65d3ee6240799b73d74cbafc6808e50854f478))
+
 ## [0.1.23](https://github.com/The-Vibe-Company/vanish/compare/vanish-cli-v0.1.22...vanish-cli-v0.1.23) (2026-11-01)
 
 
