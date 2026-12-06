@@ -296,7 +296,7 @@ export const TIER_LIMITS = {
     imageOnly: false,
     customTtl: true,
     presentation: true,
-    versionsKept: 20,
+    versionsKept: 50,
     visitStats: true,
   },
 } as const;

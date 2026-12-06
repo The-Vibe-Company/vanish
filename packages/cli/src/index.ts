@@ -13,6 +13,7 @@ import { statusCommand } from './commands/status.js';
 import { updateCommand } from './commands/update.js';
 import { siteVisitsCommand } from './commands/site-visits.js';
 import { sitesListCommand, siteInfoCommand, siteRmCommand, siteExtendCommand, siteVerifyCommand, siteAccessCommand, fileAccessCommand } from './commands/sites.js';
+import { siteRollbackCommand, siteVersionsCommand } from './commands/site-versions.js';
 import { collectEmail } from './lib/access-options.js';
 import { keysCreateCommand, keysListCommand, keysRevokeCommand } from './commands/keys.js';
 import { bundleCommand } from './commands/bundle.js';
@@ -64,6 +65,7 @@ program
   .option('--password-stdin', 'Protect the published site using a password read from stdin')
   .option('--allow-email <email>', 'Only let these emails open the site, via a one-time code (Pro, repeatable)', collectEmail)
   .option('--days <days>', 'Custom retention in days (paid plans, 1-365)', parseInt)
+  .option('--label <label>', 'Optional label for this published version')
   .option('--spa', 'Serve the root file for unresolved routes')
   .option('--no-clean-urls', 'Disable extensionless HTML routes')
   .option('--not-found <path>', 'File to serve for missing routes')
@@ -132,6 +134,21 @@ sites
   .option('--allow-email <email>', 'Allowed email for email mode (Pro, repeatable)', collectEmail)
   .option('--json', 'Output as JSON')
   .action(siteAccessCommand);
+
+sites
+  .command('versions')
+  .description('List deploy versions for an owned mini-site')
+  .argument('<site>', 'site ID, slug, or channel')
+  .option('--json', 'Output as JSON')
+  .action(siteVersionsCommand);
+
+sites
+  .command('rollback')
+  .description('Roll back an owned mini-site to a previous version')
+  .argument('<site>', 'site ID, slug, or channel')
+  .option('--to <number>', 'Version number to roll back to (defaults to previous)')
+  .option('--json', 'Output as JSON')
+  .action(siteRollbackCommand);
 
 const files = program
   .command('files')
@@ -345,13 +362,15 @@ program
 
 // Default: if first arg looks like a file path, treat as upload
 const args = process.argv.slice(2);
-const siteLifecycleSubcommands = ['info', 'rm', 'extend', 'verify'];
+const siteLifecycleSubcommands = ['info', 'rm', 'extend', 'verify', 'versions', 'rollback'];
 const VALUE_OPTIONS = new Set([
   '--channel',
   '--days',
   '--idempotency-key',
+  '--label',
   '--root',
   '--slug',
+  '--to',
   '--update',
 ]);
 const hasSiteRootFlag = args.some(arg => arg === '--root' || arg.startsWith('--root='));

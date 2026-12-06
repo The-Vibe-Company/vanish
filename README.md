@@ -202,9 +202,36 @@ vanish sites ls --json
 vanish sites info quiet-river-42 --json
 vanish sites verify quiet-river-42 --json
 printf '%s' "$PREVIEW_PASSWORD" | vanish sites verify quiet-river-42 --password-stdin --json
+vanish sites versions quiet-river-42 --json
+vanish sites rollback quiet-river-42
+vanish sites rollback quiet-river-42 --to 1
 vanish sites extend quiet-river-42 --days 90 --json
 vanish sites rm quiet-river-42 --json
 ```
+
+### Deploy history and rollback
+
+Every authenticated publish or replacement publish snapshots the site's file manifest into version history (Free retains the latest 3 versions; Pro retains the latest 20 versions; Unlimited retains the latest 50 versions; anonymous sites keep 0 versions and behave as single-shot ephemeral publishes). Pass an optional `--label` when publishing or updating:
+
+```bash
+vanish site ./demo --root index.html --channel tender-demo --label "v1 initial"
+vanish site ./demo --root index.html --channel tender-demo --label "v2 après retours"
+vanish sites versions tender-demo
+vanish sites rollback tender-demo          # rolls back to the previous version at the same URL
+vanish sites rollback tender-demo --to 1   # rolls back to an explicit version number
+```
+
+API endpoints:
+
+- `GET /sites/:id/versions` lists retained versions newest-first, along with `currentVersion`, `versionsKept`, and `versionsBytes`.
+- `POST /sites/:id/versions/:number/rollback` atomically restores the files and root path of version `N` at the same URL, leaving access policy and settings intact, and appends a new version entry labelled `"rollback of N"`.
+- `POST /sites/:id/publish` and `POST /sites/:id/replacements/:draftId/publish` accept an optional `label` string (up to 200 characters).
+
+Storage accounting and scope:
+
+- Retained versions count toward account storage **only for objects not shared with the live site** (deduplicated per unique R2 object). Per-site non-live version storage is exposed as `versionsBytes` on `GET /sites/:id` and `GET /sites/:id/versions`, and included in `GET /me` (`stats.site_versions_bytes` and `stats.total_bytes`).
+- When a publish or rollback exceeds the tier's retained version count, older versions are pruned and only R2 objects no longer referenced by the live site or any retained version are deleted. Deleting or expiring a site removes all of its retained versions and objects.
+- Settings (presentation, routing) are per site, not per version, in v1.
 
 ### Static routing
 
@@ -395,10 +422,10 @@ keep working and act as a `member`. Resources of another org answer `404`.
 One user cannot reuse the same channel name in two orgs.
 
 The `unlimited` plan is assigned by ops only (never sold): no total storage
-cap, 5 GB per file, 50,000 files per site, no forced expiry, 5,000 requests per
-hour, and 500 custom domains / domain routes. Org slugs listed in the
-`UNLIMITED_ORG_SLUGS` worker var (default `tvc`, The Vibe Company) are always
-unlimited.
+cap, 5 GB per file, 50,000 files per site, no forced expiry, 50 retained deploy
+versions, 5,000 requests per hour, and 500 custom domains / domain routes. Org
+slugs listed in the `UNLIMITED_ORG_SLUGS` worker var (default `tvc`, The Vibe
+Company) are always unlimited.
 
 ## Tiers
 
@@ -412,6 +439,7 @@ unlimited.
 | Password protection (sites and files) | No | Yes | Yes |
 | Email allowlist (one-time code) | No | No | Yes |
 | Site limits | 300 MB, 100 files | 500 files, within 50 MB total | 5,000 files, within 10 GB total |
+| Deploy versions kept | 0 (none) | 3 | 20 |
 | File uploads | Images only | All except executables | All except executables |
 | Max file size | 300 MB | 50 MB | 1 GB |
 | Total storage | Ephemeral only | 50 MB | 10 GB |
