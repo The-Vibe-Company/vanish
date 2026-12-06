@@ -45,19 +45,26 @@ export function wrapSqliteD1(sqlite: DatabaseSync): D1Database {
     }
   }
 
+  let batchQueue: Promise<unknown> = Promise.resolve();
+
   const d1 = {
     prepare: (sql: string) => new Statement(sql),
     async batch(statements: Statement[]) {
-      sqlite.exec('BEGIN');
-      try {
-        const results = [];
-        for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
-        return results;
-      } catch (err) {
-        sqlite.exec('ROLLBACK');
-        throw err;
-      }
+      const runBatch = async () => {
+        sqlite.exec('BEGIN');
+        try {
+          const results = [];
+          for (const statement of statements) results.push(await statement.run());
+          sqlite.exec('COMMIT');
+          return results;
+        } catch (err) {
+          sqlite.exec('ROLLBACK');
+          throw err;
+        }
+      };
+      const result = batchQueue.then(runBatch, runBatch);
+      batchQueue = result.catch(() => {});
+      return result;
     },
     async exec(sql: string) {
       sqlite.exec(sql);

@@ -762,7 +762,12 @@ describe('collections routes and host gallery', () => {
     const orphanMembers = sqlite.prepare(`SELECT COUNT(*) AS count FROM collection_sites WHERE collection_id = ?`).get('colrace12345') as { count: number };
     expect(orphanMembers.count).toBe(0);
 
-    // Deterministic host precedence: even if a residual race ever put both in D1, site ALWAYS wins (root AND 404 sub-path)
+    // DB-level trigger refuses direct cross-table duplicate inserts even when app checks are bypassed
+    expect(() => sqlite.prepare(`INSERT INTO collections (id, user_id, slug, title) VALUES (?, ?, ?, ?)`)
+      .run('colforced123', 'user-race', 'race-slug', 'Should Never Win')).toThrow(/vanish_slug_claim_conflict/);
+
+    // Deterministic host precedence: even if a pre-existing duplicate existed before migration 0007, site ALWAYS wins (root AND 404 sub-path)
+    sqlite.exec('DROP TRIGGER trg_collections_slug_claim_insert');
     sqlite.prepare(`INSERT INTO collections (id, user_id, slug, title) VALUES (?, ?, ?, ?)`)
       .run('colforced123', 'user-race', 'race-slug', 'Should Never Win');
 
