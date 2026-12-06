@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import type { Env } from '../types.js';
 import { PLAN_PRICES_EUR, TIER_LIMITS } from '../types.js';
 import { POSTHOG_MASK_USER_CONTENT, posthogConfig, posthogInitScript } from '../lib/posthog.js';
+import { DASHBOARD_NAV_ICONS, dashboardModulesCss, dashboardModulesScript } from './dashboard/index.js';
 
 const dashboard = new Hono<{ Bindings: Env }>();
 
@@ -722,6 +723,7 @@ body:has(.login-screen) { background: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+${dashboardModulesCss}
 </style>
 </head>
 <body>
@@ -882,6 +884,7 @@ body:has(.login-screen) { background: var(--muted); }
   function retentionLabel(tier) {
     var lim = TIER_LIMITS[tier] || TIER_LIMITS.free;
     var h = lim.maxExpiryHours;
+    if (h === null) return 'no expiry';
     if (h >= 24) return Math.round(h / 24) + 'd';
     return h + 'h';
   }
@@ -1124,6 +1127,8 @@ body:has(.login-screen) { background: var(--muted); }
       expires: expiresAt || 0,
       published_at: parseSqlDate(s.published_at),
       access_mode: s.access_mode || 'link',
+      settings: s.settings || null,
+      visits: s.visits || null,
       draft: !s.published_at,
       hasExpiry: expiresAt != null,
       expired: expiresAt != null && expiresAt <= Date.now()
@@ -1233,6 +1238,8 @@ body:has(.login-screen) { background: var(--muted); }
   function renderSection() {
     switch (state.section) {
       case 'sites': return renderSitesPage();
+      case 'collections': return renderCollectionsPage();
+      case 'members': return renderMembersPage();
       case 'files': return renderFilesPage();
       case 'keys': return renderKeysPage();
       case 'domains': return renderDomainsPage();
@@ -1254,9 +1261,11 @@ body:has(.login-screen) { background: var(--muted); }
     var items = [
       { id: 'overview', label: 'Home', icon: '<path d="M3 3h5v5H3V3zm0 7h5v5H3v-5zm7-7h5v5h-5V3zm0 7h5v5h-5v-5z"/>' },
       { id: 'sites', label: 'Sites', icon: '<path d="M2 4h12v9H2V4zm1 1v1h10V5H3zm0 2v5h10V7H3z"/>' },
+      { id: 'collections', label: 'Collections', icon: DASHBOARD_NAV_ICONS_JS.collections },
       { id: 'files', label: 'Files', icon: '<path d="M4 2h5l3 3v9H4V2zm5 0v3h3"/>' },
       { id: 'domains', label: 'Domains', icon: '<path d="M2 8a6 6 0 1 0 12 0A6 6 0 0 0 2 8zm1.5 0h9M8 2c2 2 2 10 0 12M8 2C6 4 6 12 8 14"/>' },
       { id: 'keys', label: 'Access keys', icon: '<path d="M11 6a3 3 0 1 1-2.83 4H5v2H3v-2H1v-2h7.17A3 3 0 0 1 11 6zm0 2a1 1 0 1 0 0 2 1 1 0 0 0 0-2z"/>' },
+      { id: 'members', label: 'Members', icon: DASHBOARD_NAV_ICONS_JS.members },
       { id: 'billing', label: 'Plan', icon: '<path d="M2 4h12v3H2V4zm0 4h12v5H2V8zm2 2v1h3v-1H4z"/>' },
       { id: 'settings', label: 'Settings', icon: '<path d="M8 5a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm5.5 4.2.9.7-1 1.7-1.1-.3-1.1.6-.3 1.1H8.1l-.3-1.1-1.1-.6-1.1.3-1-1.7.9-.7v-1.4l-.9-.7 1-1.7 1.1.3 1.1-.6.3-1.1h2.8l.3 1.1 1.1.6 1.1-.3 1 1.7-.9.7v1.4z"/>' }
     ];
@@ -1279,13 +1288,13 @@ body:has(.login-screen) { background: var(--muted); }
         '</button>';
     }
 
-    var tierClass = 'tier-' + me.tier;
     var sinceLabel = me.created_at ? fmtDate(parseSqlDate(me.created_at)) : '—';
 
     return '<aside class="sidebar">' +
       '<div class="sb-brand">' +
         '<a href="/" class="sb-logo"><span class="sb-mark">v</span><span class="sb-wordmark">vanish<span class="dot">.</span></span></a>' +
       '</div>' +
+      renderOrgSwitcher() +
       '<nav class="sb-nav">' +
         '<div class="sb-section-label">Your space</div>' +
         navHtml +
@@ -1297,7 +1306,7 @@ body:has(.login-screen) { background: var(--muted); }
           '<div class="sb-user-meta">' +
             '<div class="sb-user-name">@' + escapeHtml(me.username || 'anon') + '</div>' +
             '<div class="sb-user-tier">' +
-              '<span class="tier-tag ' + tierClass + '">' + escapeHtml(me.tier) + '</span>' +
+              planTag(me.tier) +
               '<span class="sb-user-since">since ' + escapeHtml(sinceLabel) + '</span>' +
             '</div>' +
           '</div>' +
@@ -1379,7 +1388,7 @@ body:has(.login-screen) { background: var(--muted); }
       { label: 'Update in place', cmd: 'vanish site ./demo --update <site-id>' },
       { label: 'Single-file upload', cmd: 'vanish upload screenshot.png' }
     ];
-    if (me.tier === 'pro') {
+    if (isPaidPlan(me.tier)) {
       quickCmds.push({ label: 'Custom slug + 90 days', cmd: 'vanish site ./slides --slug workshop --days 90' });
     }
     var quickHtml = '<div class="ov-quickref">' + quickCmds.map(function(qc) {
@@ -1568,6 +1577,7 @@ body:has(.login-screen) { background: var(--muted); }
             '<div class="sd-field"><div class="sd-label">Created</div><div class="sd-val">' + fmtDate(s.created) + ' · ' + fmtAgo(s.created) + '</div></div>' +
           '</div>' +
           (accessError ? '<div class="form-error" role="alert">' + escapeHtml(accessError) + '</div>' : '') +
+          renderSiteDrawer(s) +
           '<div class="sd-actions">' +
             (s.draft ? '' :
               '<button class="btn ghost btn-sm" data-action="copy" data-text="' + attr(s.url) + '" data-msg="URL copied">Copy URL</button>' +
@@ -1578,7 +1588,7 @@ body:has(.login-screen) { background: var(--muted); }
               '<button class="btn ghost btn-sm" data-action="link-site" data-id="' + attr(s.id) + '"' +
                 (accessPending || s.access_mode === 'link' ? ' disabled' : '') +
                 (s.access_mode === 'link' ? ' aria-current="true"' : '') + '>Anyone with link</button>' +
-              (state.me && state.me.tier === 'pro'
+              (state.me && isPaidPlan(state.me.tier)
                 ? '<button class="btn ghost btn-sm" data-action="email-site" data-id="' + attr(s.id) + '"' + (accessPending ? ' disabled' : '') + '>' +
                     (s.access_mode === 'email' ? 'Edit allowed emails' : 'Allowed emails') + '</button>'
                 : '') +
@@ -1615,7 +1625,7 @@ body:has(.login-screen) { background: var(--muted); }
     var domains = state.domains || [];
     var roots = domains.filter(function(d) { return !d.parentHostname; });
     var routes = domains.filter(function(d) { return Boolean(d.parentHostname); });
-    var isPro = state.me && state.me.tier === 'pro';
+    var isPro = state.me && isPaidPlan(state.me.tier);
     var canAddRoot = isPro && roots.length === 0;
     var canAddRoute = isPro && routes.length < state.domainRouteLimit &&
       (Boolean(state.domainReservation) || roots.length > 0);
@@ -1941,14 +1951,14 @@ body:has(.login-screen) { background: var(--muted); }
     var tone = pct > 85 ? 'red' : 'accent';
 
     function planCard() {
-      if (SELF_HOSTED) return '';
+      if (SELF_HOSTED || me.tier === 'unlimited') return '';
       var planLim = TIER_LIMITS.pro;
       var active = me.tier === 'pro';
       var cta = active
-        ? (me.billing && me.billing.has_billing_account
+        ? (dxHasBillingAccount() && dxCanManageBilling()
           ? '<button class="btn solid btn-lg" data-action="manage-billing">Manage billing <span class="btn-arrow">→</span></button>'
           : '')
-        : '<button class="btn solid btn-lg" data-action="upgrade-plan" data-tier="pro">Choose Pro <span class="btn-arrow">→</span></button>';
+        : (dxCanManageBilling() ? '<button class="btn solid btn-lg" data-action="upgrade-plan" data-tier="pro">Choose Pro <span class="btn-arrow">→</span></button>' : '');
       return '<div class="bh-pro">' +
         '<div class="bh-pro-head"><span class="dot dot-gold dot-pulse"></span><span>Pro' +
           (active ? ' · active' : '') + '</span>' +
@@ -1968,9 +1978,9 @@ body:has(.login-screen) { background: var(--muted); }
     }
 
     var planCards = planCard();
-    var currentName = me.tier === 'pro' ? 'Pro' : me.tier === 'free' ? 'Free' : 'Anonymous';
-    var currentPrice = me.tier === 'pro'
-      ? (me.billing && me.billing.has_billing_account ? 'billing managed in Stripe' : 'included')
+    var currentName = planLabel(me.tier);
+    var currentPrice = me.tier === 'unlimited' ? 'no limits' : me.tier === 'pro'
+      ? (dxHasBillingAccount() ? 'billing managed in Stripe' : 'included')
       : '€0';
 
     var features = [
@@ -2000,9 +2010,10 @@ body:has(.login-screen) { background: var(--muted); }
       '<header class="page-head">' +
         '<div>' +
           '<h1 class="page-title">Plan &amp; billing</h1>' +
-          '<p class="page-sub">currently on <span class="tier-tag tier-' + me.tier + '">' + escapeHtml(me.tier) + '</span></p>' +
+          '<p class="page-sub">currently on ' + planTag(me.tier) + '</p>' +
         '</div>' +
       '</header>' +
+      renderOrgBillingNotice() +
       '<div class="billing-hero">' +
         '<div class="bh-current">' +
           '<div class="bh-tag">your plan</div>' +
@@ -2055,7 +2066,7 @@ body:has(.login-screen) { background: var(--muted); }
           '</div>' +
           '<div class="set-row">' +
             '<div><div class="set-label">Plan</div></div>' +
-            '<div class="set-row-r"><span class="tier-tag tier-' + me.tier + '">' + escapeHtml(me.tier) + '</span></div>' +
+            '<div class="set-row-r">' + planTag(me.tier) + '</div>' +
           '</div>' +
           '<div class="set-row">' +
             '<div><div class="set-label">Joined</div></div>' +
@@ -2421,12 +2432,12 @@ body:has(.login-screen) { background: var(--muted); }
       openConfirm({
         title: 'Who can open ' + (el.getAttribute('data-name') || 'this file') + '?',
         body: 'Currently: ' + accessLabel(accessFile.access_mode) + '. Set a shared password below' +
-          (state.me && state.me.tier === 'pro' ? ', or use “Allowed emails” to restrict it to specific people.' : '. Email allowlists are available on Pro.'),
+          (state.me && isPaidPlan(state.me.tier) ? ', or use “Allowed emails” to restrict it to specific people.' : '. Email allowlists are available on Pro.'),
         confirmLabel: 'Set password',
         destructive: false,
         passwordInput: true,
         extraActions: [
-          (state.me && state.me.tier === 'pro') ? { label: 'Allowed emails', action: 'file-access-email' } : null,
+          (state.me && isPaidPlan(state.me.tier)) ? { label: 'Allowed emails', action: 'file-access-email' } : null,
           accessFile.access_mode !== 'link' ? { label: 'Anyone with link', action: 'file-access-link' } : null
         ].filter(Boolean),
         extraId: accessFileId,
@@ -2524,7 +2535,7 @@ body:has(.login-screen) { background: var(--muted); }
       return;
     }
     if (action === 'manage-billing') {
-      apiFetch('/billing/portal', { method: 'POST' }).then(function(r) {
+      apiFetch('/billing/portal' + dxBillingOrgParam('?'), { method: 'POST' }).then(function(r) {
         if (r && r.url) {
           window.location.assign(r.url);
         } else {
@@ -2538,7 +2549,7 @@ body:has(.login-screen) { background: var(--muted); }
     if (action === 'upgrade-plan') {
       var targetTier = el.getAttribute('data-tier');
       el.disabled = true;
-      apiFetch('/billing/checkout?tier=' + encodeURIComponent(targetTier), { method: 'POST' }).then(function(r) {
+      apiFetch('/billing/checkout?tier=' + encodeURIComponent(targetTier) + dxBillingOrgParam('&'), { method: 'POST' }).then(function(r) {
         if (r && r.url) {
           window.location.assign(r.url);
         } else {
@@ -2724,6 +2735,8 @@ body:has(.login-screen) { background: var(--muted); }
     }
   }, 1000);
 
+  var DASHBOARD_NAV_ICONS_JS = ${JSON.stringify(DASHBOARD_NAV_ICONS)};
+${dashboardModulesScript}
   // — Init —
   if (!apiKey) {
     renderLogin();
