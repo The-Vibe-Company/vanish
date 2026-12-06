@@ -34,7 +34,7 @@ serve.get('/f/:id{.+}', async (c) => {
     const subject = { kind: 'upload' as const, id: upload.id };
     if (!(await hasAccess(c.req.raw, c.env, subject, access))) {
       // Same answer as a protected site: 401 + X-Vanish-Access: required + mode.
-      return accessRequired(c.req.raw, subject, access, new URL(c.req.url).pathname);
+      return accessRequired(c.req.raw, subject, access, new URL(c.req.url).pathname, c.env.BASE_URL);
     }
   }
 

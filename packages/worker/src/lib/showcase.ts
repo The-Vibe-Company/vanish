@@ -77,9 +77,10 @@ const TABLET_UA = /iPad|Android|Tablet|Silk|Kindle|PlayBook/i;
  * - Top-level document navigations get the showcase shell, which frames the very
  *   same URL; iframe loads, `?frame=0`, bots and link previews, and real
  *   phones/tablets get the page.
- * - A framed page whose body stays hidden for HIDDEN_PAGE_FALLBACK_MS after load
- *   (anti-clickjacking `body{display:none}` until `self === top`) makes the
- *   shell fall back to the page itself with `?frame=0`.
+ * - A framed page that hides itself (anti-clickjacking `body{display:none}`
+ *   until `self === top`) is shown with `?frame=0` for that page view: at once
+ *   when an inline frame-busting script is found, else after
+ *   HIDDEN_PAGE_FALLBACK_MS still hidden.
  */
 export async function serveShowcase(
   c: AppContext,
@@ -149,8 +150,14 @@ interface ShowcaseInput {
   baseHeaders: Headers;
 }
 
-/** Hidden body this long after load: the page hides itself when framed (anti-clickjacking). */
-export const HIDDEN_PAGE_FALLBACK_MS = 1500;
+/**
+ * A framed page whose <html>/<body> is still hidden this long after load is
+ * shown without the frame. A page that is hidden at load and has an inline
+ * frame-busting script (the classic anti-clickjacking snippet) falls back at once.
+ */
+export const HIDDEN_PAGE_FALLBACK_MS = 4000;
+/** Inline frame-busting checks: `top.location = ...`, `self !== top`, `window.top != window.self`... */
+export const FRAME_BUST_PATTERN = /\btop\.location\b|\bparent\.location\b|\b(?:window\.)?(?:self|top)\s*[!=]==?\s*(?:window\.)?(?:self|top|window)\b|\bwindow\s*[!=]==?\s*(?:window\.)?top\b/;
 
 export function renderShowcase({ url, presentation, locale, baseHeaders }: ShowcaseInput): Response {
   const t = STRINGS[locale];
@@ -167,7 +174,8 @@ export function renderShowcase({ url, presentation, locale, baseHeaders }: Showc
     rawParam: RAW_PARAM,
     rawValue: RAW_VALUE,
     hiddenMs: HIDDEN_PAGE_FALLBACK_MS,
-    unframeableKey: `${UNFRAMEABLE_KEY_PREFIX}${siteScope(url.pathname)}`,
+    bustPattern: FRAME_BUST_PATTERN.source,
+    userNavKey: USER_NAV_KEY,
     desktopMin: DESKTOP_MIN_WIDTH,
     specs: DEVICE_SPECS,
   };
@@ -229,20 +237,17 @@ ${deviceFrameMarkup(iframe, escapeHtml(address), url.protocol === 'https:')}
   return new Response(html, { status: 200, headers });
 }
 
-/** Per-tab marker: this site cannot be framed, show its pages directly for the rest of the visit. */
-const UNFRAMEABLE_KEY_PREFIX = 'vs-unframeable:';
-/** Site scope of the marker: the local `/s/<id>/` prefix, or the whole host. */
-const SITE_SCOPE_JS = `((location.pathname.match(/^\\/s\\/[^/]+\\//)||['/'])[0])`;
+/** Set by the shell when the visitor clicks or presses Enter in the framed page; read once by the next shell load. */
+const USER_NAV_KEY = 'vs-user-nav';
 
 /**
  * Runs first in <head>:
  * - a shell nested in our own shell (browsers without Sec-Fetch) shows the page;
  * - loop guard: a third scripted navigation to a shell within 3 seconds in this
- *   tab (e.g. a frame-busting page in a browser that ignores the sandbox) falls
- *   back to the page itself. Two loads (arriving, then a `target=_top` link) are
- *   legitimate. User reloads and history moves are not counted.
- * - once the loop guard or the hidden-page check has given up on framing this
- *   site, later shell loads in the tab go straight to the page itself.
+ *   tab (e.g. a frame-busting page in a browser that ignores the sandbox) shows
+ *   the page itself for that navigation only. Loads that follow a click or Enter
+ *   in the framed page (`target=_top` links), user reloads and history moves are
+ *   not counted. Nothing is remembered beyond the 3-second window.
  */
 function guardScript(): string {
   const param = JSON.stringify(RAW_PARAM);
@@ -251,19 +256,17 @@ function guardScript(): string {
 function raw(){var u=new URL(location.href);if(u.searchParams.getAll(${param}).indexOf(${value})<0)u.searchParams.append(${param},${value});location.replace(u.href);}
 try{if(window.parent!==window&&window.parent.document.documentElement.hasAttribute('data-vanish-showcase')){raw();return;}}catch(e){}
 try{
-if(sessionStorage.getItem(${JSON.stringify(UNFRAMEABLE_KEY_PREFIX)}+${SITE_SCOPE_JS})){raw();return;}
+var now=Date.now(),act=Number(sessionStorage.getItem(${JSON.stringify(USER_NAV_KEY)}))||0;
+sessionStorage.removeItem(${JSON.stringify(USER_NAV_KEY)});
 var nav=performance.getEntriesByType&&performance.getEntriesByType('navigation')[0];
 if(nav&&nav.type!=='navigate')return;
-var key='vs-shell-loads',now=Date.now(),loads=JSON.parse(sessionStorage.getItem(key)||'[]').filter(function(t){return typeof t==='number'&&now-t>=0&&now-t<3000;});
+if(now-act>=0&&now-act<3000)return;
+var key='vs-shell-loads',loads=JSON.parse(sessionStorage.getItem(key)||'[]').filter(function(t){return typeof t==='number'&&now-t>=0&&now-t<3000;});
 loads.push(now);
-if(loads.length>=3){sessionStorage.removeItem(key);sessionStorage.setItem(${JSON.stringify(UNFRAMEABLE_KEY_PREFIX)}+${SITE_SCOPE_JS},'1');raw();return;}
+if(loads.length>=3){sessionStorage.removeItem(key);raw();return;}
 sessionStorage.setItem(key,JSON.stringify(loads));
 }catch(e){}
 })();`;
-}
-
-function siteScope(pathname: string): string {
-  return pathname.match(/^\/s\/[^/]+\//)?.[0] ?? '/';
 }
 
 /** Clean URL encoded in the QR code; long visitor query strings are dropped. A phone gets the page anyway. */
@@ -466,23 +469,40 @@ function hidden(w){
   if(!d.body)return false;
   return [d.documentElement,d.body].some(function(el){var s=w.getComputedStyle(el);return s.display==='none'||s.visibility==='hidden';});
 }
+var bust=new RegExp(cfg.bustPattern);
+function bustsFrames(d){return [].some.call(d.querySelectorAll('script:not([src])'),function(s){return bust.test(s.textContent||'');});}
 var hideTimer=0;
+// Only this page view leaves the frame: the next navigation gets the shell again.
 function watchHidden(){
   clearInterval(hideTimer);
-  var start=Date.now();
-  hideTimer=setInterval(function(){
+  var start=Date.now(),busting=null;
+  function check(){
     try{
       var w=frame.contentWindow;
       if(w.location.protocol==='about:'||!hidden(w)){clearInterval(hideTimer);return;}
-      if(Date.now()-start<cfg.hiddenMs)return;
+      if(busting===null)busting=bustsFrames(w.document);
+      if(!busting&&Date.now()-start<cfg.hiddenMs)return;
       clearInterval(hideTimer);
       var u=new URL(w.location.href);
       if(u.searchParams.getAll(cfg.rawParam).indexOf(cfg.rawValue)<0)u.searchParams.append(cfg.rawParam,cfg.rawValue);
-      try{sessionStorage.setItem(cfg.unframeableKey,'1');}catch(e){}
       location.replace(u.href);
     }catch(e){clearInterval(hideTimer);}
-  },100);
+  }
+  hideTimer=setInterval(check,100);
+  check();
 }
+// A click or Enter in the framed page may be a target=_top link: tell the next shell load it was the visitor.
+var watchedDoc=null;
+function markUser(e){if(e.type==='click'||e.key==='Enter'){try{sessionStorage.setItem(cfg.userNavKey,String(Date.now()));}catch(x){}}}
+setInterval(function(){
+  try{
+    var d=frame.contentDocument;
+    if(!d||d===watchedDoc||frame.contentWindow.location.protocol==='about:')return;
+    watchedDoc=d;
+    d.addEventListener('click',markUser,true);
+    d.addEventListener('keydown',markUser,true);
+  }catch(e){}
+},50);
 frame.addEventListener('load',function(){hook();sync();watchHidden();});
 layout();
 frame.src=location.href;

@@ -165,7 +165,7 @@ export function isValidEmail(value: string): boolean {
 }
 
 type GateStep = 'password' | 'email' | 'code';
-export type GateError = 'invalid_password' | 'invalid_email' | 'rate_limited' | 'code_expired' | 'invalid_code';
+export type GateError = 'invalid_password' | 'invalid_email' | 'rate_limited' | 'too_many_attempts' | 'code_expired' | 'invalid_code';
 
 interface GateStrings {
   title: Record<AccessSubject['kind'], string>;
@@ -205,6 +205,7 @@ const GATE_STRINGS: Record<Locale, GateStrings> = {
       invalid_password: 'That password is not valid.',
       invalid_email: 'Enter a valid email address.',
       rate_limited: 'Too many codes requested. Try again later.',
+      too_many_attempts: 'Too many attempts. Try again in a few minutes.',
       code_expired: 'This code has expired. Request a new one.',
       invalid_code: 'That code is not valid.',
     },
@@ -230,6 +231,7 @@ const GATE_STRINGS: Record<Locale, GateStrings> = {
       invalid_password: 'Ce mot de passe n’est pas valide.',
       invalid_email: 'Saisissez une adresse e-mail valide.',
       rate_limited: 'Trop de codes demandés. Réessayez plus tard.',
+      too_many_attempts: 'Trop de tentatives. Réessayez dans quelques minutes.',
       code_expired: 'Ce code a expiré. Demandez-en un nouveau.',
       invalid_code: 'Ce code n’est pas valide.',
     },
@@ -247,10 +249,12 @@ export function accessRequired(
   subject: AccessSubject,
   policy: AccessPolicy,
   returnPath: string,
+  baseUrl?: string,
 ): Response {
   const gate = renderAccessGate(subject, policy.mode === 'email' ? 'email' : 'password', returnPath, {
     status: 401,
     acceptLanguage: request.headers.get('Accept-Language'),
+    baseUrl,
   });
   gate.headers.set('X-Vanish-Access-Mode', policy.mode);
   gate.headers.set('X-Vanish-Access', 'required');
@@ -266,7 +270,7 @@ export function renderAccessGate(
   subject: AccessSubject,
   step: GateStep,
   returnPath: string,
-  options: { error?: GateError; email?: string; status?: number; acceptLanguage?: string | null } = {},
+  options: { error?: GateError; email?: string; status?: number; acceptLanguage?: string | null; baseUrl?: string } = {},
 ): Response {
   const locale = pickLocale(options.acceptLanguage);
   const t = GATE_STRINGS[locale];
@@ -344,8 +348,28 @@ ${form}
       'X-Robots-Tag': 'noindex, nofollow, noarchive',
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': `frame-ancestors ${gateFrameAncestors(options.baseUrl)}`,
     },
   });
+}
+
+/**
+ * The gate may be framed by its own origin (the presentation shell) and the
+ * platform hosts (vanish.sh and its site subdomains), never by a third-party
+ * page. A protected site cannot be unlocked in a cross-site frame anyway: the
+ * access cookie is SameSite=Lax.
+ */
+function gateFrameAncestors(baseUrl: string | undefined): string {
+  const sources = ["'self'"];
+  try {
+    if (baseUrl) {
+      const base = new URL(baseUrl);
+      sources.push(`${base.protocol}//${base.host}`, `${base.protocol}//*.${base.host}`);
+    }
+  } catch {
+    // Invalid BASE_URL: same origin only.
+  }
+  return sources.join(' ');
 }
 
 const GATE_CSS = `

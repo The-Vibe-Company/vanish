@@ -61,7 +61,7 @@ export async function serveSiteIfFound(
   const access = await getSiteAccess(c.env, site.id);
   const protectedSite = isProtectedPolicy(access);
   if (protectedSite && !(await hasSiteAccess(c.req.raw, c.env, access))) {
-    return accessRequired(c.req.raw, { kind: 'site', id: site.id }, access, browserReturnPath);
+    return accessRequired(c.req.raw, { kind: 'site', id: site.id }, access, browserReturnPath, c.env.BASE_URL);
   }
 
   const request = decodeRoutingPath(pathname);

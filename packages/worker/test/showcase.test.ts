@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/lib/api-key.js';
 import { encodeQr, qrSvg } from '../src/lib/qr.js';
-import { isDocumentNavigation, pickLocale } from '../src/lib/showcase.js';
+import { FRAME_BUST_PATTERN, isDocumentNavigation, pickLocale } from '../src/lib/showcase.js';
 import type { Env, Tier } from '../src/types.js';
 import { createSqliteD1 } from './helpers/sqlite-d1.js';
 
@@ -99,12 +99,14 @@ describe('presentation showcase', () => {
       expect(head).toContain('loads.length>=3');
       expect(head).not.toContain('loads.length>=2');
       expect(head).toContain('"frame","0"');
-      // A framed page that keeps its body hidden (anti-clickjacking) falls back to the page itself.
-      expect(html).toContain('"hiddenMs":1500');
+      // Loads that follow a click or Enter in the framed page (target=_top links) are not counted.
+      expect(head).toContain('vs-user-nav');
+      expect(html).toContain('"userNavKey":"vs-user-nav"');
+      // A framed page that hides itself falls back for that page view only: at once with an
+      // inline frame-busting script, else after 4 s still hidden. Nothing is remembered for the tab.
+      expect(html).toContain('"hiddenMs":4000');
       expect(html).toContain("s.display==='none'||s.visibility==='hidden'");
-      // Once framing is given up, the rest of the visit to this site goes straight to the page.
-      expect(html).toContain(`"unframeableKey":"vs-unframeable:/s/${site.id}/"`);
-      expect(head).toContain('vs-unframeable:');
+      expect(html).not.toContain('vs-unframeable');
       // Both inline scripts are valid JavaScript.
       const scripts = [...html.matchAll(/<script nonce="[^"]+">([\s\S]*?)<\/script>/g)].map(m => m[1]);
       expect(scripts).toHaveLength(2);
@@ -404,6 +406,19 @@ describe('presentation showcase', () => {
       expect(isDocumentNavigation(new Headers({ Accept: 'text/html,*/*' }))).toBe(true);
       expect(isDocumentNavigation(new Headers({ Accept: '*/*' }))).toBe(false);
       expect(isDocumentNavigation(new Headers())).toBe(false);
+    });
+
+    it('recognises inline frame-busting scripts and ignores ordinary uses of top', () => {
+      for (const script of [
+        'if (self === top) { a.parentNode.removeChild(a); } else { top.location = self.location; }',
+        'if(top!=self)top.location.href=self.location.href',
+        'if (window.top !== window.self) document.body.innerHTML = ""',
+        'if (window !== window.top) {}',
+        'parent.location = location',
+      ]) expect(FRAME_BUST_PATTERN.test(script)).toBe(true);
+      for (const script of ['const top = 3; let x = top + 1', 'document.body.scrollTop = 0', 'el.style.top = "0px"', 'if (a === b) {}']) {
+        expect(FRAME_BUST_PATTERN.test(script)).toBe(false);
+      }
     });
 
     it('picks French or English by preference order', () => {

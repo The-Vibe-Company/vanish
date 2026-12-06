@@ -94,7 +94,10 @@ accessRoutes.post('/.vanish/access', async (c) => {
 
   const passwordAction = subject.kind === 'site' ? `site-password:${subject.id}` : `upload-password:${subject.id}`;
   if (!(await reserveRateLimit(c, clientIdentifier(c), passwordAction, 10, '-15 minutes'))) {
-    return c.json({ error: 'Too many password attempts', code: 'rate_limit_exceeded' }, 429);
+    if (isJson || acceptsJson(c.req.header('Accept'))) {
+      return c.json({ error: 'Too many password attempts', code: 'rate_limit_exceeded' }, 429);
+    }
+    return gate(c, subject, 'password', returnPath, { error: 'too_many_attempts', status: 429 });
   }
 
   const valid = await verifySitePassword(password, access.password_hash, access.password_salt);
@@ -227,9 +230,17 @@ function gate(
   subject: AccessSubject,
   step: Parameters<typeof renderAccessGate>[1],
   returnPath: string,
-  options: Omit<NonNullable<Parameters<typeof renderAccessGate>[3]>, 'acceptLanguage'>,
+  options: Omit<NonNullable<Parameters<typeof renderAccessGate>[3]>, 'acceptLanguage' | 'baseUrl'>,
 ): Response {
-  return renderAccessGate(subject, step, returnPath, { ...options, acceptLanguage: c.req.header('Accept-Language') });
+  return renderAccessGate(subject, step, returnPath, {
+    ...options,
+    acceptLanguage: c.req.header('Accept-Language'),
+    baseUrl: c.env.BASE_URL,
+  });
+}
+
+function acceptsJson(accept: string | undefined): boolean {
+  return (accept || '').split(',').some(entry => entry.split(';')[0].trim().toLowerCase() === 'application/json');
 }
 
 async function updateAccess(c: AppContext, subject: AccessSubject): Promise<Response> {

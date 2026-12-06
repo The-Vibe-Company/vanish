@@ -361,6 +361,48 @@ describe('email allowlists and protected files', () => {
       expect(branded(wrongHtml)).toBeNull();
     });
 
+    it('answers throttled browser forms with the localized gate and API clients with JSON', async () => {
+      const site = await publishSite(FREE_KEY, { mode: 'password', password: 'client-secret' });
+      const attempt = (headers: Record<string, string>) => request('/.vanish/access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '198.51.100.7', ...headers },
+        body: new URLSearchParams({ site: site.id, password: 'wrong-password', return: `/s/${site.id}/` }).toString(),
+      });
+      for (let i = 0; i < 10; i++) expect((await attempt({ 'Accept-Language': 'fr' })).status).toBe(401);
+
+      const throttled = await attempt({ 'Accept-Language': 'fr', Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' });
+      expect(throttled.status).toBe(429);
+      expect(throttled.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
+      expect(throttled.headers.get('X-Vanish-Access')).toBe('password-required');
+      const html = await throttled.text();
+      expect(html).toContain('<html lang="fr">');
+      expect(html).toContain('<p class="error" id="password-error" role="alert">Trop de tentatives. Réessayez dans quelques minutes.</p>');
+      expect(html).toContain(`name="return" value="/s/${site.id}/"`);
+      expect(branded(html)).toBeNull();
+
+      const english = await (await attempt({})).text();
+      expect(english).toContain('Too many attempts. Try again in a few minutes.');
+
+      const api = await attempt({ Accept: 'application/json' });
+      expect(api.status).toBe(429);
+      expect(await api.json()).toEqual({ error: 'Too many password attempts', code: 'rate_limit_exceeded' });
+    });
+
+    it('lets only its own origin and the platform hosts frame the gate', async () => {
+      const site = await publishSite(FREE_KEY, { mode: 'password', password: 'client-secret' });
+      const file = await upload(FREE_KEY, 'report.pdf', '%PDF-secret', { 'X-Access-Mode': 'password', 'X-Access-Password': 'client-secret' });
+      const expected = "frame-ancestors 'self' http://localhost:8787 http://*.localhost:8787";
+      expect((await request(`/s/${site.id}/`)).headers.get('Content-Security-Policy')).toBe(expected);
+      expect((await request(`/f/${file.id}.pdf`)).headers.get('Content-Security-Policy')).toBe(expected);
+      const wrong = await form('/.vanish/access', { site: site.id, password: 'wrong-password' });
+      expect(wrong.headers.get('Content-Security-Policy')).toBe(expected);
+      // The unlocked content keeps its own headers (link-access embedding is unchanged).
+      const cookie = (await form('/.vanish/access', { site: site.id, password: 'client-secret' })).headers.get('Set-Cookie')!.split(';')[0];
+      const page = await request(`/s/${site.id}/`, { headers: { Cookie: cookie } });
+      expect(page.status).toBe(200);
+      expect(page.headers.get('Content-Security-Policy')).toBeNull();
+    });
+
     it('localizes the email and code steps', async () => {
       const site = await publishSite(PRO_KEY, { mode: 'email', emails: ['ana@example.com'] });
       const gate = await request(`/s/${site.id}/`, { headers: { 'Accept-Language': 'fr' } });
