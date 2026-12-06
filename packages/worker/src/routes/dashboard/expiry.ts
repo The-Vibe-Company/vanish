@@ -64,6 +64,7 @@ export const expiryScript = String.raw`
       if (r && !r.error && r.id) {
         var next = normalizeSite(r);
         next.visits = site.visits;
+        next.access_mode = site.access_mode;
         state.sites = state.sites.map(function(x) { return x.id === id ? next : x; });
         entry.expiryDraft = '';
         refreshTimerBuckets();

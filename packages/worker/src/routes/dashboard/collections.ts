@@ -27,7 +27,7 @@ form[data-dx-form="collection-create"] .dx-field { flex: none; }
 export const collectionsScript = String.raw`
   function dxCols() {
     if (!dx.collections) {
-      dx.collections = { loading: false, loaded: false, error: '', list: [], createPending: false, createError: '', pending: {}, errors: {} };
+      dx.collections = { loading: false, loaded: false, error: '', list: [], createPending: false, createError: '', draft: { title: '', sites: [] }, pending: {}, errors: {} };
     }
     return dx.collections;
   }
@@ -58,12 +58,12 @@ export const collectionsScript = String.raw`
       '<p class="page-sub">one public link for several mini-sites' + (c.loaded && !c.error ? ' · ' + c.list.length + ' active' : '') + '</p></div></header>';
     var pick = published.length
       ? '<div class="dx-pick" role="group" aria-label="Sites to include">' + published.map(function(s) {
-          return '<label><input type="checkbox" name="site" value="' + attr(s.id) + '"' + (c.createPending ? ' disabled' : '') + '><span>' + escapeHtml(s.slug || s.name || s.id) + '</span></label>';
+          return '<label><input type="checkbox" name="site" value="' + attr(s.id) + '"' + (c.draft.sites.indexOf(s.id) !== -1 ? ' checked' : '') + (c.createPending ? ' disabled' : '') + '><span>' + escapeHtml(s.slug || s.name || s.id) + '</span></label>';
         }).join('') + '</div>'
       : '<div class="dx-note">No published sites yet. Publish one with <code>vanish site ./demo</code>, then add it here.</div>';
     var create = '<section class="set-section"><h2>New collection</h2><div class="dx-org-panel">' +
       '<form class="dx-form" data-dx-form="collection-create" style="flex-direction:column;align-items:stretch">' +
-        '<label class="dx-field"><span>Title</span><input name="title" required maxlength="120" placeholder="Client review · March" autocomplete="off"' + (c.createPending ? ' disabled' : '') + '></label>' +
+        '<label class="dx-field"><span>Title</span><input name="title" required maxlength="120" placeholder="Client review · March" autocomplete="off" value="' + attr(c.draft.title) + '"' + (c.createPending ? ' disabled' : '') + '></label>' +
         pick +
         '<div><button class="btn solid btn-sm" type="submit"' + (c.createPending ? ' disabled aria-busy="true"' : '') + '>' + (c.createPending ? 'Creating…' : 'Create collection') + '</button></div>' +
       '</form>' + (c.createError ? '<div style="margin-top:.6rem">' + dxErrorBox(c.createError) + '</div>' : '') +
@@ -177,6 +177,7 @@ export const collectionsScript = String.raw`
     if (c.createPending) return;
     var title = String(form.querySelector('[name="title"]').value || '').trim();
     var sites = Array.from(form.querySelectorAll('input[name="site"]:checked')).map(function(i) { return i.value; });
+    c.draft = { title: title, sites: sites };
     if (!title) { c.createError = 'Give the collection a title.'; rerenderMain(); return; }
     c.createPending = true;
     c.createError = '';
@@ -185,6 +186,7 @@ export const collectionsScript = String.raw`
       c.createPending = false;
       if (r && !r.error && r.id) {
         c.list = [r].concat(c.list);
+        c.draft = { title: '', sites: [] };
         toast('collection created');
       } else {
         c.createError = dxErr(r, 'Unable to create the collection.');

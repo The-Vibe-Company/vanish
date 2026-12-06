@@ -27,10 +27,10 @@ export const membersScript = String.raw`
       dx.org = {
         slug: slug, loading: false, loaded: false, error: '',
         org: null, members: [], invites: [], invitesError: '', keys: [], keysError: '',
-        invitePending: false, inviteError: '', inviteToken: null,
+        invitePending: false, inviteError: '', inviteToken: null, inviteDraft: { who: '', role: 'member' },
         rolePending: {}, removePending: {}, memberError: '',
-        createPending: false, createError: '',
-        keyPending: false, keyError: '', revealKey: null
+        createPending: false, createError: '', createDraft: { name: '', slug: '' },
+        keyPending: false, keyError: '', revealKey: null, keyDraft: ''
       };
     }
     return dx.org;
@@ -40,6 +40,8 @@ export const membersScript = String.raw`
     if (o.loading || !o.slug) return;
     o.loading = true;
     o.error = '';
+    o.invitesError = '';
+    o.keysError = '';
     var slug = o.slug;
     var path = '/orgs/' + encodeURIComponent(slug);
     apiFetch(path).then(function(r) {
@@ -71,8 +73,8 @@ export const membersScript = String.raw`
   }
   function dxCreateOrgForm(o) {
     return '<form class="dx-form" data-dx-form="org-create">' +
-      '<label class="dx-field"><span>Name</span><input name="name" maxlength="80" required placeholder="Acme Studio" autocomplete="organization"' + (o.createPending ? ' disabled' : '') + '></label>' +
-      '<label class="dx-field"><span>Slug</span><input name="slug" maxlength="39" required placeholder="acme" pattern="[a-z0-9-]+" autocomplete="off"' + (o.createPending ? ' disabled' : '') + '></label>' +
+      '<label class="dx-field"><span>Name</span><input name="name" maxlength="80" required placeholder="Acme Studio" autocomplete="organization" value="' + attr(o.createDraft.name) + '"' + (o.createPending ? ' disabled' : '') + '></label>' +
+      '<label class="dx-field"><span>Slug</span><input name="slug" maxlength="39" required placeholder="acme" pattern="[a-z0-9-]+" autocomplete="off" value="' + attr(o.createDraft.slug) + '"' + (o.createPending ? ' disabled' : '') + '></label>' +
       '<button class="btn solid btn-sm" type="submit"' + (o.createPending ? ' disabled aria-busy="true"' : '') + '>' + (o.createPending ? 'Creating…' : 'Create organization') + '</button>' +
     '</form>' + (o.createError ? '<div style="margin-top:.6rem">' + dxErrorBox(o.createError) + '</div>' : '');
   }
@@ -113,9 +115,9 @@ export const membersScript = String.raw`
                 '<button class="btn ghost btn-sm" data-dx="invite-hide">Done</button></div>'
             : '') +
           '<div class="dx-org-panel"><form class="dx-form" data-dx-form="org-invite">' +
-            '<label class="dx-field" style="flex-basis:260px"><span>Email or GitHub username</span><input name="who" required autocomplete="off" placeholder="ada@example.com or @ada"' + (o.invitePending ? ' disabled' : '') + '></label>' +
+            '<label class="dx-field" style="flex-basis:260px"><span>Email or GitHub username</span><input name="who" required autocomplete="off" placeholder="ada@example.com or @ada" value="' + attr(o.inviteDraft.who) + '"' + (o.invitePending ? ' disabled' : '') + '></label>' +
             '<label class="dx-field" style="flex:0 1 9rem"><span>Role</span><select name="role"' + (o.invitePending ? ' disabled' : '') + '>' +
-              roles.map(function(r) { return '<option value="' + r + '"' + (r === 'member' ? ' selected' : '') + '>' + r + '</option>'; }).join('') +
+              roles.map(function(r) { return '<option value="' + r + '"' + (r === o.inviteDraft.role ? ' selected' : '') + '>' + r + '</option>'; }).join('') +
             '</select></label>' +
             '<button class="btn solid btn-sm" type="submit"' + (o.invitePending ? ' disabled aria-busy="true"' : '') + '>' + (o.invitePending ? 'Inviting…' : 'Create invite') + '</button>' +
           '</form>' +
@@ -182,7 +184,7 @@ export const membersScript = String.raw`
               '<button class="btn ghost btn-sm" data-dx="skey-hide">Done</button></div>'
           : '') +
         '<div class="dx-org-panel" style="margin-bottom:.9rem"><form class="dx-form" data-dx-form="skey-create">' +
-          '<label class="dx-field"><span>Key name</span><input name="name" maxlength="64" required placeholder="github-actions" autocomplete="off"' + (o.keyPending ? ' disabled' : '') + '></label>' +
+          '<label class="dx-field"><span>Key name</span><input name="name" maxlength="64" required placeholder="github-actions" autocomplete="off" value="' + attr(o.keyDraft) + '"' + (o.keyPending ? ' disabled' : '') + '></label>' +
           '<button class="btn solid btn-sm" type="submit"' + (o.keyPending ? ' disabled aria-busy="true"' : '') + '>' + (o.keyPending ? 'Creating…' : 'Create service key') + '</button>' +
         '</form>' + (o.keyError ? '<div style="margin-top:.6rem">' + dxErrorBox(o.keyError) + '</div>' : '') + '</div>' +
         (o.keysError ? dxErrorBox(o.keysError, 'org-retry') : (o.keys.length ? '<div class="dx-table dx-skeys">' + keyRows + '</div>' : dxEmpty('No service keys yet.'))) +
@@ -207,6 +209,7 @@ export const membersScript = String.raw`
     if (o.invitePending) return;
     var who = String(form.querySelector('[name="who"]').value || '').trim();
     var role = form.querySelector('[name="role"]').value;
+    o.inviteDraft = { who: who, role: role };
     if (!who) { o.inviteError = 'Enter an email address or a GitHub username.'; rerenderMain(); return; }
     var body = { role: role };
     if (who.indexOf('@') > 0) body.email = who; else body.github_username = who.replace(/^@/, '');
@@ -217,6 +220,7 @@ export const membersScript = String.raw`
       o.invitePending = false;
       if (r && r.token) {
         o.inviteToken = { token: r.token, to: who };
+        o.inviteDraft = { who: '', role: 'member' };
         toast('invite created');
         dxReloadOrg();
       } else {
@@ -240,7 +244,7 @@ export const membersScript = String.raw`
       onConfirm: function() {
         apiFetch('/orgs/' + encodeURIComponent(o.slug) + '/invites/' + encodeURIComponent(id), { method: 'DELETE' }).then(function(r) {
           if (r && r.ok) { toast('invite revoked'); dxReloadOrg(); }
-          else { o.invitesError = dxErr(r, 'Unable to revoke the invite.'); rerenderMain(); }
+          else { toast('error: ' + dxErr(r, 'unable to revoke the invite')); dxReloadOrg(); }
         }, function(e) { if (!dxIsUnauthorized(e)) toast('network error'); });
       }
     });
@@ -250,22 +254,38 @@ export const membersScript = String.raw`
     var o = dxOrgState();
     var userId = el.getAttribute('data-user');
     var role = el.value;
-    o.rolePending[userId] = true;
-    o.memberError = '';
+    var member = o.members.find(function(m) { return m.user_id === userId; });
+    if (!member || member.role === role) return;
+    // Put the select back until the change is confirmed.
     rerenderMain();
-    apiFetch('/orgs/' + encodeURIComponent(o.slug) + '/members/' + encodeURIComponent(userId), dxJsonOpts('PATCH', { role: role })).then(function(r) {
-      delete o.rolePending[userId];
-      if (r && r.member) {
-        o.members = o.members.map(function(m) { return m.user_id === userId ? Object.assign({}, m, { role: r.member.role }) : m; });
-        toast('role changed to ' + role);
-      } else {
-        o.memberError = dxErr(r, 'Unable to change the role.');
+    openConfirm({
+      title: 'Make @' + (member.username || userId) + ' ' + (role === 'admin' ? 'an admin' : 'a' + (role === 'owner' ? 'n owner' : ' member')) + '?',
+      body: role === 'owner'
+        ? 'Owners can manage billing, members and other owners, and can remove you.'
+        : role === 'admin'
+          ? 'Admins can invite and remove members, change the plan and create service keys.'
+          : 'They keep access to the organization but can no longer manage members, billing or service keys.',
+      confirmLabel: 'Change role',
+      destructive: role === 'member',
+      onConfirm: function() {
+        o.rolePending[userId] = true;
+        o.memberError = '';
+        rerenderMain();
+        apiFetch('/orgs/' + encodeURIComponent(o.slug) + '/members/' + encodeURIComponent(userId), dxJsonOpts('PATCH', { role: role })).then(function(r) {
+          delete o.rolePending[userId];
+          if (r && r.member) {
+            o.members = o.members.map(function(m) { return m.user_id === userId ? Object.assign({}, m, { role: r.member.role }) : m; });
+            toast('role changed to ' + role);
+          } else {
+            o.memberError = dxErr(r, 'Unable to change the role.');
+          }
+          rerenderMain();
+        }, function(e) {
+          delete o.rolePending[userId];
+          if (!dxIsUnauthorized(e)) o.memberError = dxNetworkError();
+          rerenderMain();
+        });
       }
-      rerenderMain();
-    }, function(e) {
-      delete o.rolePending[userId];
-      if (!dxIsUnauthorized(e)) o.memberError = dxNetworkError();
-      rerenderMain();
     });
   });
 
@@ -311,6 +331,7 @@ export const membersScript = String.raw`
     var o = dxOrgState();
     if (o.keyPending) return;
     var name = String(form.querySelector('[name="name"]').value || '').trim();
+    o.keyDraft = name;
     if (!name) { o.keyError = 'Name the key.'; rerenderMain(); return; }
     o.keyPending = true;
     o.keyError = '';
@@ -319,6 +340,7 @@ export const membersScript = String.raw`
       o.keyPending = false;
       if (r && r.api_key) {
         o.revealKey = { key: r.api_key, name: r.name };
+        o.keyDraft = '';
         dxReloadOrg();
       } else {
         o.keyError = dxErr(r, 'Unable to create the key.');
@@ -341,7 +363,7 @@ export const membersScript = String.raw`
       onConfirm: function() {
         apiFetch('/keys/' + encodeURIComponent(prefix), { method: 'DELETE' }).then(function(r) {
           if (r && r.ok) { toast('key revoked'); dxReloadOrg(); }
-          else { o.keysError = dxErr(r, 'Unable to revoke the key.'); rerenderMain(); }
+          else { toast('error: ' + dxErr(r, 'unable to revoke the key')); dxReloadOrg(); }
         }, function(e) { if (!dxIsUnauthorized(e)) toast('network error'); });
       }
     });
@@ -352,6 +374,7 @@ export const membersScript = String.raw`
     if (o.createPending) return;
     var name = String(form.querySelector('[name="name"]').value || '').trim();
     var slug = String(form.querySelector('[name="slug"]').value || '').trim().toLowerCase();
+    o.createDraft = { name: name, slug: slug };
     o.createPending = true;
     o.createError = '';
     rerenderMain();

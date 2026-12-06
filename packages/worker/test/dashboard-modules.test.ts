@@ -269,10 +269,12 @@ describe('dashboard modules', () => {
     const m = loadModules(PRO_ME, [SITE]);
     expect(m.renderCollectionsPage()).toContain('loading collections…');
 
-    m.dx.collections = { loading: false, loaded: true, error: '', list: [], createPending: false, createError: '', pending: {}, errors: {} };
+    m.dx.collections = { loading: false, loaded: true, error: '', list: [], createPending: false, createError: 'Slug taken', draft: { title: 'Review', sites: ['site1'] }, pending: {}, errors: {} };
     const empty = m.renderCollectionsPage();
     expect(empty).toContain('no collections yet');
-    expect(empty).toContain('value="site1"');
+    expect(empty).toContain('value="site1" checked');
+    expect(empty).toContain('value="Review"');
+    expect(empty).toContain('Slug taken');
 
     m.dx.collections.list = [{
       id: 'col1', slug: 'review', title: 'Review', url: 'https://review.vanish.sh', createdAt: '2026-12-01 10:00:00',
@@ -318,6 +320,12 @@ describe('dashboard modules', () => {
     expect(team).toContain('data-dx-form="skey-create"');
     expect(team).toContain('data-dx="skey-revoke" data-prefix="vnsh_abcdefghij"');
     expect(team).toContain('<option value="owner">owner</option>');
+    owner.dx.org.inviteDraft = { who: 'dave@example.com', role: 'admin' };
+    owner.dx.org.inviteError = 'invite failed';
+    const retained = owner.renderMembersPage();
+    expect(retained).toContain('value="dave@example.com"');
+    expect(retained).toContain('<option value="admin" selected>admin</option>');
+    expect(retained).toContain('invite failed');
     expect(owner.fetched).toContain('/orgs/tvc');
 
     const member = loadModules({ ...teamMe });

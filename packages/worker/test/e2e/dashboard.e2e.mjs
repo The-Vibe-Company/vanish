@@ -2,7 +2,8 @@
 /**
  * End-to-end check of the dashboard against a seeded local worker
  * (see seed-dashboard.mjs). Not part of `npm test`: it needs a running
- * `wrangler dev` and Playwright's Chromium.
+ * `wrangler dev`, the `playwright` package (not a repo dependency; install it
+ * next to this script or globally) and its Chromium.
  *
  *   node test/e2e/seed-dashboard.mjs > /tmp/seed.json
  *   node test/e2e/dashboard.e2e.mjs /tmp/seed.json ./screenshots
@@ -192,6 +193,9 @@ const invites = (await api('/orgs/tvc/invites')).body.invites;
 assert.ok(invites.some((i) => i.email === 'carol@example.com'));
 log('invite for carol@example.com created and listed');
 await page.locator('select[data-dx-change="member-role"]').first().selectOption('admin');
+await page.waitForSelector('.modal >> text=Make @bob an admin?');
+await shot(page, 'desktop-role-confirm');
+await page.locator('[data-action="modal-confirm"]').click();
 await page.waitForFunction(() => document.querySelector('.toast').textContent.includes('role changed to admin'));
 const bobRole = (await api('/orgs/tvc/members')).body.members.find((m) => m.username === 'bob').role;
 assert.equal(bobRole, 'admin');

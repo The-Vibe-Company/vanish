@@ -80,7 +80,7 @@ export const presentationScript = String.raw`
           '<div class="dx-note" aria-live="polite">' + (pending ? 'Saving…' : escapeHtml(hint)) + '</div>' +
           (!available ? '<div class="dx-note">Presentation needs a signed-in plan.</div>' : '') +
           (entry.presentationError ? dxErrorBox(entry.presentationError) : '') +
-          '<div class="dx-note">CLI: <code>vanish site ./demo --present ' + escapeHtml(current === 'none' ? 'mobile' : current) + '</code></div>' +
+          '<div class="dx-note">CLI: <code>vanish sites present ' + escapeHtml(s.slug || s.id) + ' ' + escapeHtml(pending || current) + '</code></div>' +
         '</div>' +
         preview +
       '</div>';
