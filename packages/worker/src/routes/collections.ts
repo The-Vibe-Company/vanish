@@ -1,8 +1,9 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import type { Env, User } from '../types.js';
+import type { ActiveOrg, Env, Tier, User } from '../types.js';
 import { isPaidTier } from '../types.js';
 import { structuredError } from '../lib/api-response.js';
+import { PERSONAL_ORG_PREFIX, requestOrgId } from '../lib/orgs.js';
 import { getSiteIdentifierFromHost, supportsPathSiteUrls } from '../lib/site-url.js';
 import { checkSlugAvailability } from '../lib/slug-namespace.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
@@ -10,8 +11,8 @@ import {
   MAX_COLLECTION_SITES,
   buildGuardedCollectionInsertStatements,
   buildGuardedCollectionUpdateStatement,
-  canUserAccessResource,
-  countActiveCollectionsForUser,
+  canOrgAccessResource,
+  countActiveCollectionsForOrg,
   extractIdentifierFromInput,
   generateCollectionId,
   generateCollectionSlug,
@@ -64,9 +65,12 @@ collections.get('/s/:collectionPath{.+}', async (c) => {
 
 collections.post('/collections', rateLimitMiddleware, async (c) => {
   const user = c.get('user');
-  if (!user) {
+  const org = c.get('org');
+  const orgId = requestOrgId(c);
+  if (!user || !org || !orgId) {
     return c.json(structuredError('auth_required', 'Authentication required', 401, { hint: 'Run: vanish login' }), 401);
   }
+  const tier = c.get('tier');
 
   const payload = await readJsonObject(c.req.raw);
   if (!payload) {
@@ -79,17 +83,17 @@ collections.post('/collections', rateLimitMiddleware, async (c) => {
     }
   }
 
-  const maxCollections = maxCollectionsForTier(user.tier);
-  const activeCount = await countActiveCollectionsForUser(c.env, user.id);
+  const maxCollections = maxCollectionsForTier(tier);
+  const activeCount = await countActiveCollectionsForOrg(c.env, orgId);
   if (activeCount >= maxCollections) {
     return c.json(structuredError(
       'collection_limit_exceeded',
-      `Collection limit reached (${maxCollections} active collections for ${user.tier} tier).`,
+      `Collection limit reached (${maxCollections} active collections for ${tier} tier).`,
       403,
       {
         limits: { maxCollections, currentCollections: activeCount },
-        upgradeRequired: !isPaidTier(user.tier),
-        hint: isPaidTier(user.tier)
+        upgradeRequired: !isPaidTier(tier),
+        hint: isPaidTier(tier)
           ? 'Delete an existing collection with: vanish collection delete <slug>'
           : 'Delete a collection or upgrade with: vanish upgrade',
       },
@@ -106,7 +110,7 @@ collections.post('/collections', rateLimitMiddleware, async (c) => {
     if (typeof payload.slug !== 'string') {
       return c.json(structuredError('invalid_slug', 'slug must be a string', 400), 400);
     }
-    if (!isPaidTier(user.tier)) {
+    if (!isPaidTier(tier)) {
       return c.json(structuredError(
         'custom_slug_requires_pro',
         'Custom vanish.sh slugs are only available on paid plans',
@@ -114,7 +118,7 @@ collections.post('/collections', rateLimitMiddleware, async (c) => {
         { upgradeRequired: true, hint: 'Upgrade with: vanish upgrade' },
       ), 403);
     }
-    const availability = await checkSlugAvailability(c.env, payload.slug, { actorUserId: user.id });
+    const availability = await checkSlugAvailability(c.env, payload.slug, { actorOrgId: orgId });
     if (!availability.available) {
       if (availability.reason === 'invalid' || availability.reason === 'reserved') {
         return c.json(structuredError(
@@ -127,7 +131,7 @@ collections.post('/collections', rateLimitMiddleware, async (c) => {
     }
     slug = availability.slug;
   } else {
-    slug = await generateCollectionSlug(c.env, user.id);
+    slug = await generateCollectionSlug(c.env, orgId);
   }
 
   const rawSites = payload.sites === undefined ? [] : payload.sites;
@@ -139,7 +143,7 @@ collections.post('/collections', rateLimitMiddleware, async (c) => {
   const resolvedMembers: Array<{ siteId: string; label: string | null }> = [];
   const seenSiteIds = new Set<string>();
   for (const item of parsedSites.items) {
-    const resolved = await resolveOwnedPublishedSite(c.env, user, item.ref);
+    const resolved = await resolveOwnedPublishedSite(c.env, org, item.ref);
     if (!resolved.ok) {
       return c.json(structuredError(resolved.code, resolved.error, resolved.status), resolved.status);
     }
@@ -153,10 +157,11 @@ collections.post('/collections', rateLimitMiddleware, async (c) => {
     });
   }
 
-  const id = await generateCollectionId(c.env, user.id);
+  const id = await generateCollectionId(c.env, orgId);
   const statements = buildGuardedCollectionInsertStatements(c.env.DB, {
     id,
     userId: user.id,
+    orgId,
     slug,
     title: titleResult.title,
     members: resolvedMembers,
@@ -185,7 +190,8 @@ collections.post('/collections', rateLimitMiddleware, async (c) => {
 
 collections.get('/collections', async (c) => {
   const user = c.get('user');
-  if (!user) {
+  const orgId = requestOrgId(c);
+  if (!user || !orgId) {
     return c.json(structuredError('auth_required', 'Authentication required', 401, { hint: 'Run: vanish login' }), 401);
   }
 
@@ -194,11 +200,12 @@ collections.get('/collections', async (c) => {
   const activeOnly = c.req.query('active') !== 'false';
 
   const result = await c.env.DB.prepare(`
-    SELECT id, user_id, slug, title, created_at, deleted_at
+    SELECT id, user_id, org_id, slug, title, created_at, deleted_at
     FROM collections
-    WHERE user_id = ? AND deleted_at IS NULL
+    WHERE COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) = ?
+      AND deleted_at IS NULL
     ORDER BY created_at DESC, rowid DESC
-  `).bind(user.id).all<CollectionRow>();
+  `).bind(orgId).all<CollectionRow>();
 
   const rows = result.results || [];
   const hydrated = await hydrateCollections(c.env, rows);
@@ -222,7 +229,7 @@ collections.patch('/collections/:id', async (c) => {
   if (!loaded.ok) {
     return loaded.response;
   }
-  const { user, collection } = loaded;
+  const { org, tier, collection } = loaded;
 
   const payload = await readJsonObject(c.req.raw);
   if (!payload) {
@@ -260,7 +267,7 @@ collections.patch('/collections/:id', async (c) => {
     if (typeof payload.slug !== 'string') {
       return c.json(structuredError('invalid_slug', 'slug must be a string', 400), 400);
     }
-    if (!isPaidTier(user.tier)) {
+    if (!isPaidTier(tier)) {
       return c.json(structuredError(
         'custom_slug_requires_pro',
         'Custom vanish.sh slugs are only available on paid plans',
@@ -270,7 +277,7 @@ collections.patch('/collections/:id', async (c) => {
     }
     const availability = await checkSlugAvailability(c.env, payload.slug, {
       excludeCollectionId: collection.id,
-      actorUserId: user.id,
+      actorOrgId: org.id,
     });
     if (!availability.available) {
       if (availability.reason === 'invalid' || availability.reason === 'reserved') {
@@ -305,7 +312,7 @@ collections.patch('/collections/:id', async (c) => {
     const seen = new Set<string>();
 
     for (const item of parsedSites.items) {
-      const resolved = await resolveOwnedPublishedSite(c.env, user, item.ref);
+      const resolved = await resolveOwnedPublishedSite(c.env, org, item.ref);
       if (!resolved.ok) {
         return c.json(structuredError(resolved.code, resolved.error, resolved.status), resolved.status);
       }
@@ -347,7 +354,7 @@ collections.patch('/collections/:id', async (c) => {
     const batchIds = new Set<string>();
 
     for (const item of parsedAdd.items) {
-      const resolved = await resolveOwnedPublishedSite(c.env, user, item.ref);
+      const resolved = await resolveOwnedPublishedSite(c.env, org, item.ref);
       if (!resolved.ok) {
         return c.json(structuredError(resolved.code, resolved.error, resolved.status), resolved.status);
       }
@@ -420,7 +427,7 @@ collections.patch('/collections/:id', async (c) => {
   if (slugChanged && nextSlug) {
     statements.push(buildGuardedCollectionUpdateStatement(c.env.DB, {
       id: collection.id,
-      userId: user.id,
+      orgId: org.id,
       title: nextTitle,
       slug: nextSlug,
     }));
@@ -540,11 +547,12 @@ async function serveCollectionOrNotFound(
 async function loadOwnedCollection(
   c: AppContext,
 ): Promise<
-  | { ok: true; user: User; collection: CollectionRow }
+  | { ok: true; user: User; org: ActiveOrg; tier: Tier; collection: CollectionRow }
   | { ok: false; response: Response }
 > {
   const user = c.get('user');
-  if (!user) {
+  const org = c.get('org');
+  if (!user || !org) {
     return {
       ok: false,
       response: c.json(structuredError('auth_required', 'Authentication required', 401, { hint: 'Run: vanish login' }), 401),
@@ -553,21 +561,14 @@ async function loadOwnedCollection(
 
   const idParam = c.req.param('id');
   const collection = idParam ? await getCollectionByIdentifier(c.env, idParam) : null;
-  if (!collection) {
+  if (!collection || !canOrgAccessResource(org, collection)) {
     return {
       ok: false,
       response: c.json(structuredError('collection_not_found', 'Collection not found', 404), 404),
     };
   }
 
-  if (!canUserAccessResource(user, collection.user_id)) {
-    return {
-      ok: false,
-      response: c.json(structuredError('not_authorized', 'Not authorized', 403), 403),
-    };
-  }
-
-  return { ok: true, user, collection };
+  return { ok: true, user, org, tier: c.get('tier'), collection };
 }
 
 async function readJsonObject(request: Request): Promise<Record<string, unknown> | null> {

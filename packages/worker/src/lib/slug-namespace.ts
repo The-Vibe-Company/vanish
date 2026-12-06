@@ -1,4 +1,5 @@
 import type { Env } from '../types.js';
+import { PERSONAL_ORG_PREFIX, resourceOrgId } from './orgs.js';
 import { RESERVED_SITE_SLUGS } from './site-path.js';
 
 export const COLLECTION_SLUG_TOMBSTONE_DAYS = 30;
@@ -18,15 +19,15 @@ export interface CheckSlugOptions {
   /** Exclude a specific collection ID (when updating that collection's own slug). */
   excludeCollectionId?: string;
   /**
-   * Acting user ID. Within the 30-day tombstone window after a collection is
-   * deleted/expired, the same owner may reclaim the slug while other owners are blocked.
+   * Acting org ID. Within the 30-day tombstone window after a collection is
+   * deleted/expired, members of the same org may reclaim the slug while other orgs are blocked.
    */
-  actorUserId?: string | null;
+  actorOrgId?: string | null;
   /**
    * When validating a parent namespace for a child route below an owned
-   * vanish.sh reservation, allow the caller's own reservation row.
+   * vanish.sh reservation, allow the caller's own org reservation row.
    */
-  allowOwnedReservationUserId?: string;
+  allowOwnedReservationOrgId?: string;
 }
 
 export type SlugAvailability =
@@ -55,7 +56,7 @@ export function validateSlugLabel(
  * Every claim path (site custom/random slug, site random ID, domain reservation,
  * custom-domain child/parent validation, collection slug/ID) checks through here
  * against reserved names, `domain_reservations`, `sites`, active `collections`,
- * and 30-day deleted-collection tombstones.
+ * and 30-day deleted-collection tombstones (scoped by org).
  *
  * Residual race note:
  * Because `sites`, `collections`, and `domain_reservations` are separate tables
@@ -83,11 +84,11 @@ export async function checkSlugAvailability(
   // 1. Vanish namespace reservations (domain_reservations)
   try {
     const reservation = await env.DB.prepare(`
-      SELECT hostname, user_id FROM domain_reservations WHERE slug = ? LIMIT 1
-    `).bind(slug).first<{ hostname: string; user_id?: string }>();
+      SELECT hostname, user_id, org_id FROM domain_reservations WHERE slug = ? LIMIT 1
+    `).bind(slug).first<{ hostname: string; user_id: string | null; org_id?: string | null }>();
     if (
       reservation &&
-      (!options.allowOwnedReservationUserId || reservation.user_id !== options.allowOwnedReservationUserId)
+      (!options.allowOwnedReservationOrgId || resourceOrgId(reservation) !== options.allowOwnedReservationOrgId)
     ) {
       return { available: false, slug, reason: 'reservation' };
     }
@@ -108,7 +109,7 @@ export async function checkSlugAvailability(
     return { available: false, slug, reason: 'site' };
   }
 
-  // 3. Active collections (id or slug) and 30-day deleted tombstones for different owners
+  // 3. Active collections (id or slug) and 30-day deleted tombstones for different orgs
   try {
     const activeCollection = await env.DB.prepare(`
       SELECT id FROM collections
@@ -120,14 +121,15 @@ export async function checkSlugAvailability(
       return { available: false, slug, reason: 'collection' };
     }
 
+    const actorOrgId = options.actorOrgId ?? null;
     const tombstone = await env.DB.prepare(`
-      SELECT id, user_id FROM collections
+      SELECT id FROM collections
       WHERE slug = ?
         AND deleted_at IS NOT NULL
         AND datetime(deleted_at) > datetime('now', '-30 days')
-        AND (? IS NULL OR user_id != ?)
+        AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
       LIMIT 1
-    `).bind(slug, options.actorUserId ?? null, options.actorUserId ?? null).first<{ id: string; user_id: string }>();
+    `).bind(slug, actorOrgId, actorOrgId).first<{ id: string }>();
     if (tombstone && tombstone.id !== options.excludeCollectionId) {
       return { available: false, slug, reason: 'tombstone' };
     }

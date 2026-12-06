@@ -94,16 +94,34 @@ describe('collections routes and host gallery', () => {
     };
   });
 
-  async function seedUser(id: string, tier: Tier, apiKey: string): Promise<void> {
+  async function seedUser(id: string, tier: Tier, apiKey: string, orgId?: string): Promise<void> {
     const hash = await hashApiKey(apiKey);
+    const userTier = tier === 'unlimited' ? 'pro' : tier;
     sqlite.prepare(`
       INSERT INTO users (id, github_username, tier)
       VALUES (?, ?, ?)
-    `).run(id, `${id}-user`, tier);
+    `).run(id, `${id}-user`, userTier);
+    if (tier === 'unlimited') {
+      sqlite.prepare(`UPDATE orgs SET plan = 'unlimited' WHERE id = ?`).run(`porg_${id}`);
+    }
     sqlite.prepare(`
-      INSERT INTO api_keys (key_hash, user_id, key_prefix, name, source)
-      VALUES (?, ?, ?, 'test', 'manual')
-    `).run(hash, id, apiKey.slice(0, 12));
+      INSERT INTO api_keys (key_hash, user_id, org_id, key_prefix, name, source)
+      VALUES (?, ?, ?, ?, 'test', 'manual')
+    `).run(hash, id, orgId ?? `porg_${id}`, apiKey.slice(0, 12));
+  }
+
+  async function seedOrg(id: string, slug: string, name: string, plan: 'free' | 'pro' | 'unlimited'): Promise<void> {
+    sqlite.prepare(`
+      INSERT INTO orgs (id, slug, name, plan, personal)
+      VALUES (?, ?, ?, ?, 0)
+    `).run(id, slug, name, plan);
+  }
+
+  async function addOrgMember(orgId: string, userId: string, role: 'owner' | 'admin' | 'member'): Promise<void> {
+    sqlite.prepare(`
+      INSERT INTO org_members (org_id, user_id, role)
+      VALUES (?, ?, ?)
+    `).run(orgId, userId, role);
   }
 
   async function fetchWorker(input: string, init?: RequestInit, customEnv = env): Promise<Response> {
@@ -386,17 +404,17 @@ describe('collections routes and host gallery', () => {
     expect(foreignAdd.status).toBe(403);
     expect(await foreignAdd.json()).toMatchObject({ code: 'site_not_owned' });
 
-    // Foreign user cannot read, patch, or delete owner's collection
-    expect((await fetchWorker(`/collections/${created.id}`, { headers: { Authorization: `Bearer ${otherKey}` } })).status).toBe(403);
+    // Foreign user (outsider in another org) gets 404 (matching routes/sites.ts on main)
+    expect((await fetchWorker(`/collections/${created.id}`, { headers: { Authorization: `Bearer ${otherKey}` } })).status).toBe(404);
     expect((await fetchWorker(`/collections/${created.id}`, {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${otherKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'Hijacked' }),
-    })).status).toBe(403);
+    })).status).toBe(404);
     expect((await fetchWorker(`/collections/${created.id}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${otherKey}` },
-    })).status).toBe(403);
+    })).status).toBe(404);
   });
 
   it('enforces shared slug namespace across sites and collections, tier gating, and slug release on delete', async () => {
@@ -722,6 +740,7 @@ describe('collections routes and host gallery', () => {
     const guarded = buildGuardedCollectionInsertStatements(env.DB, {
       id: 'colrace12345',
       userId: 'user-race',
+      orgId: 'porg_user-race',
       slug: 'race-slug',
       title: 'Lost Race',
       members: [{ siteId: liveSite.id, label: 'Should Not Insert' }],
@@ -801,9 +820,9 @@ describe('collections routes and host gallery', () => {
     expect(tooMany.status).toBe(400);
     expect(await tooMany.json()).toMatchObject({ code: 'too_many_sites' });
 
-    // Rate limit (50/hr for free) returns 429 once reached
+    // Rate limit (50/hr for free, keyed by org_id) returns 429 once reached
     for (let i = 0; i < 50; i++) {
-      sqlite.prepare(`INSERT INTO rate_limits (identifier, action) VALUES (?, 'upload')`).run('user-cap');
+      sqlite.prepare(`INSERT INTO rate_limits (identifier, action) VALUES (?, 'upload')`).run('porg_user-cap');
     }
     const limited = await fetchWorker('/collections', {
       method: 'POST',
@@ -986,5 +1005,163 @@ describe('collections routes and host gallery', () => {
     expect(expHead.status).toBe(410);
     expect(expHead.headers.get('Content-Security-Policy')).toContain("default-src 'none'");
     expect(await expHead.text()).toBe('');
+  });
+
+  it('scopes collections, sites, caps, and tombstones by organization (two members + outsider + unlimited tier)', async () => {
+    await seedOrg('org_tvc_team', 'tvc-team', 'TVC Team', 'unlimited');
+    await seedOrg('org_free_team', 'free-team', 'Free Team', 'free');
+
+    const aliceKey = 'vnsh_org_alice_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const bobKey = 'vnsh_org_bob_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const outsiderKey = 'vnsh_org_out_cccccccccccccccccccccccccccccccccccccc';
+    const freeM1Key = 'vnsh_org_fm1_dddddddddddddddddddddddddddddddddddddd';
+    const freeM2Key = 'vnsh_org_fm2_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+
+    // Alice and Bob are both members of the unlimited org_tvc_team (even with personal tier 'free')
+    await seedUser('alice', 'free', aliceKey, 'org_tvc_team');
+    await seedUser('bob', 'free', bobKey, 'org_tvc_team');
+    await addOrgMember('org_tvc_team', 'alice', 'owner');
+    await addOrgMember('org_tvc_team', 'bob', 'member');
+
+    // Outsider belongs only to their own personal org
+    await seedUser('outsider', 'pro', outsiderKey);
+
+    // Free team org shared by two members (cap = 3 per org)
+    await seedUser('fm1', 'free', freeM1Key, 'org_free_team');
+    await seedUser('fm2', 'free', freeM2Key, 'org_free_team');
+    await addOrgMember('org_free_team', 'fm1', 'owner');
+    await addOrgMember('org_free_team', 'fm2', 'member');
+
+    // Alice and Bob each publish a site in org_tvc_team (unlimited plan -> expires_at is NULL)
+    const aliceSite = await publishSite({ apiKey: aliceKey, name: 'Alice Dir', slug: 'tvc-dir-alice' });
+    const bobSite = await publishSite({ apiKey: bobKey, name: 'Bob Dir', slug: 'tvc-dir-bob' });
+    const outsiderSite = await publishSite({ apiKey: outsiderKey, name: 'Outsider Dir', slug: 'outsider-dir' });
+    expect(aliceSite.expires).toBeNull();
+
+    // Alice creates a collection with a custom slug (paid/unlimited org plan) including Bob's site
+    const createRes = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Tender Directions',
+        slug: 'tender-directions',
+        sites: [
+          { site: aliceSite.id, label: 'Direction 1' },
+          { site: bobSite.slug, label: 'Direction 2' },
+        ],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = await createRes.json() as {
+      id: string;
+      slug: string;
+      expiresAt: string | null;
+      expired: boolean;
+      siteCount: number;
+      sites: Array<{ siteId: string; label: string | null }>;
+    };
+    expect(created.siteCount).toBe(2);
+    expect(created.expiresAt).toBeNull();
+    expect(created.expired).toBe(false);
+
+    // Stored org_id matches the team org
+    const storedRow = sqlite.prepare(`SELECT org_id, user_id FROM collections WHERE id = ?`).get(created.id) as {
+      org_id: string | null;
+      user_id: string;
+    };
+    expect(storedRow).toEqual({ org_id: 'org_tvc_team', user_id: 'alice' });
+
+    // Alice cannot include outsider's site in the org's collection
+    const addOutsiderSite = await fetchWorker(`/collections/${created.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${aliceKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ add: [outsiderSite.id] }),
+    });
+    expect(addOutsiderSite.status).toBe(403);
+    expect(await addOutsiderSite.json()).toMatchObject({ code: 'site_not_owned' });
+
+    // Bob (colleague in the same org) sees the collection in GET /collections, reads it, patches it, and deletes it
+    const bobList = await fetchWorker('/collections', { headers: { Authorization: `Bearer ${bobKey}` } });
+    expect(bobList.status).toBe(200);
+    expect(((await bobList.json()) as { collections: Array<{ id: string }> }).collections.map(c => c.id)).toEqual([created.id]);
+
+    const bobGet = await fetchWorker(`/collections/${created.id}`, { headers: { Authorization: `Bearer ${bobKey}` } });
+    expect(bobGet.status).toBe(200);
+
+    const bobPatch = await fetchWorker(`/collections/${created.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${bobKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Tender Directions v2',
+        reorder: [bobSite.id, aliceSite.id],
+      }),
+    });
+    expect(bobPatch.status).toBe(200);
+    const patched = await bobPatch.json() as typeof created;
+    expect(patched.sites.map(s => s.siteId)).toEqual([bobSite.id, aliceSite.id]);
+
+    // Outsider gets 404 on GET/PATCH/DELETE, sees nothing in GET /collections, and cannot include org's sites
+    const outsiderList = await fetchWorker('/collections', { headers: { Authorization: `Bearer ${outsiderKey}` } });
+    expect(((await outsiderList.json()) as { collections: unknown[] }).collections).toHaveLength(0);
+    expect((await fetchWorker(`/collections/${created.id}`, { headers: { Authorization: `Bearer ${outsiderKey}` } })).status).toBe(404);
+    expect((await fetchWorker(`/collections/${created.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${outsiderKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Nope' }),
+    })).status).toBe(404);
+    expect((await fetchWorker(`/collections/${created.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${outsiderKey}` },
+    })).status).toBe(404);
+    expect((await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${outsiderKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Steal', sites: [aliceSite.id] }),
+    })).status).toBe(403);
+
+    // Bob deletes the org's collection -> within 30d tombstone, outsider is blocked (409) while Alice (same org!) can reclaim it
+    expect((await fetchWorker(`/collections/${created.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${bobKey}` },
+    })).status).toBe(200);
+
+    const outsiderSnipe = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${outsiderKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Snipe', slug: 'tender-directions' }),
+    });
+    expect(outsiderSnipe.status).toBe(409);
+
+    const aliceReclaim = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Reclaimed by Org', slug: 'tender-directions', sites: [bobSite.id] }),
+    });
+    expect(aliceReclaim.status).toBe(201);
+
+    // Free team org cap (3 active collections) is shared across org members (fm1 creates 2, fm2 creates 1 -> fm2's 2nd fails 403)
+    for (let i = 1; i <= 2; i++) {
+      expect((await fetchWorker('/collections', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${freeM1Key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: `FM1-${i}` }),
+      })).status).toBe(201);
+    }
+    expect((await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freeM2Key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'FM2-1' }),
+    })).status).toBe(201);
+
+    const fourthOrgCol = await fetchWorker('/collections', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freeM2Key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'FM2-2' }),
+    });
+    expect(fourthOrgCol.status).toBe(403);
+    expect(await fourthOrgCol.json()).toMatchObject({
+      code: 'collection_limit_exceeded',
+      limits: { maxCollections: 3, currentCollections: 3 },
+    });
   });
 });

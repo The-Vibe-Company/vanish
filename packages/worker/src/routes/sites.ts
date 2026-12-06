@@ -196,7 +196,7 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
       return c.json({ error: 'Custom vanish.sh slugs are only available on paid plans' }, 403);
     }
 
-    const availability = await checkSlugAvailability(c.env, payload.slug, { actorUserId: user.id });
+    const availability = await checkSlugAvailability(c.env, payload.slug, { actorOrgId: orgId });
     if (!availability.available) {
       if (availability.reason === 'invalid' || availability.reason === 'reserved') {
         return c.json({
@@ -207,7 +207,7 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     }
     slug = availability.slug;
   } else {
-    slug = await generateReadableSlug(c.env, user?.id ?? null);
+    slug = await generateReadableSlug(c.env, orgId);
   }
 
   let channel: string | null = null;
@@ -248,7 +248,7 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     return c.json(quota, 413);
   }
 
-  const id = await generateAvailableSiteId(c.env, user?.id ?? null);
+  const id = await generateAvailableSiteId(c.env, orgId);
   const uploadToken = SITE_TOKEN_PREFIX + nanoid(32);
   const expiresAt = calculateExpiry(tier, customDays);
   const name = sanitizeSiteName(payload.name || id);
@@ -413,6 +413,7 @@ sites.patch('/sites/:id', async (c) => {
   }
 
   try {
+    const actorOrgId = requestOrgId(c);
     const updatedConfig = await c.env.DB.prepare(`
       UPDATE sites
       SET root_path = ?, slug = ?, expires_at = ?
@@ -422,7 +423,7 @@ sites.patch('/sites/:id', async (c) => {
           OR NOT EXISTS (
             SELECT 1 FROM collections
             WHERE (deleted_at IS NULL AND (id = ? OR slug = ?))
-               OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND user_id != ?)
+               OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?))
           )
         )
     `).bind(
@@ -434,7 +435,8 @@ sites.patch('/sites/:id', async (c) => {
       patch.slug,
       patch.slug,
       patch.slug,
-      user.id,
+      actorOrgId,
+      actorOrgId,
     ).run();
     if (updatedConfig?.meta && updatedConfig.meta.changes !== 1) {
       const stillExists = await getSite(c.env, site.id);
@@ -565,7 +567,7 @@ sites.post('/sites/:id/replacements', async (c) => {
     return c.json(quota, 413);
   }
 
-  const id = await generateAvailableSiteId(c.env, user.id);
+  const id = await generateAvailableSiteId(c.env, requestOrgId(c));
   const uploadToken = SITE_TOKEN_PREFIX + nanoid(32);
   const name = `${REPLACEMENT_NAME_PREFIX}${target.id}:${sanitizeSiteName(payload.name || target.name)}`;
 
@@ -988,7 +990,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
           OR NOT EXISTS (
             SELECT 1 FROM collections
             WHERE (deleted_at IS NULL AND (id = ? OR slug = ?))
-               OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND user_id != ?)
+               OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND (? IS NULL OR COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?))
           )
         )
     `).bind(
@@ -1004,7 +1006,8 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
       patch.slug,
       patch.slug,
       patch.slug,
-      user.id,
+      requestOrgId(c),
+      requestOrgId(c),
     ),
     c.env.DB.prepare(`
       DELETE FROM site_files
@@ -1377,7 +1380,7 @@ async function validateSiteConfigPatch(
 
     const availability = await checkSlugAvailability(c.env, payload.slug, {
       excludeSiteId: site.id,
-      actorUserId: user.id,
+      actorOrgId: requestOrgId(c),
     });
     if (!availability.available) {
       if (availability.reason === 'invalid' || availability.reason === 'reserved') {
@@ -1414,10 +1417,10 @@ async function validateSiteConfigPatch(
   return { ok: true, rootPath, slug, expiresAt };
 }
 
-async function generateAvailableSiteId(env: Env, actorUserId: string | null): Promise<string> {
+async function generateAvailableSiteId(env: Env, actorOrgId: string | null): Promise<string> {
   for (let attempt = 0; attempt < 15; attempt++) {
     const candidate = SITE_ID();
-    const availability = await checkSlugAvailability(env, candidate, { actorUserId });
+    const availability = await checkSlugAvailability(env, candidate, { actorOrgId });
     if (availability.available) {
       return candidate;
     }
@@ -1425,20 +1428,20 @@ async function generateAvailableSiteId(env: Env, actorUserId: string | null): Pr
   return SITE_ID();
 }
 
-async function generateReadableSlug(env: Env, actorUserId: string | null): Promise<string> {
+async function generateReadableSlug(env: Env, actorOrgId: string | null): Promise<string> {
   for (let attempt = 0; attempt < 25; attempt++) {
     const adjective = SLUG_ADJECTIVES[Math.floor(Math.random() * SLUG_ADJECTIVES.length)];
     const noun = SLUG_NOUNS[Math.floor(Math.random() * SLUG_NOUNS.length)];
     const slug = `${adjective}-${noun}-${SLUG_SUFFIX()}`;
     if (validateSlugLabel(slug).ok) {
-      const availability = await checkSlugAvailability(env, slug, { actorUserId });
+      const availability = await checkSlugAvailability(env, slug, { actorOrgId });
       if (availability.available) {
         return availability.slug;
       }
     }
   }
 
-  return `site-${await generateAvailableSiteId(env, actorUserId)}`;
+  return `site-${await generateAvailableSiteId(env, actorOrgId)}`;
 }
 
 function normalizeChannel(input: string): string | null {

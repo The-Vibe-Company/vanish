@@ -1,6 +1,7 @@
 import { customAlphabet } from 'nanoid';
-import type { AccessMode, Env, Presentation, Site, User } from '../types.js';
+import type { AccessMode, ActiveOrg, Env, Presentation, Site, Tier } from '../types.js';
 import { isExpired } from './expiry.js';
+import { PERSONAL_ORG_PREFIX, orgOwnsResource } from './orgs.js';
 import { getSiteSettingsMap, defaultSiteSettings } from './site-settings.js';
 import { buildSiteUrl } from './site-url.js';
 import { checkSlugAvailability, validateSlugLabel } from './slug-namespace.js';
@@ -24,7 +25,7 @@ export const EMPTY_COLLECTION_EXPIRY_HOURS = 24;
 export const MAX_COLLECTION_TITLE_LENGTH = 120;
 export const MAX_COLLECTION_LABEL_LENGTH = 120;
 
-export const COLLECTION_LIMITS_BY_TIER: Record<string, number> = {
+export const COLLECTION_LIMITS_BY_TIER: Record<Tier, number> = {
   anonymous: 0,
   free: 3,
   pro: 50,
@@ -34,6 +35,7 @@ export const COLLECTION_LIMITS_BY_TIER: Record<string, number> = {
 export interface CollectionRow {
   id: string;
   user_id: string;
+  org_id: string | null;
   slug: string | null;
   title: string;
   created_at: string;
@@ -86,25 +88,25 @@ export interface CollectionSiteRefInput {
 }
 
 /**
- * Single ownership check for collections and their member sites.
- * Today ownership is per-user; when organizations exist, extend this check
- * to allow callers within the same organization.
+ * Single org-scoped ownership check for collections and their member sites.
+ * Delegates to the repository's shared `orgOwnsResource` helper so any member
+ * of the owning org can manage the org's collections and include its sites.
  */
-export function canUserAccessResource(
-  actor: Pick<User, 'id'>,
-  ownerUserId: string | null,
+export function canOrgAccessResource(
+  org: Pick<ActiveOrg, 'id'> | null | undefined,
+  row: { user_id: string | null; org_id?: string | null },
 ): boolean {
-  return ownerUserId !== null && ownerUserId === actor.id;
+  return orgOwnsResource(org, row);
 }
 
-export function maxCollectionsForTier(tier: string): number {
+export function maxCollectionsForTier(tier: Tier): number {
   return COLLECTION_LIMITS_BY_TIER[tier] ?? 0;
 }
 
-export async function generateCollectionId(env: Env, actorUserId?: string | null): Promise<string> {
+export async function generateCollectionId(env: Env, actorOrgId?: string | null): Promise<string> {
   for (let attempt = 0; attempt < 15; attempt++) {
     const candidate = COLLECTION_ID();
-    const check = await checkSlugAvailability(env, candidate, { actorUserId });
+    const check = await checkSlugAvailability(env, candidate, { actorOrgId });
     if (check.available) {
       return candidate;
     }
@@ -229,13 +231,13 @@ export function parseSiteRefList(
   return { ok: true, items };
 }
 
-export async function generateCollectionSlug(env: Env, actorUserId?: string | null): Promise<string> {
+export async function generateCollectionSlug(env: Env, actorOrgId?: string | null): Promise<string> {
   for (let attempt = 0; attempt < 25; attempt++) {
     const adjective = SLUG_ADJECTIVES[Math.floor(Math.random() * SLUG_ADJECTIVES.length)];
     const noun = SLUG_NOUNS[Math.floor(Math.random() * SLUG_NOUNS.length)];
     const candidate = `${adjective}-${noun}-${SLUG_SUFFIX()}`;
     if (validateSlugLabel(candidate).ok) {
-      const availability = await checkSlugAvailability(env, candidate, { actorUserId });
+      const availability = await checkSlugAvailability(env, candidate, { actorOrgId });
       if (availability.available) {
         return availability.slug;
       }
@@ -244,7 +246,7 @@ export async function generateCollectionSlug(env: Env, actorUserId?: string | nu
 
   for (let attempt = 0; attempt < 15; attempt++) {
     const fallback = `col-${COLLECTION_ID()}`;
-    const availability = await checkSlugAvailability(env, fallback, { actorUserId });
+    const availability = await checkSlugAvailability(env, fallback, { actorOrgId });
     if (availability.available) {
       return availability.slug;
     }
@@ -259,7 +261,7 @@ export async function generateCollectionSlug(env: Env, actorUserId?: string | nu
  */
 export async function getCollectionByIdentifier(env: Env, identifier: string): Promise<CollectionRow | null> {
   return env.DB.prepare(`
-    SELECT id, user_id, slug, title, created_at, deleted_at
+    SELECT id, user_id, org_id, slug, title, created_at, deleted_at
     FROM collections
     WHERE deleted_at IS NULL
       AND (id = ? OR slug = ?)
@@ -268,16 +270,17 @@ export async function getCollectionByIdentifier(env: Env, identifier: string): P
   `).bind(identifier, identifier, identifier).first<CollectionRow>();
 }
 
-export async function countActiveCollectionsForUser(
+export async function countActiveCollectionsForOrg(
   env: Env,
-  userId: string,
+  orgId: string,
   now: Date = new Date(),
 ): Promise<number> {
   const result = await env.DB.prepare(`
-    SELECT id, user_id, slug, title, created_at, deleted_at
+    SELECT id, user_id, org_id, slug, title, created_at, deleted_at
     FROM collections
-    WHERE user_id = ? AND deleted_at IS NULL
-  `).bind(userId).all<CollectionRow>();
+    WHERE COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) = ?
+      AND deleted_at IS NULL
+  `).bind(orgId).all<CollectionRow>();
 
   const rows = result.results || [];
   if (rows.length === 0) {
@@ -290,7 +293,7 @@ export async function countActiveCollectionsForUser(
 
 export async function resolveOwnedPublishedSite(
   env: Env,
-  actor: Pick<User, 'id'>,
+  org: Pick<ActiveOrg, 'id'>,
   rawRef: string,
 ): Promise<
   | { ok: true; site: Site }
@@ -302,7 +305,7 @@ export async function resolveOwnedPublishedSite(
   }
 
   const site = await env.DB.prepare(`
-    SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count,
+    SELECT id, user_id, org_id, name, root_path, slug, upload_token, size_bytes, file_count,
            expected_file_count, expires_at, published_at, created_at, last_activity_at, deleted_at
     FROM sites
     WHERE deleted_at IS NULL
@@ -315,7 +318,7 @@ export async function resolveOwnedPublishedSite(
     return { ok: false, status: 404, code: 'site_not_found', error: `Site not found: ${ref}` };
   }
 
-  if (!canUserAccessResource(actor, site.user_id)) {
+  if (!canOrgAccessResource(org, site)) {
     return { ok: false, status: 403, code: 'site_not_owned', error: `Not authorized to include site: ${ref}` };
   }
 
@@ -328,7 +331,7 @@ export async function resolveOwnedPublishedSite(
 
 /**
  * Atomic insert guarded with `WHERE NOT EXISTS` across `sites`, `domain_reservations`,
- * and `collections` (active + 30-day different-owner tombstones) inside one `DB.batch`.
+ * and `collections` (active + 30-day different-org tombstones) inside one `DB.batch`.
  * Member inserts check `EXISTS` on the newly inserted collection so zero orphan rows
  * are written if a concurrent claim won the slug.
  */
@@ -337,6 +340,7 @@ export function buildGuardedCollectionInsertStatements(
   input: {
     id: string;
     userId: string;
+    orgId: string;
     slug: string;
     title: string;
     members: Array<{ siteId: string; label: string | null }>;
@@ -344,8 +348,8 @@ export function buildGuardedCollectionInsertStatements(
 ): D1PreparedStatement[] {
   const statements: D1PreparedStatement[] = [
     db.prepare(`
-      INSERT INTO collections (id, user_id, slug, title)
-      SELECT ?, ?, ?, ?
+      INSERT INTO collections (id, user_id, org_id, slug, title)
+      SELECT ?, ?, ?, ?, ?
       WHERE NOT EXISTS (
         SELECT 1 FROM sites
         WHERE deleted_at IS NULL AND (id = ? OR slug = ? OR id = ? OR slug = ?)
@@ -357,11 +361,12 @@ export function buildGuardedCollectionInsertStatements(
       AND NOT EXISTS (
         SELECT 1 FROM collections
         WHERE (deleted_at IS NULL AND (id = ? OR slug = ? OR id = ? OR slug = ?))
-           OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND user_id != ?)
+           OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
       )
     `).bind(
       input.id,
       input.userId,
+      input.orgId,
       input.slug,
       input.title,
       input.id,
@@ -375,7 +380,7 @@ export function buildGuardedCollectionInsertStatements(
       input.slug,
       input.slug,
       input.slug,
-      input.userId,
+      input.orgId,
     ),
   ];
 
@@ -396,7 +401,7 @@ export function buildGuardedCollectionUpdateStatement(
   db: D1Database,
   input: {
     id: string;
-    userId: string;
+    orgId: string;
     title: string;
     slug: string;
   },
@@ -419,7 +424,7 @@ export function buildGuardedCollectionUpdateStatement(
         WHERE id != ?
           AND (
             (deleted_at IS NULL AND (id = ? OR slug = ?))
-            OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND user_id != ?)
+            OR (slug = ? AND deleted_at IS NOT NULL AND datetime(deleted_at) > datetime('now', '-30 days') AND COALESCE(org_id, '${PERSONAL_ORG_PREFIX}' || user_id) != ?)
           )
       )
   `).bind(
@@ -433,7 +438,7 @@ export function buildGuardedCollectionUpdateStatement(
     input.slug,
     input.slug,
     input.slug,
-    input.userId,
+    input.orgId,
   );
 }
 
