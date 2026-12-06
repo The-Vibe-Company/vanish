@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { customAlphabet, nanoid } from 'nanoid';
-import type { Env, Site, SiteFile, Tier } from '../types.js';
+import type { Env, Site, SiteSettings, Tier } from '../types.js';
 import { BLOCKED_EXTENSIONS, TIER_LIMITS, isPaidTier } from '../types.js';
 import { calculateExpiry, isExpired } from '../lib/expiry.js';
 import { guessContentType } from '../lib/content-type.js';
@@ -10,15 +10,24 @@ import { getSizedRequestBody } from '../lib/request-body.js';
 import { normalizeSitePath, normalizeSiteSlug } from '../lib/site-path.js';
 import { buildSiteUrl, getSiteIdentifierFromHost, supportsPathSiteUrls } from '../lib/site-url.js';
 import { getRateLimitIdentifier } from '../lib/rate-limit.js';
-import { hasProductEvent, logProductEvent, productEventsEnabled } from '../lib/events.js';
+import { logProductEvent, productEventsEnabled } from '../lib/events.js';
 import {
   getSiteAccess,
-  hasSiteAccess,
   describeAccess,
-  isProtectedPolicy,
   prepareAccessPolicy,
-  renderAccessGate,
 } from '../lib/site-access.js';
+import { deleteSiteObjectsAndMarkDeleted, serveSite } from '../lib/site-serve.js';
+import {
+  buildUpsertSiteSettingsStatement,
+  defaultSiteSettings,
+  getSiteSettings,
+  getSiteSettingsMap,
+  hasSettingsPatch,
+  mergeSiteSettings,
+  upsertSiteSettings,
+  validateSettingsInput,
+  type SiteSettingsInput,
+} from '../lib/site-settings.js';
 import { rateLimitMiddleware } from '../middleware/rate-limit.js';
 import {
   getIdempotencyKey,
@@ -55,6 +64,7 @@ interface CreateSiteRequest {
   slug?: string;
   days?: number;
   channel?: string;
+  settings?: unknown;
 }
 
 interface PatchSiteRequest {
@@ -62,6 +72,10 @@ interface PatchSiteRequest {
   slug?: string;
   days?: number;
   access?: SiteAccessRequest;
+}
+
+interface PublishReplacementRequest extends PatchSiteRequest {
+  settings?: unknown;
 }
 
 interface SiteAccessRequest {
@@ -72,6 +86,7 @@ interface SiteAccessRequest {
 
 interface PublishSiteRequest {
   access?: SiteAccessRequest;
+  settings?: unknown;
 }
 
 sites.use('*', async (c, next) => {
@@ -155,6 +170,15 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     }
   }
 
+  let settingsPatch: SiteSettingsInput | null = null;
+  if (payload.settings !== undefined) {
+    const validatedSettings = validateSettingsInput(payload.settings, { tier });
+    if (!validatedSettings.ok) {
+      return c.json(structuredError(validatedSettings.code, validatedSettings.error, validatedSettings.status), validatedSettings.status);
+    }
+    settingsPatch = validatedSettings.value;
+  }
+
   let slug: string | null;
   if (payload.slug) {
     if (!isPaidTier(tier) || !user) {
@@ -194,9 +218,10 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
 
     const existingChannelSite = await getSiteByChannel(c.env, user.id, channel);
     if (existingChannelSite) {
+      const existingSettings = await getSiteSettings(c.env.DB, existingChannelSite.id);
       return c.json({
         ...structuredError('channel_already_exists', `Channel "${channel}" already points at a site. Update it instead.`, 409),
-        site: siteToJson(c.env.BASE_URL)(existingChannelSite),
+        site: siteToJson(c.env.BASE_URL)({ ...existingChannelSite, settings: existingSettings }),
       }, 409);
     }
   }
@@ -211,6 +236,9 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
   const expiresAt = calculateExpiry(tier, customDays);
   const name = sanitizeSiteName(payload.name || id);
   const identifier = slug || id;
+  const settings = settingsPatch
+    ? mergeSiteSettings(defaultSiteSettings(), settingsPatch)
+    : defaultSiteSettings();
   const result = {
     id,
     token: uploadToken,
@@ -222,6 +250,7 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
     maxFiles: limits.maxSiteFiles,
     maxBytes: tier === 'anonymous' ? TIER_LIMITS.anonymous.maxSiteSize : limits.maxTotalStorage,
     expires: expiresAt,
+    settings,
     ...(channel ? { channel } : {}),
   };
 
@@ -239,6 +268,10 @@ sites.post('/sites', rateLimitMiddleware, async (c) => {
         VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
       `).bind(id, user?.id || null, name, rootPath, slug, uploadToken, plannedFileCount, expiresAt),
     ];
+
+    if (settingsPatch && hasSettingsPatch(settingsPatch)) {
+      statements.push(buildUpsertSiteSettingsStatement(c.env.DB, id, settingsPatch));
+    }
 
     if (user && channel) {
       statements.push(c.env.DB.prepare(`
@@ -314,6 +347,12 @@ sites.patch('/sites/:id', async (c) => {
   if (!payload) {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
+  if ('settings' in payload && (payload as Record<string, unknown>).settings !== undefined) {
+    return c.json(
+      structuredError('use_settings_endpoint', 'Site settings must be updated via PATCH /sites/:id/settings', 400),
+      400,
+    );
+  }
 
   const patch = await validateSiteConfigPatch(c, site, payload);
   if (!patch.ok) {
@@ -340,7 +379,43 @@ sites.patch('/sites/:id', async (c) => {
   }
 
   const updated = await getSite(c.env, site.id);
-  return c.json(siteToJson(c.env.BASE_URL)(updated || site));
+  const targetSite = updated || site;
+  const settings = await getSiteSettings(c.env.DB, targetSite.id);
+  return c.json(siteToJson(c.env.BASE_URL)({ ...targetSite, settings }));
+});
+
+sites.patch('/sites/:id/settings', async (c) => {
+  const user = c.get('user');
+  if (!user) {
+    return c.json(structuredError('auth_required', 'Authentication required', 401), 401);
+  }
+
+  const site = await getSiteByIdentifier(c.env, c.req.param('id'));
+  if (!site) {
+    return c.json(structuredError('site_not_found', 'Site not found', 404), 404);
+  }
+  if (site.user_id !== user.id) {
+    return c.json(structuredError('forbidden', 'Not authorized', 403), 403);
+  }
+  if (isExpired(site.expires_at)) {
+    await deleteSiteObjectsAndMarkDeleted(c.env, site.id);
+    return c.json(structuredError('site_expired', 'This site has expired', 410), 410);
+  }
+
+  let payload: unknown;
+  try {
+    payload = await c.req.raw.json();
+  } catch {
+    return c.json(structuredError('invalid_json', 'Invalid JSON body', 400), 400);
+  }
+
+  const validated = validateSettingsInput(payload, { tier: user.tier });
+  if (!validated.ok) {
+    return c.json(structuredError(validated.code, validated.error, validated.status), validated.status);
+  }
+
+  const settings = await upsertSiteSettings(c.env.DB, site.id, validated.value);
+  return c.json({ siteId: site.id, settings });
 });
 
 sites.post('/sites/:id/replacements', async (c) => {
@@ -364,9 +439,19 @@ sites.post('/sites/:id/replacements', async (c) => {
     return c.json({ error: 'This site has expired' }, 410);
   }
 
-  const payload = await readJson<CreateSiteRequest>(c.req.raw);
+  const payload = await readJson<Omit<CreateSiteRequest, 'settings'>>(c.req.raw);
   if (!payload) {
     return c.json({ error: 'Invalid JSON body' }, 400);
+  }
+  if ('settings' in payload && (payload as Record<string, unknown>).settings !== undefined) {
+    return c.json(
+      structuredError(
+        'use_settings_endpoint',
+        'Pass settings to POST /sites/:id/replacements/:draftId/publish or PATCH /sites/:id/settings instead',
+        400,
+      ),
+      400,
+    );
   }
 
   const rootPath = payload.rootPath ? normalizeSitePath(payload.rootPath) : null;
@@ -665,6 +750,15 @@ sites.post('/sites/:id/publish', async (c) => {
     return c.json(quota, 413);
   }
 
+  let settingsPatch: SiteSettingsInput | null = null;
+  if (payload.settings !== undefined) {
+    const validatedSettings = validateSettingsInput(payload.settings, { tier: auth.tier });
+    if (!validatedSettings.ok) {
+      return c.json(structuredError(validatedSettings.code, validatedSettings.error, validatedSettings.status), validatedSettings.status);
+    }
+    settingsPatch = validatedSettings.value;
+  }
+
   const preparedAccess = await preparePublishedSiteAccess(c.env, site.id, auth.userId ? auth.tier : null, payload.access);
   if (!preparedAccess.ok) {
     return c.json({ error: preparedAccess.error, code: preparedAccess.code }, preparedAccess.status);
@@ -679,8 +773,12 @@ sites.post('/sites/:id/publish', async (c) => {
     `).bind(publishedAt, site.id),
   ];
   if (preparedAccess.statement) publishStatements.push(preparedAccess.statement);
+  if (settingsPatch && hasSettingsPatch(settingsPatch)) {
+    publishStatements.push(buildUpsertSiteSettingsStatement(c.env.DB, site.id, settingsPatch));
+  }
   await c.env.DB.batch(publishStatements);
   const accessResponse = await publishedAccessResponse(c.env, preparedAccess.response);
+  const settings = await getSiteSettings(c.env.DB, site.id);
 
   await logSitePublished(c, freshSite, auth, false);
 
@@ -694,6 +792,7 @@ sites.post('/sites/:id/publish', async (c) => {
     fileCount: freshSite.file_count,
     expectedFileCount: freshSite.expected_file_count,
     expires: freshSite.expires_at,
+    settings,
     ...(accessResponse ? { access: accessResponse } : {}),
   });
 });
@@ -729,7 +828,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     return c.json({ error: 'Site token required' }, 401);
   }
 
-  const payload = await readJson<PatchSiteRequest>(c.req.raw);
+  const payload = await readJson<PublishReplacementRequest>(c.req.raw);
   if (!payload) {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
@@ -764,6 +863,15 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
   });
   if (!quota.ok) {
     return c.json(quota, 413);
+  }
+
+  let settingsPatch: SiteSettingsInput | null = null;
+  if (payload.settings !== undefined) {
+    const validatedSettings = validateSettingsInput(payload.settings, { tier: user.tier });
+    if (!validatedSettings.ok) {
+      return c.json(structuredError(validatedSettings.code, validatedSettings.error, validatedSettings.status), validatedSettings.status);
+    }
+    settingsPatch = validatedSettings.value;
   }
 
   const preparedAccess = await preparePublishedSiteAccess(c.env, target.id, user.tier, payload.access);
@@ -813,6 +921,9 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     `).bind(freshDraft.id),
   ];
   if (preparedAccess.statement) replacementStatements.push(preparedAccess.statement);
+  if (settingsPatch && hasSettingsPatch(settingsPatch)) {
+    replacementStatements.push(buildUpsertSiteSettingsStatement(c.env.DB, target.id, settingsPatch));
+  }
   try {
     await c.env.DB.batch(replacementStatements);
   } catch (error) {
@@ -825,6 +936,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     throw error;
   }
   const accessResponse = await publishedAccessResponse(c.env, preparedAccess.response);
+  const settings = await getSiteSettings(c.env.DB, target.id);
 
   await deletePendingR2Objects(c.env, oldFiles);
 
@@ -840,6 +952,7 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     fileCount: updated?.file_count || freshDraft.file_count,
     expectedFileCount: updated?.expected_file_count || freshDraft.expected_file_count,
     expires: updated?.expires_at || patch.expiresAt,
+    settings,
     ...(accessResponse ? { access: accessResponse } : {}),
   });
 });
@@ -868,7 +981,11 @@ sites.get('/sites', async (c) => {
   query += ` ORDER BY s.created_at DESC LIMIT ? OFFSET ?`;
 
   const result = await c.env.DB.prepare(query).bind(user.id, limit, offset).all<Site>();
-  const listedSites = (result.results || []).map(siteToJson(c.env.BASE_URL));
+  const rows = result.results || [];
+  const settingsMap = await getSiteSettingsMap(c.env.DB, rows.map(site => site.id));
+  const listedSites = rows.map(site =>
+    siteToJson(c.env.BASE_URL)({ ...site, settings: settingsMap.get(site.id) ?? defaultSiteSettings() })
+  );
 
   return c.json({ sites: listedSites, limit, offset });
 });
@@ -889,7 +1006,8 @@ sites.get('/sites/channels/:channel', async (c) => {
     return c.json(structuredError('channel_not_found', 'Channel not found', 404), 404);
   }
 
-  return c.json({ channel, site: siteToJson(c.env.BASE_URL)(site) });
+  const settings = await getSiteSettings(c.env.DB, site.id);
+  return c.json({ channel, site: siteToJson(c.env.BASE_URL)({ ...site, settings }) });
 });
 
 sites.get('/sites/:id/files', async (c) => {
@@ -913,8 +1031,9 @@ sites.get('/sites/:id/files', async (c) => {
     ORDER BY path ASC
   `).bind(site.id).all<{ path: string; content_type: string | null; size_bytes: number; created_at: string }>();
 
+  const settings = await getSiteSettings(c.env.DB, site.id);
   return c.json({
-    site: siteToJson(c.env.BASE_URL)(site),
+    site: siteToJson(c.env.BASE_URL)({ ...site, settings }),
     files: result.results || [],
   });
 });
@@ -933,7 +1052,8 @@ sites.get('/sites/:id', async (c) => {
     return c.json({ error: 'Not authorized' }, 403);
   }
 
-  return c.json(siteToJson(c.env.BASE_URL)(site));
+  const settings = await getSiteSettings(c.env.DB, site.id);
+  return c.json(siteToJson(c.env.BASE_URL)({ ...site, settings }));
 });
 
 sites.delete('/sites/:id', async (c) => {
@@ -980,69 +1100,6 @@ sites.get('/s/:sitePath{.+}', async (c) => {
     new URL(c.req.url).pathname,
   );
 });
-
-export async function serveSite(
-  c: AppContext,
-  identifier: string,
-  pathname: string,
-  browserReturnPath = pathname,
-): Promise<Response> {
-  const site = await getPublishedSiteByIdentifier(c.env, identifier);
-
-  if (!site) {
-    return c.json({ error: 'Site not found' }, 404);
-  }
-
-  if (isExpired(site.expires_at)) {
-    c.executionCtx.waitUntil(deleteSiteObjectsAndMarkDeleted(c.env, site.id));
-    return c.json({ error: 'This site has expired' }, 410);
-  }
-
-  const access = await getSiteAccess(c.env, site.id);
-  const protectedSite = isProtectedPolicy(access);
-  if (protectedSite && !(await hasSiteAccess(c.req.raw, c.env, access))) {
-    return renderAccessGate({ kind: 'site', id: site.id }, access.mode === 'email' ? 'email' : 'password', browserReturnPath);
-  }
-
-  const path = pathname === '/'
-    ? site.root_path
-    : normalizeSitePath(safeDecode(pathname.replace(/^\/+/, '')));
-
-  if (!path) {
-    return c.json({ error: 'File not found' }, 404);
-  }
-
-  const file = await c.env.DB.prepare(`
-    SELECT site_id, path, content_type, size_bytes, r2_key, created_at
-    FROM site_files
-    WHERE site_id = ? AND path = ?
-  `).bind(site.id, path).first<SiteFile>();
-
-  if (!file) {
-    return c.json({ error: 'File not found' }, 404);
-  }
-
-  const object = await c.env.BUCKET.get(file.r2_key);
-  if (!object) {
-    return c.json({ error: 'File not found' }, 404);
-  }
-
-  const headers = new Headers();
-  const contentType = file.content_type || guessContentType(file.path);
-  headers.set('Content-Type', contentType);
-  headers.set('Content-Length', String(file.size_bytes));
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
-  headers.set('Referrer-Policy', 'no-referrer');
-  headers.set('Cache-Control', protectedSite ? 'private, no-store' : 'public, max-age=300');
-  headers.set('Content-Disposition', `inline; filename="${escapeHeaderFilename(file.path.split('/').pop() || 'index')}"`);
-  headers.set('Access-Control-Allow-Origin', '*');
-  headers.set('Link', '<mailto:abuse@vanish.sh>; rel="abuse"');
-
-  c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));
-
-  return new Response(object.body, { headers });
-}
 
 function authorizeSiteMutation(
   c: AppContext,
@@ -1159,25 +1216,6 @@ async function logSitePublished(
       },
     });
   }
-}
-
-async function logSiteFirstServed(env: Env, site: Site): Promise<void> {
-  if (!productEventsEnabled(env)) {
-    return;
-  }
-
-  if (await hasProductEvent(env, 'site_first_served', site.id)) {
-    return;
-  }
-
-  await logProductEvent(env, {
-    name: 'site_first_served',
-    userId: site.user_id,
-    siteId: site.id,
-    properties: {
-      tier: site.user_id ? null : 'anonymous',
-    },
-  });
 }
 
 async function validateSiteConfigPatch(
@@ -1346,31 +1384,6 @@ export async function getSiteByIdentifier(env: Env, identifier: string): Promise
   return getSiteIdentifierConflict(env, identifier);
 }
 
-async function getPublishedSiteByIdentifier(env: Env, identifier: string): Promise<Site | null> {
-  const idMatch = await env.DB.prepare(`
-    SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count,
-           expires_at, published_at, created_at, last_activity_at, deleted_at
-    FROM sites
-    WHERE id = ?
-      AND deleted_at IS NULL
-      AND published_at IS NOT NULL
-    LIMIT 1
-  `).bind(identifier).first<Site>();
-  if (idMatch) {
-    return idMatch;
-  }
-
-  return env.DB.prepare(`
-    SELECT id, user_id, name, root_path, slug, upload_token, size_bytes, file_count, expected_file_count,
-           expires_at, published_at, created_at, last_activity_at, deleted_at
-    FROM sites
-    WHERE slug = ?
-      AND deleted_at IS NULL
-      AND published_at IS NOT NULL
-    LIMIT 1
-  `).bind(identifier).first<Site>();
-}
-
 async function listSiteObjectKeys(env: Env, siteId: string): Promise<string[]> {
   const keys: string[] = [];
   let after = '';
@@ -1452,7 +1465,7 @@ function stripReplacementName(name: string): string {
 }
 
 function siteToJson(baseUrl: string) {
-  return (site: Site) => {
+  return (site: Site & { settings?: SiteSettings }) => {
     const identifier = site.slug || site.id;
     return {
       id: site.id,
@@ -1470,6 +1483,7 @@ function siteToJson(baseUrl: string) {
       expired: site.expires_at ? new Date(site.expires_at) < new Date() : false,
       deleted: site.deleted_at !== null,
       access_mode: site.access_mode || 'link',
+      settings: site.settings || defaultSiteSettings(),
     };
   };
 }
@@ -1481,34 +1495,6 @@ async function getSite(env: Env, id: string): Promise<Site | null> {
     FROM sites
     WHERE id = ? AND deleted_at IS NULL
   `).bind(id).first<Site>();
-}
-
-async function markSiteDeleted(env: Env, id: string): Promise<void> {
-  await env.DB.prepare(`
-    UPDATE sites SET deleted_at = datetime('now') WHERE id = ?
-  `).bind(id).run();
-}
-
-async function deleteSiteObjectsAndMarkDeleted(env: Env, id: string): Promise<void> {
-  while (true) {
-    const files = await env.DB.prepare(`
-      SELECT r2_key FROM site_files WHERE site_id = ? LIMIT 100
-    `).bind(id).all<{ r2_key: string }>();
-
-    const keys = files.results || [];
-    if (keys.length === 0) {
-      break;
-    }
-
-    await Promise.all(keys.map(file => env.BUCKET.delete(file.r2_key)));
-
-    const placeholders = keys.map(() => '?').join(',');
-    await env.DB.prepare(`
-      DELETE FROM site_files WHERE site_id = ? AND r2_key IN (${placeholders})
-    `).bind(id, ...keys.map(file => file.r2_key)).run();
-  }
-
-  await markSiteDeleted(env, id);
 }
 
 async function preparePublishedSiteAccess(
@@ -1593,21 +1579,9 @@ function sanitizeSiteName(value: string): string {
   return name.slice(0, 120);
 }
 
-function safeDecode(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
-}
-
 function getExtension(path: string): string {
   const filename = path.split('/').pop() || '';
   return filename.includes('.') ? '.' + filename.split('.').pop()!.toLowerCase() : '';
-}
-
-function escapeHeaderFilename(filename: string): string {
-  return filename.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
 function isNamespaceClaimConflict(error: unknown): boolean {

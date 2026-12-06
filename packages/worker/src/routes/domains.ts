@@ -13,7 +13,8 @@ import {
   requestCustomHostname,
   syncDomain,
 } from '../lib/custom-domains.js';
-import { getSiteByChannel, serveSite } from './sites.js';
+import { serveSite } from '../lib/site-serve.js';
+import { getSiteByChannel } from './sites.js';
 
 const domains = new Hono<{ Bindings: Env }>();
 const CUSTOM_DOMAIN_LIMIT = 1;

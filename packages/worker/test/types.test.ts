@@ -69,6 +69,20 @@ describe('TIER_LIMITS', () => {
   it('pro tier max custom TTL is 365 days', () => {
     expect(TIER_LIMITS.pro.maxCustomExpiryDays).toBe(365);
   });
+
+  it('defines presentation, versionsKept, and visitStats per tier', () => {
+    expect(TIER_LIMITS.anonymous.presentation).toBe(false);
+    expect(TIER_LIMITS.free.presentation).toBe(true);
+    expect(TIER_LIMITS.pro.presentation).toBe(true);
+
+    expect(TIER_LIMITS.anonymous.versionsKept).toBe(0);
+    expect(TIER_LIMITS.free.versionsKept).toBe(3);
+    expect(TIER_LIMITS.pro.versionsKept).toBe(20);
+
+    expect(TIER_LIMITS.anonymous.visitStats).toBe(false);
+    expect(TIER_LIMITS.free.visitStats).toBe(false);
+    expect(TIER_LIMITS.pro.visitStats).toBe(true);
+  });
 });
 
 describe('BLOCKED_EXTENSIONS', () => {

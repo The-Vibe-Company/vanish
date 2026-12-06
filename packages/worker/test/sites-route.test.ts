@@ -916,6 +916,10 @@ class FakeStatement {
       return (this.db.siteAccess.get(siteId) || null) as T | null;
     }
 
+    if (sql.includes('FROM site_settings')) {
+      return null;
+    }
+
     if (sql.includes('SELECT COUNT(*) as count FROM rate_limits')) {
       const [identifier, action] = this.args as [string, string];
       return { count: this.db.rateLimits.filter(r => r.identifier === identifier && r.action === action).length } as T;
