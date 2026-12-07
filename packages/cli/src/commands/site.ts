@@ -402,6 +402,10 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       }
       if (customDomain && customDomain.status !== 'active') {
         process.stderr.write(`Custom domain ${customDomain.hostname}: ${customDomain.status}\n`);
+        if (customDomain.parentHostname && !customDomain.managedDns && customDomain.dnsRecords.length === 0 &&
+            (customDomain.status === 'pending_dns' || customDomain.status === 'pending_tls')) {
+          process.stderr.write('no DNS change needed, activating\n');
+        }
         for (const record of customDomain.dnsRecords) {
           process.stderr.write(`DNS ${record.type} ${record.name} -> ${record.value}\n`);
         }

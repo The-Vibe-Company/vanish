@@ -186,7 +186,8 @@ CREATE TABLE IF NOT EXISTS custom_domains (
   grace_expires_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  org_id TEXT
+  org_id TEXT,
+  http_validation_attempted_for TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_custom_domains_user ON custom_domains(user_id);

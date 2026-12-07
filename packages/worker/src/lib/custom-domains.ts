@@ -1,6 +1,9 @@
 import type { CustomDomain, CustomDomainStatus, Env } from '../types.js';
 import { parse as parseDomain } from 'tldts';
 
+const DNS_LOOKUP_TIMEOUT_MS = 3_000;
+const MAX_CNAME_HOPS = 8;
+
 const PROVISIONING_DELETE_GRACE_MS = 10 * 60 * 1000;
 
 export interface DnsRecord {
@@ -15,13 +18,23 @@ interface CloudflareEnvelope<T> {
   errors?: Array<{ code?: number; message?: string }>;
 }
 
+type ValidationMethod = 'http' | 'txt' | 'email';
+
+export type SyncableDomain = CustomDomain & {
+  http_validation_attempted_for?: string | null;
+};
+
 interface CloudflareCustomHostname {
   id: string;
   hostname: string;
   status?: string;
   ssl?: {
     status?: string;
-    validation_records?: Array<{ txt_name?: string; txt_value?: string }>;
+    method?: ValidationMethod;
+    type?: 'dv';
+    settings?: Record<string, unknown>;
+    certificate_authority?: string;
+    validation_records?: Array<{ txt_name?: string; txt_value?: string; txt_record?: string }>;
   };
   ownership_verification?: {
     type?: string;
@@ -103,32 +116,97 @@ export function requestCustomHostname(env: Env, hostHeader: string | null): stri
   return normalizeCustomHostname(hostname, env.BASE_URL);
 }
 
+export function hostnameAncestors(hostname: string): string[] {
+  const labels = hostname.split('.');
+  return labels.slice(1).map((_, index) => labels.slice(index + 1).join('.'));
+}
+
+async function pointsToFallback(env: Env, hostname: string, signal: AbortSignal): Promise<boolean | null> {
+  const fallback = normalizeHostname(env.CUSTOM_DOMAIN_FALLBACK_HOST!);
+  const aliases = new Map<string, string>();
+  const visited = new Set([hostname]);
+  let name = hostname;
+  try {
+    for (let hop = 0; hop < MAX_CNAME_HOPS; hop++) {
+      if (!aliases.has(name)) {
+        const query = new URL('https://cloudflare-dns.com/dns-query');
+        query.search = new URLSearchParams({ name, type: 'CNAME' }).toString();
+        const response = await fetch(query, {
+          headers: { Accept: 'application/dns-json' },
+          redirect: 'error',
+          signal,
+        });
+        if (!response.ok) return null;
+        const answer = await response.json() as {
+          Status?: number;
+          TC?: boolean;
+          Answer?: Array<{ name: string; type: number; data: string }>;
+        };
+        if (answer.TC) return null;
+        if (answer.Status === 3) return false;
+        if (answer.Status !== 0) return null;
+        for (const record of answer.Answer || []) {
+          if (record.type !== 5) continue;
+          const source = normalizeHostname(record.name);
+          const target = normalizeHostname(record.data);
+          if (source && target) aliases.set(source, target);
+        }
+      }
+      const target = aliases.get(name);
+      if (!target) return false;
+      if (visited.has(target)) return null;
+      if (target === fallback) return true;
+      visited.add(target);
+      name = target;
+    }
+  } catch {
+    // Resolver errors leave the existing TXT onboarding flow available.
+  }
+  return null;
+}
+
+async function canUseHttpValidation(env: Env, hostname: string, signal: AbortSignal): Promise<boolean> {
+  const domain = await env.DB.prepare(`
+    SELECT child.parent_hostname, parent.status AS parent_status
+    FROM custom_domains AS child
+    LEFT JOIN custom_domains AS parent
+      ON parent.hostname = child.parent_hostname AND parent.org_id = child.org_id
+    WHERE child.hostname = ?
+  `).bind(hostname).first<{ parent_hostname: string | null; parent_status: CustomDomainStatus | null }>();
+  if (domain?.parent_hostname) return domain.parent_status === 'active';
+
+  // A standalone claim must not gain HTTP DCV through an unenrolled wildcard.
+  // Query a random sibling under the same DNS parent within the same deadline.
+  const parent = hostname.slice(hostname.indexOf('.') + 1);
+  const sibling = `vanish-dcv-${crypto.randomUUID()}.${parent}`;
+  return (await pointsToFallback(env, sibling, signal)) === false;
+}
+
 export async function createProviderHostname(
   env: Env,
   hostname: string,
   managedDns = false,
 ): Promise<{ providerId: string; status: CustomDomainStatus; dnsRecords: DnsRecord[]; error: string | null }> {
   ensureProviderConfigured(env);
+  const signal = AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS);
+  const cnameReady = !managedDns && await pointsToFallback(env, hostname, signal) === true;
+  const method = managedDns || (cnameReady && await canUseHttpValidation(env, hostname, signal)) ? 'http' : 'txt';
   const result = await cloudflareRequest<CloudflareCustomHostname>(env, '', {
     method: 'POST',
     body: JSON.stringify({
       hostname,
-      ssl: { method: managedDns ? 'http' : 'txt', type: 'dv' },
+      ssl: { method, type: 'dv' },
     }),
   });
   if (!result || typeof result.id !== 'string' || !result.id) {
-    const recovered = await findProviderHostnameByExactName(env, hostname, managedDns);
-    if (recovered) return recovered;
+    const recovered = await findProviderHostnameByExactName(env, hostname);
+    if (recovered) return providerState(env, recovered, managedDns, cnameReady, method);
     throw new DomainProviderError('Cloudflare accepted the hostname but did not return an identifier');
   }
-  return providerState(env, result, managedDns);
+  return providerState(env, result, managedDns, cnameReady, method);
 }
 
-export async function findProviderHostnameByExactName(
-  env: Env,
-  hostname: string,
-  managedDns = false,
-): Promise<{ providerId: string; status: CustomDomainStatus; dnsRecords: DnsRecord[]; error: string | null } | null> {
+async function findProviderHostnameByExactName(env: Env, hostname: string): Promise<CloudflareCustomHostname | null> {
   ensureProviderConfigured(env);
   const normalizedHostname = hostname.toLowerCase();
   const results = await cloudflareRequest<CloudflareCustomHostname[]>(
@@ -136,8 +214,7 @@ export async function findProviderHostnameByExactName(
     `?hostname.exact=${encodeURIComponent(normalizedHostname)}&per_page=2`,
     { method: 'GET' },
   );
-  const existing = results.find(result => result.hostname.toLowerCase() === normalizedHostname);
-  return existing ? providerState(env, existing, managedDns) : null;
+  return results.find(result => result.hostname.toLowerCase() === normalizedHostname) ?? null;
 }
 
 export async function adoptOrCreateProviderHostname(
@@ -145,20 +222,11 @@ export async function adoptOrCreateProviderHostname(
   hostname: string,
   managedDns = false,
 ): Promise<{ providerId: string; status: CustomDomainStatus; dnsRecords: DnsRecord[]; error: string | null }> {
-  const existing = await findProviderHostnameByExactName(env, hostname, managedDns);
-  return existing || createProviderHostname(env, hostname, managedDns);
-}
-
-export async function getProviderHostname(
-  env: Env,
-  providerId: string,
-  managedDns = false,
-): Promise<{ providerId: string; status: CustomDomainStatus; dnsRecords: DnsRecord[]; error: string | null }> {
-  ensureProviderConfigured(env);
-  const result = await cloudflareRequest<CloudflareCustomHostname>(env, `/${encodeURIComponent(providerId)}`, {
-    method: 'GET',
-  });
-  return providerState(env, result, managedDns);
+  const existing = await findProviderHostnameByExactName(env, hostname);
+  if (!existing) return createProviderHostname(env, hostname, managedDns);
+  const cnameReady = !managedDns &&
+    await pointsToFallback(env, existing.hostname, AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS)) === true;
+  return providerState(env, existing, managedDns, cnameReady);
 }
 
 export async function deleteProviderHostname(env: Env, providerId: string): Promise<void> {
@@ -203,18 +271,63 @@ export function domainToJson(domain: CustomDomain): {
   };
 }
 
-export async function syncDomain(env: Env, domain: CustomDomain): Promise<CustomDomain> {
+export async function syncDomain(env: Env, domain: SyncableDomain, switchValidation = false): Promise<CustomDomain> {
   if (!domain.provider_hostname_id || domain.status === 'suspended' || domain.status === 'deleting') {
     return domain;
   }
+  let attemptedFor = domain.http_validation_attempted_for ?? null;
   try {
-    const provider = await getProviderHostname(env, domain.provider_hostname_id, domain.managed_dns === 1);
+    ensureProviderConfigured(env);
+    const providerId = domain.provider_hostname_id;
+    const path = `/${encodeURIComponent(providerId)}`;
+    let switched = false;
+    let result = await cloudflareRequest<CloudflareCustomHostname>(env, path, { method: 'GET' });
+    const managedDns = domain.managed_dns === 1;
+    const signal = AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS);
+    const cnameReady = !managedDns && await pointsToFallback(env, domain.hostname, signal) === true;
+    const ssl = result.ssl;
+    if (switchValidation && cnameReady && result.status === 'active' &&
+        ssl?.status !== 'active' && ssl?.method === 'txt' && attemptedFor !== providerId &&
+        await canUseHttpValidation(env, domain.hostname, signal)) {
+      // Claim this provider hostname before PATCH so verify and cron cannot both
+      // restart DCV. Keep the claim even if the provider response is ambiguous.
+      const claimed = await env.DB.prepare(`
+        UPDATE custom_domains SET http_validation_attempted_for = ?
+        WHERE hostname = ? AND provider_hostname_id = ? AND status = ?
+          AND http_validation_attempted_for IS ?
+          AND NOT EXISTS (
+            SELECT 1 FROM custom_domains AS ancestor
+            WHERE ancestor.hostname IN (SELECT value FROM json_each(?))
+              AND ancestor.org_id IS NOT custom_domains.org_id
+              AND (ancestor.verified_at IS NOT NULL OR ancestor.status = 'active')
+          )
+      `).bind(providerId, domain.hostname, providerId, domain.status, attemptedFor,
+        JSON.stringify(hostnameAncestors(domain.hostname))).run();
+      if (claimed.meta.changes === 1) {
+        attemptedFor = providerId;
+        result = await cloudflareRequest<CloudflareCustomHostname>(env, path, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            ssl: {
+              method: 'http',
+              type: ssl.type ?? 'dv',
+              settings: ssl.settings ?? undefined,
+              certificate_authority: ssl.certificate_authority,
+            },
+          }),
+        });
+        switched = true;
+      }
+    }
+
+    const provider = providerState(env, result, managedDns, cnameReady,
+      switched ? 'http' : undefined);
     const updated = await env.DB.prepare(`
       UPDATE custom_domains
       SET status = ?, dns_records = ?, last_error = ?,
           verified_at = CASE WHEN ? = 'active' THEN COALESCE(verified_at, datetime('now')) ELSE verified_at END,
           updated_at = datetime('now')
-      WHERE hostname = ? AND provider_hostname_id = ? AND status = ?
+      WHERE hostname = ? AND provider_hostname_id = ? AND status = ? AND http_validation_attempted_for IS ?
     `).bind(
       provider.status,
       JSON.stringify(provider.dnsRecords),
@@ -223,6 +336,7 @@ export async function syncDomain(env: Env, domain: CustomDomain): Promise<Custom
       domain.hostname,
       domain.provider_hostname_id,
       domain.status,
+      attemptedFor,
     ).run();
     if (updated.meta?.changes === 0) {
       return await findDomainByHostname(env, domain.hostname) || domain;
@@ -241,11 +355,11 @@ export async function syncDomain(env: Env, domain: CustomDomain): Promise<Custom
     const updated = await env.DB.prepare(providerMissing ? `
       UPDATE custom_domains
       SET provider_hostname_id = NULL, status = 'error', last_error = ?, updated_at = datetime('now')
-      WHERE hostname = ? AND provider_hostname_id = ? AND status = ?
+      WHERE hostname = ? AND provider_hostname_id = ? AND status = ? AND http_validation_attempted_for IS ?
     ` : `
       UPDATE custom_domains SET status = 'error', last_error = ?, updated_at = datetime('now')
-      WHERE hostname = ? AND provider_hostname_id = ? AND status = ?
-    `).bind(message, domain.hostname, domain.provider_hostname_id, domain.status).run();
+      WHERE hostname = ? AND provider_hostname_id = ? AND status = ? AND http_validation_attempted_for IS ?
+    `).bind(message, domain.hostname, domain.provider_hostname_id, domain.status, attemptedFor).run();
     if (updated.meta?.changes === 0) {
       return await findDomainByHostname(env, domain.hostname) || domain;
     }
@@ -385,14 +499,8 @@ export async function maintainCustomDomains(env: Env): Promise<void> {
             continue;
           }
           try {
-            const orphan = await findProviderHostnameByExactName(
-              env,
-              domain.hostname,
-              domain.managed_dns === 1,
-            );
-            if (orphan) {
-              await deleteProviderHostname(env, orphan.providerId);
-            }
+            const orphan = await findProviderHostnameByExactName(env, domain.hostname);
+            if (orphan) await deleteProviderHostname(env, orphan.id);
           } catch (error) {
             await env.DB.prepare(`
               UPDATE custom_domains
@@ -412,6 +520,18 @@ export async function maintainCustomDomains(env: Env): Promise<void> {
         `).bind(domain.hostname).run();
       }
     }
+
+    if (customDomainsConfigured(env)) {
+      const pending = await env.DB.prepare(`
+        SELECT * FROM custom_domains
+        WHERE status IN ('pending_dns', 'pending_tls', 'error') AND provider_hostname_id IS NOT NULL
+        ORDER BY updated_at, hostname
+        LIMIT 50
+      `).all<SyncableDomain>();
+      for (const domain of pending.results) {
+        await syncDomain(env, domain, true);
+      }
+    }
   } catch (error) {
     if (!isMissingCustomDomainsTable(error)) throw error;
   }
@@ -428,30 +548,10 @@ async function findDomainByHostname(env: Env, hostname: string): Promise<CustomD
 function providerState(
   env: Env,
   hostname: CloudflareCustomHostname,
-  managedDns = false,
+  managedDns: boolean,
+  cnameReady: boolean,
+  requestedMethod?: ValidationMethod,
 ): { providerId: string; status: CustomDomainStatus; dnsRecords: DnsRecord[]; error: string | null } {
-  const dnsRecords: DnsRecord[] = managedDns ? [] : [{
-      type: 'CNAME',
-      name: hostname.hostname,
-      value: env.CUSTOM_DOMAIN_FALLBACK_HOST!,
-    }];
-
-  if (!managedDns) {
-    const ownership = hostname.ownership_verification;
-    if (ownership?.name && ownership.value) {
-      dnsRecords.push({
-        type: 'TXT',
-        name: ownership.name,
-        value: ownership.value,
-      });
-    }
-    for (const record of hostname.ssl?.validation_records || []) {
-      if (record.txt_name && record.txt_value && !dnsRecords.some(item => item.name === record.txt_name && item.value === record.txt_value)) {
-        dnsRecords.push({ type: 'TXT', name: record.txt_name, value: record.txt_value });
-      }
-    }
-  }
-
   const errors = hostname.verification_errors || [];
   let status: CustomDomainStatus;
   if (errors.length > 0 || hostname.status === 'failed' || hostname.ssl?.status === 'validation_timed_out') {
@@ -462,6 +562,25 @@ function providerState(
     status = 'pending_tls';
   } else {
     status = 'pending_dns';
+  }
+
+  const dnsRecords: DnsRecord[] = [];
+  if (!managedDns) {
+    if (!cnameReady) {
+      dnsRecords.push({ type: 'CNAME', name: hostname.hostname, value: env.CUSTOM_DOMAIN_FALLBACK_HOST! });
+      const ownership = hostname.ownership_verification;
+      if (hostname.status !== 'active' && ownership?.name && ownership.value) {
+        dnsRecords.push({ type: 'TXT', name: ownership.name, value: ownership.value });
+      }
+    }
+    if ((hostname.ssl?.method ?? requestedMethod) !== 'http' && hostname.ssl?.status !== 'active') {
+      for (const record of hostname.ssl?.validation_records || []) {
+        const value = record.txt_value ?? record.txt_record;
+        if (record.txt_name && value && !dnsRecords.some(item => item.name === record.txt_name && item.value === value)) {
+          dnsRecords.push({ type: 'TXT', name: record.txt_name, value });
+        }
+      }
+    }
   }
 
   return {

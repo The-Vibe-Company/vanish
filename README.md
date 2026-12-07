@@ -375,8 +375,11 @@ vanish domains add studio.example.com --channel homepage
 vanish domains verify studio.example.com
 ```
 
-The custom domain can act as a namespace too. Add a direct child for another
-site and point the printed CNAME/TXT records at Vanish:
+To publish per-demo hostnames, first verify the parent custom domain. Then add
+one DNS-only wildcard CNAME from `*.studio.example.com` to
+`fallback.vanish.sh`. Keep the parent domain's own CNAME in place. Once the
+wildcard resolves, publish a direct child from the organization that owns the
+parent:
 
 ```bash
 vanish site ./portfolio \
@@ -385,6 +388,12 @@ vanish site ./portfolio \
   --domain portfolio.studio.example.com \
   --verify
 ```
+
+Vanish provisions an HTTPS certificate for each child automatically. Once the
+CLI says `no DNS change needed, activating`, use `vanish domains verify
+portfolio.studio.example.com` to check for `active`. If the wildcard CNAME has
+yet to propagate, the CLI can show DNS records. Run verification again after
+the wildcard resolves.
 
 Every hostname follows its channel across updates. Domain lifecycle commands:
 
