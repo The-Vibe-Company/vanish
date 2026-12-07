@@ -9,13 +9,15 @@ export const membersCss = `
 .dx-members .dx-row { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 9rem) auto; }
 .dx-invites .dx-row { grid-template-columns: minmax(0, 1.4fr) 6rem minmax(0, 1fr) auto; }
 .dx-skeys .dx-row { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr) auto; }
-.dx-who { font-weight: 500; color: var(--foreground); }
-.dx-you { color: var(--muted-foreground); font-weight: 400; font-size: .78rem; }
-.dx-org-panel { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 1.1rem 1.2rem; box-shadow: var(--shadow-sm); }
+.dx-skeys code { color: var(--ink); font-size: .8rem; }
+.dx-who { font-weight: 500; color: var(--ink); }
+.dx-you { color: var(--ink-2); font-weight: 400; font-size: .78rem; }
+.dx-org-panel { background: var(--card); border: 1px solid var(--rule); border-radius: var(--radius); padding: 1.25rem 1.35rem; }
 @media (max-width: 760px) {
   .dx-members .dx-row, .dx-invites .dx-row, .dx-skeys .dx-row { grid-template-columns: minmax(0, 1fr) auto; }
   .dx-row-head { display: none !important; }
   .dx-hide-sm { display: none; }
+  .dx-org-panel { padding: 1rem; }
 }
 `;
 

@@ -173,6 +173,9 @@ sites
   .argument('<site>', 'site ID, slug, or channel')
   .argument('<mode>', 'none, mobile, tablet, or desktop')
   .option('--json', 'Output as JSON')
+  .addHelpText('after', '\nWithout a stored presentation, any link can still ask for a frame for one visit:\n'
+    + '  <url>?frame=mobile | ?frame=tablet | ?frame=desktop   device frame (never on a phone)\n'
+    + '  <url>?frame=0                                         the plain page, always')
   .action(sitePresentCommand);
 
 const files = program
