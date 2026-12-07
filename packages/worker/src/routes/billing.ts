@@ -5,10 +5,12 @@ import { TIER_LIMITS } from '../types.js';
 import {
   StripeApiError,
   StripeClient,
+  isRetryableStripeError,
   isStripeNotFoundError,
   verifyWebhookSignature,
   type StripePaidInvoice,
   type StripeRefund,
+  type StripeSubscription,
 } from '../lib/stripe.js';
 import { sendEmail } from '../lib/email.js';
 import { logProductEvent } from '../lib/events.js';
@@ -30,6 +32,10 @@ const BLOCKING_CHECKOUT_SUBSCRIPTION_STATUSES = ['active', 'trialing', 'past_due
 const INACTIVE_SUBSCRIPTION_STATUSES = ['past_due', 'unpaid', 'canceled', 'incomplete_expired'];
 const TERMINAL_SUBSCRIPTION_STATUSES = ['canceled', 'incomplete_expired'];
 const DUPLICATE_CLEANUP_SCOPE = 'duplicate-subscription';
+const DUPLICATE_METADATA_KEY = 'vanish_duplicate_of';
+const STRIPE_CALL_TIMEOUT_MS = 5_000;
+const RESEND_CALL_TIMEOUT_MS = 5_000;
+const WEBHOOK_DEADLINE_MS = 20_000;
 const RESEND_MAX_RECIPIENTS = 50;
 const ZERO_DECIMAL_CURRENCIES = new Set([
   'bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga',
@@ -40,7 +46,34 @@ type PendingDuplicateCleanup = {
   org_id: string;
   kept_subscription_id: string;
   duplicate_subscription_id: string;
+  paid_tier: PaidTier;
+  state: 'pending' | 'needs_manual';
+  error_code?: string;
 };
+
+type BillingRunContext = {
+  deadlineMs: number;
+  backgroundTasks: Array<() => Promise<void>>;
+};
+
+class StripeSanityCheckError extends Error {
+  readonly org: BillingOrgRecord;
+  readonly subscriptionId: string;
+  readonly customerId: string | null;
+
+  constructor(
+    org: BillingOrgRecord,
+    subscriptionId: string,
+    customerId: string | null,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'StripeSanityCheckError';
+    this.org = org;
+    this.subscriptionId = subscriptionId;
+    this.customerId = customerId;
+  }
+}
 
 type BillingOrgRecord = Pick<
   Org,
@@ -102,9 +135,18 @@ billing.on(['GET', 'POST'], '/billing/checkout', async (c) => {
     return c.json({ error: 'Stripe not configured' }, 503);
   }
 
-  const stripe = new StripeClient(c.env.STRIPE_SECRET_KEY);
+  const runCtx = createBillingRunContext();
+  const stripe = createStripeClient(c.env.STRIPE_SECRET_KEY, runCtx.deadlineMs);
   if (targetOrg.stripe_subscription_id) {
-    const stillBlocksCheckout = await reconcileStoredSubscriptionForCheckout(c.env, stripe, targetOrg);
+    let stillBlocksCheckout: boolean;
+    try {
+      stillBlocksCheckout = await reconcileStoredSubscriptionForCheckout(c.env, stripe, targetOrg);
+    } catch (err) {
+      if (err instanceof StripeSanityCheckError) {
+        return handleStripeSanityCheckFailure(c, err, runCtx);
+      }
+      throw err;
+    }
     if (stillBlocksCheckout) {
       return c.json(
         {
@@ -330,72 +372,88 @@ billing.post('/webhooks/stripe', async (c) => {
     return c.json({ received: true });
   }
 
-  switch (event.type) {
-    case 'checkout.session.completed': {
-      const session = eventObject;
-      const paidTier = readMetadataTier(session.metadata) || 'pro';
-      const customerId = typeof session.customer === 'string' ? session.customer : '';
-      const subscriptionId = typeof session.subscription === 'string' ? session.subscription : '';
+  const runCtx = createBillingRunContext();
 
-      if (!customerId || !subscriptionId) {
-        console.error('Webhook: checkout.session.completed missing customer or subscription');
-        break;
-      }
+  try {
+    switch (event.type) {
+      case 'checkout.session.completed': {
+        const session = eventObject;
+        const paidTier = readMetadataTier(session.metadata) || 'pro';
+        const customerId = typeof session.customer === 'string' ? session.customer : '';
+        const subscriptionId = typeof session.subscription === 'string' ? session.subscription : '';
 
-      const pendingDuplicate = await findPendingDuplicateCleanup(c.env, subscriptionId);
-      if (pendingDuplicate) {
+        if (!customerId || !subscriptionId) {
+          console.error('Webhook: checkout.session.completed missing customer or subscription');
+          break;
+        }
+
+        const pendingDuplicate = await findPendingDuplicateCleanup(c.env, subscriptionId);
+        if (pendingDuplicate) {
+          if (pendingDuplicate.state === 'needs_manual') {
+            console.warn(
+              `Webhook: duplicate subscription ${redactIdentifier(subscriptionId)} marked needs_manual; skipping retry`,
+            );
+            break;
+          }
+          if (!c.env.STRIPE_SECRET_KEY) {
+            return c.json({ error: 'Stripe not configured' }, 503);
+          }
+          await resumePendingDuplicateCleanup(c.env, pendingDuplicate, runCtx);
+          break;
+        }
+
+        if (await isSubscriptionRecordedCancelled(c.env, subscriptionId)) {
+          console.log(`Webhook: ignoring checkout.session.completed for already-cancelled subscription ${redactIdentifier(subscriptionId)}`);
+          break;
+        }
+
+        const targetOrg = await resolveOrgFromMetadata(c.env, session.metadata);
+        if (!targetOrg) {
+          console.error('Webhook: checkout.session.completed could not be linked to an org');
+          break;
+        }
+
+        if (isOrgUnlimited(c.env, targetOrg)) {
+          console.log(`Webhook: ignoring checkout.session.completed for unlimited org ${redactIdentifier(targetOrg.id)}`);
+          break;
+        }
+
         if (!c.env.STRIPE_SECRET_KEY) {
           return c.json({ error: 'Stripe not configured' }, 503);
         }
-        await resumePendingDuplicateCleanup(c.env, pendingDuplicate);
+
+        await activateOrgSubscription(c.env, targetOrg, customerId, subscriptionId, paidTier, runCtx);
         break;
       }
 
-      if (await isSubscriptionRecordedCancelled(c.env, subscriptionId)) {
-        console.log(`Webhook: ignoring checkout.session.completed for already-cancelled subscription ${redactIdentifier(subscriptionId)}`);
+      case 'customer.subscription.created':
+      case 'customer.subscription.updated': {
+        const subscription = eventObject as StripeSubscriptionPayload;
+        const outcome = await reconcileSubscription(c.env, subscription, runCtx);
+        if (!outcome.ok) {
+          return c.json({ error: outcome.error }, outcome.status);
+        }
         break;
       }
 
-      const targetOrg = await resolveOrgFromMetadata(c.env, session.metadata);
-      if (!targetOrg) {
-        console.error('Webhook: checkout.session.completed could not be linked to an org');
+      case 'customer.subscription.deleted': {
+        const subscription = eventObject as StripeSubscriptionPayload;
+        await downgradeSubscription(c.env, subscription, 'canceled', true);
         break;
       }
 
-      if (isOrgUnlimited(c.env, targetOrg)) {
-        console.log(`Webhook: ignoring checkout.session.completed for unlimited org ${redactIdentifier(targetOrg.id)}`);
+      default:
+        // Ignore unhandled events
         break;
-      }
-
-      if (!c.env.STRIPE_SECRET_KEY) {
-        return c.json({ error: 'Stripe not configured' }, 503);
-      }
-
-      await activateOrgSubscription(c.env, targetOrg, customerId, subscriptionId, paidTier);
-      break;
     }
-
-    case 'customer.subscription.created':
-    case 'customer.subscription.updated': {
-      const subscription = eventObject as StripeSubscriptionPayload;
-      const outcome = await reconcileSubscription(c.env, subscription);
-      if (!outcome.ok) {
-        return c.json({ error: outcome.error }, outcome.status);
-      }
-      break;
+  } catch (err) {
+    if (err instanceof StripeSanityCheckError) {
+      return handleStripeSanityCheckFailure(c, err, runCtx);
     }
-
-    case 'customer.subscription.deleted': {
-      const subscription = eventObject as StripeSubscriptionPayload;
-      await downgradeSubscription(c.env, subscription, 'canceled', true);
-      break;
-    }
-
-    default:
-      // Ignore unhandled events
-      break;
+    throw err;
   }
 
+  flushBackgroundTasks(c, runCtx);
   return c.json({ received: true });
 });
 
@@ -501,6 +559,7 @@ async function ensureOrgStripeCustomer(
 async function reconcileSubscription(
   env: Env,
   subscription: StripeSubscriptionPayload,
+  runCtx: BillingRunContext,
 ): Promise<{ ok: true } | { ok: false; status: 503; error: string }> {
   const subscriptionId = typeof subscription.id === 'string' ? subscription.id : '';
   const customerId = typeof subscription.customer === 'string' ? subscription.customer : '';
@@ -519,10 +578,16 @@ async function reconcileSubscription(
 
     const pendingDuplicate = await findPendingDuplicateCleanup(env, subscriptionId);
     if (pendingDuplicate) {
+      if (pendingDuplicate.state === 'needs_manual') {
+        console.warn(
+          `Webhook: duplicate subscription ${redactIdentifier(subscriptionId)} marked needs_manual; skipping retry`,
+        );
+        return { ok: true };
+      }
       if (!env.STRIPE_SECRET_KEY) {
         return { ok: false, status: 503, error: 'Stripe not configured' };
       }
-      await resumePendingDuplicateCleanup(env, pendingDuplicate);
+      await resumePendingDuplicateCleanup(env, pendingDuplicate, runCtx);
       return { ok: true };
     }
 
@@ -547,7 +612,7 @@ async function reconcileSubscription(
     }
 
     const paidTier = readMetadataTier(subscription.metadata) || 'pro';
-    await activateOrgSubscription(env, org, customerId, subscriptionId, paidTier);
+    await activateOrgSubscription(env, org, customerId, subscriptionId, paidTier, runCtx);
     return { ok: true };
   }
 
@@ -609,6 +674,99 @@ function isOrgUnlimited(env: Env, org: Pick<BillingOrgRecord, 'slug' | 'plan'>):
   return effectiveOrgPlan(env, org) === 'unlimited';
 }
 
+function createBillingRunContext(): BillingRunContext {
+  return {
+    deadlineMs: Date.now() + WEBHOOK_DEADLINE_MS,
+    backgroundTasks: [],
+  };
+}
+
+function createStripeClient(secretKey: string, deadlineMs: number): StripeClient {
+  return new StripeClient(secretKey, {
+    timeoutMs: STRIPE_CALL_TIMEOUT_MS,
+    deadlineMs,
+  });
+}
+
+function remainingCallTimeoutMs(deadlineMs: number, maxMs: number): number | null {
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) {
+    return null;
+  }
+  return Math.min(maxMs, remaining);
+}
+
+function flushBackgroundTasks(c: BillingContext, runCtx: BillingRunContext): void {
+  if (runCtx.backgroundTasks.length === 0) {
+    return;
+  }
+  const tasks = runCtx.backgroundTasks.splice(0, runCtx.backgroundTasks.length);
+  const runner = Promise.allSettled(
+    tasks.map(async (task) => {
+      try {
+        await task();
+      } catch (err) {
+        console.error(
+          'Background billing task failed:',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }),
+  );
+  try {
+    c.executionCtx.waitUntil(runner);
+  } catch {
+    // No ExecutionContext (e.g. direct app.request()); runner still executes.
+  }
+}
+
+function handleStripeSanityCheckFailure(
+  c: BillingContext,
+  err: StripeSanityCheckError,
+  runCtx: BillingRunContext,
+): Response {
+  console.error(
+    `Stripe 404 sanity check failed for org ${redactIdentifier(err.org.id)} / sub ${redactIdentifier(err.subscriptionId)}: ${err.message}`,
+  );
+  runCtx.backgroundTasks.push(() => sendOpsSanityAlertEmail(c.env, err, runCtx.deadlineMs));
+  flushBackgroundTasks(c, runCtx);
+  return c.json({ error: 'Stripe subscription lookup could not be verified' }, 500);
+}
+
+/**
+ * Before treating a Stripe 404 on a subscription lookup as final (which marks it
+ * cancelled or clears/downgrades state), verify the same STRIPE_SECRET_KEY can
+ * read the org's Stripe customer. A wrong-mode or rotated key will fail this
+ * check so we return 500 + alert ops without mutating org state.
+ */
+async function verifySubscriptionNotFoundSanity(
+  stripe: StripeClient,
+  org: BillingOrgRecord,
+  subscriptionId: string,
+  fallbackCustomerId: string | null,
+): Promise<void> {
+  const customerId = org.stripe_customer_id || fallbackCustomerId;
+  if (!customerId) {
+    throw new StripeSanityCheckError(
+      org,
+      subscriptionId,
+      null,
+      'Missing Stripe customer id for 404 sanity check',
+    );
+  }
+
+  try {
+    await stripe.getCustomer(customerId);
+  } catch (err) {
+    throw new StripeSanityCheckError(
+      org,
+      subscriptionId,
+      customerId,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
 /**
  * Verify live subscription state with Stripe, guard against cancelled/stale
  * events and duplicate active subscriptions, and activate the org's paid plan.
@@ -619,10 +777,17 @@ async function activateOrgSubscription(
   customerId: string,
   subscriptionId: string,
   paidTier: PaidTier,
+  runCtx: BillingRunContext,
 ): Promise<void> {
   const pendingDuplicate = await findPendingDuplicateCleanup(env, subscriptionId);
   if (pendingDuplicate) {
-    await resumePendingDuplicateCleanup(env, pendingDuplicate);
+    if (pendingDuplicate.state === 'needs_manual') {
+      console.warn(
+        `Webhook: duplicate subscription ${redactIdentifier(subscriptionId)} marked needs_manual; skipping retry`,
+      );
+      return;
+    }
+    await resumePendingDuplicateCleanup(env, pendingDuplicate, runCtx);
     return;
   }
 
@@ -631,12 +796,13 @@ async function activateOrgSubscription(
     return;
   }
 
-  const stripe = new StripeClient(env.STRIPE_SECRET_KEY!);
-  let liveSub: { id: string; status: string; customer: string };
+  const stripe = createStripeClient(env.STRIPE_SECRET_KEY!, runCtx.deadlineMs);
+  let liveSub: StripeSubscription;
   try {
     liveSub = await stripe.getSubscription(subscriptionId);
   } catch (err) {
     if (isStripeNotFoundError(err)) {
+      await verifySubscriptionNotFoundSanity(stripe, org, subscriptionId, customerId);
       await recordCancelledSubscription(env, subscriptionId, org.id);
       await downgradeSubscription(
         env,
@@ -656,27 +822,27 @@ async function activateOrgSubscription(
   const resolvedCustomerId = liveSub.customer || customerId;
 
   if (!ACTIVE_SUBSCRIPTION_STATUSES.includes(liveStatus)) {
+    // Only finish duplicate cleanup on an already-cancelled subscription when
+    // there is durable proof that Vanish itself cancelled it as a duplicate
+    // (either the D1 pending row handled above, or Stripe metadata
+    // vanish_duplicate_of stamped before cancellation).
     if (liveStatus === 'canceled') {
-      // Retry-path safety: if a prior attempt cancelled this duplicate in Stripe
-      // before D1 recorded the cleanup, detect that the org still holds a different
-      // active/trialing/past_due subscription and finish duplicate cleanup.
-      const currentOrg = await findOrgById(env, org.id);
-      if (
-        currentOrg &&
-        !isOrgUnlimited(env, currentOrg) &&
-        currentOrg.stripe_subscription_id &&
-        currentOrg.stripe_subscription_id !== subscriptionId &&
-        await isStoredSubscriptionHoldingSlot(env, stripe, currentOrg)
-      ) {
-        await handleDuplicateSubscription(
-          env,
-          stripe,
-          currentOrg,
-          currentOrg.stripe_subscription_id,
-          subscriptionId,
-          { alreadyCancelledInStripe: true },
-        );
-        return;
+      const stampedKeptId = liveSub.metadata[DUPLICATE_METADATA_KEY]?.trim() || '';
+      if (stampedKeptId && stampedKeptId !== subscriptionId) {
+        const currentOrg = await findOrgById(env, org.id);
+        if (currentOrg && !isOrgUnlimited(env, currentOrg)) {
+          await handleDuplicateSubscription(
+            env,
+            stripe,
+            currentOrg,
+            stampedKeptId,
+            subscriptionId,
+            paidTier,
+            runCtx,
+            { alreadyCancelledInStripe: true },
+          );
+          return;
+        }
       }
     }
 
@@ -710,7 +876,12 @@ async function activateOrgSubscription(
   // Never overwrite an active, trialing, or past_due stored subscription with a
   // different subscription id: keep the first and cancel + refund the duplicate.
   if (currentOrg.stripe_subscription_id && currentOrg.stripe_subscription_id !== subscriptionId) {
-    const storedHoldingSlot = await isStoredSubscriptionHoldingSlot(env, stripe, currentOrg);
+    const storedHoldingSlot = await isStoredSubscriptionHoldingSlot(
+      env,
+      stripe,
+      currentOrg,
+      resolvedCustomerId,
+    );
     if (storedHoldingSlot) {
       await handleDuplicateSubscription(
         env,
@@ -718,6 +889,8 @@ async function activateOrgSubscription(
         currentOrg,
         currentOrg.stripe_subscription_id,
         subscriptionId,
+        paidTier,
+        runCtx,
         { alreadyCancelledInStripe: false },
       );
       return;
@@ -756,6 +929,8 @@ async function activateOrgSubscription(
           winner,
           winner.stripe_subscription_id,
           subscriptionId,
+          paidTier,
+          runCtx,
           { alreadyCancelledInStripe: false },
         );
       }
@@ -789,8 +964,9 @@ async function activateOrgSubscription(
 
 /**
  * Verify a stored stripe_subscription_id before blocking checkout with 409.
- * If Stripe reports 404 or a terminal status (or it is already recorded cancelled),
- * clear the stale subscription reference and allow checkout to proceed.
+ * If Stripe reports 404 (after verifying the same key can read the org's customer)
+ * or a terminal status (or it is already recorded cancelled), clear the stale
+ * subscription reference and allow checkout to proceed.
  */
 async function reconcileStoredSubscriptionForCheckout(
   env: Env,
@@ -807,11 +983,12 @@ async function reconcileStoredSubscriptionForCheckout(
     return false;
   }
 
-  let storedSub: { id: string; status: string; customer: string };
+  let storedSub: StripeSubscription;
   try {
     storedSub = await stripe.getSubscription(storedId);
   } catch (err) {
     if (isStripeNotFoundError(err)) {
+      await verifySubscriptionNotFoundSanity(stripe, org, storedId, null);
       await recordCancelledSubscription(env, storedId, org.id);
       await clearStaleOrgSubscriptionId(env, org.id, storedId);
       return false;
@@ -844,6 +1021,7 @@ async function isStoredSubscriptionHoldingSlot(
   env: Env,
   stripe: StripeClient,
   org: BillingOrgRecord,
+  fallbackCustomerId: string | null = null,
 ): Promise<boolean> {
   const storedId = org.stripe_subscription_id;
   if (!storedId) {
@@ -853,11 +1031,12 @@ async function isStoredSubscriptionHoldingSlot(
     return false;
   }
 
-  let storedSub: { id: string; status: string; customer: string };
+  let storedSub: StripeSubscription;
   try {
     storedSub = await stripe.getSubscription(storedId);
   } catch (err) {
     if (isStripeNotFoundError(err)) {
+      await verifySubscriptionNotFoundSanity(stripe, org, storedId, fallbackCustomerId);
       await recordCancelledSubscription(env, storedId, org.id);
       return false;
     }
@@ -896,7 +1075,14 @@ async function findPendingDuplicateCleanup(
       typeof parsed.kept_subscription_id === 'string' &&
       typeof parsed.duplicate_subscription_id === 'string'
     ) {
-      return parsed as PendingDuplicateCleanup;
+      return {
+        org_id: parsed.org_id,
+        kept_subscription_id: parsed.kept_subscription_id,
+        duplicate_subscription_id: parsed.duplicate_subscription_id,
+        paid_tier: parsed.paid_tier === 'pro' ? 'pro' : 'pro',
+        state: parsed.state === 'needs_manual' ? 'needs_manual' : 'pending',
+        ...(typeof parsed.error_code === 'string' ? { error_code: parsed.error_code } : {}),
+      };
     }
   } catch {
     // Ignore malformed state
@@ -915,28 +1101,94 @@ async function clearPendingDuplicateCleanup(
   `).bind(DUPLICATE_CLEANUP_SCOPE, orgId, duplicateSubscriptionId).run();
 }
 
+async function markDuplicateCleanupNeedsManual(
+  env: Env,
+  orgId: string,
+  keptSubscriptionId: string,
+  duplicateSubscriptionId: string,
+  paidTier: PaidTier,
+  errorCode: string,
+): Promise<void> {
+  const record: PendingDuplicateCleanup = {
+    org_id: orgId,
+    kept_subscription_id: keptSubscriptionId,
+    duplicate_subscription_id: duplicateSubscriptionId,
+    paid_tier: paidTier,
+    state: 'needs_manual',
+    error_code: errorCode,
+  };
+  await env.DB.prepare(`
+    INSERT INTO idempotency_keys (scope, owner, idempotency_key, status, response_json, expires_at)
+    VALUES (?, ?, ?, 200, ?, datetime('now', '+30 days'))
+    ON CONFLICT(scope, owner, idempotency_key) DO UPDATE SET
+      status = 200,
+      response_json = excluded.response_json,
+      expires_at = excluded.expires_at
+  `).bind(
+    DUPLICATE_CLEANUP_SCOPE,
+    orgId,
+    duplicateSubscriptionId,
+    JSON.stringify(record),
+  ).run();
+}
+
 async function resumePendingDuplicateCleanup(
   env: Env,
   pending: PendingDuplicateCleanup,
+  runCtx: BillingRunContext,
 ): Promise<void> {
+  if (pending.state === 'needs_manual') {
+    return;
+  }
+
   const org = await findOrgById(env, pending.org_id);
-  if (!org) {
+  if (!org || isOrgUnlimited(env, org)) {
     await clearPendingDuplicateCleanup(env, pending.org_id, pending.duplicate_subscription_id);
     return;
   }
 
-  const stripe = new StripeClient(env.STRIPE_SECRET_KEY!);
-  let alreadyCancelledInStripe = false;
+  const stripe = createStripeClient(env.STRIPE_SECRET_KEY!, runCtx.deadlineMs);
+  let liveDupSub: StripeSubscription | null = null;
   try {
-    const liveSub = await stripe.getSubscription(pending.duplicate_subscription_id);
-    alreadyCancelledInStripe = TERMINAL_SUBSCRIPTION_STATUSES.includes(liveSub.status);
+    liveDupSub = await stripe.getSubscription(pending.duplicate_subscription_id);
   } catch (err) {
     if (isStripeNotFoundError(err)) {
-      alreadyCancelledInStripe = true;
+      await verifySubscriptionNotFoundSanity(stripe, org, pending.duplicate_subscription_id, null);
+      liveDupSub = null;
     } else {
       throw err;
     }
   }
+
+  // If the "duplicate" is still active in Stripe, re-check whether the org still
+  // holds a live/past_due kept subscription. If the kept subscription was cancelled
+  // meanwhile, promote this active subscription instead of cancelling/refunding it.
+  if (liveDupSub && ACTIVE_SUBSCRIPTION_STATUSES.includes(liveDupSub.status)) {
+    const hasKeptSubscription =
+      Boolean(org.stripe_subscription_id) &&
+      org.stripe_subscription_id !== pending.duplicate_subscription_id &&
+      await isStoredSubscriptionHoldingSlot(env, stripe, org, liveDupSub.customer);
+
+    if (!hasKeptSubscription) {
+      await promotePendingDuplicateSubscription(env, stripe, org, pending, liveDupSub, runCtx);
+      return;
+    }
+
+    await handleDuplicateSubscription(
+      env,
+      stripe,
+      org,
+      org.stripe_subscription_id!,
+      pending.duplicate_subscription_id,
+      pending.paid_tier,
+      runCtx,
+      { alreadyCancelledInStripe: false },
+    );
+    return;
+  }
+
+  const alreadyCancelledInStripe =
+    !liveDupSub || TERMINAL_SUBSCRIPTION_STATUSES.includes(liveDupSub.status);
 
   await handleDuplicateSubscription(
     env,
@@ -944,7 +1196,98 @@ async function resumePendingDuplicateCleanup(
     org,
     pending.kept_subscription_id,
     pending.duplicate_subscription_id,
+    pending.paid_tier,
+    runCtx,
     { alreadyCancelledInStripe },
+  );
+}
+
+async function promotePendingDuplicateSubscription(
+  env: Env,
+  stripe: StripeClient,
+  org: BillingOrgRecord,
+  pending: PendingDuplicateCleanup,
+  liveDupSub: StripeSubscription,
+  runCtx: BillingRunContext,
+): Promise<void> {
+  const resolvedCustomerId = liveDupSub.customer || org.stripe_customer_id || '';
+  const updated = org.stripe_subscription_id && org.stripe_subscription_id !== pending.duplicate_subscription_id
+    ? await env.DB.prepare(`
+        UPDATE orgs
+        SET stripe_customer_id = ?, stripe_subscription_id = ?, plan = ?, updated_at = datetime('now')
+        WHERE id = ? AND plan != 'unlimited' AND stripe_subscription_id = ?
+      `).bind(
+        resolvedCustomerId,
+        pending.duplicate_subscription_id,
+        pending.paid_tier,
+        org.id,
+        org.stripe_subscription_id,
+      ).run()
+    : await env.DB.prepare(`
+        UPDATE orgs
+        SET stripe_customer_id = ?, stripe_subscription_id = ?, plan = ?, updated_at = datetime('now')
+        WHERE id = ? AND plan != 'unlimited' AND (stripe_subscription_id IS NULL OR stripe_subscription_id = ?)
+      `).bind(
+        resolvedCustomerId,
+        pending.duplicate_subscription_id,
+        pending.paid_tier,
+        org.id,
+        pending.duplicate_subscription_id,
+      ).run();
+
+  if ((updated.meta?.changes ?? 0) === 0) {
+    const winner = await findOrgById(env, org.id);
+    if (
+      winner &&
+      !isOrgUnlimited(env, winner) &&
+      winner.stripe_subscription_id &&
+      winner.stripe_subscription_id !== pending.duplicate_subscription_id
+    ) {
+      await handleDuplicateSubscription(
+        env,
+        stripe,
+        winner,
+        winner.stripe_subscription_id,
+        pending.duplicate_subscription_id,
+        pending.paid_tier,
+        runCtx,
+        { alreadyCancelledInStripe: false },
+      );
+      return;
+    }
+  }
+
+  await clearPendingDuplicateCleanup(env, org.id, pending.duplicate_subscription_id);
+  if (liveDupSub.metadata[DUPLICATE_METADATA_KEY]) {
+    // Clear any pre-cancel duplicate stamp so a future cancellation of this promoted
+    // subscription is never mistaken for a Vanish-cancelled duplicate.
+    await stripe.updateSubscriptionMetadata(
+      pending.duplicate_subscription_id,
+      { [DUPLICATE_METADATA_KEY]: '' },
+      { idempotencyKey: `clear-dup:${pending.duplicate_subscription_id}` },
+    ).catch((err) => {
+      console.warn(
+        `Failed to clear duplicate metadata on promoted subscription ${redactIdentifier(pending.duplicate_subscription_id)}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    });
+  }
+  await resumeDomainsAfterUpgrade(env, org.id);
+  await env.DB.prepare(`
+    INSERT OR IGNORE INTO events (id, name, user_id, site_id, upload_id, properties)
+    VALUES (?, 'duplicate_subscription_promoted', NULL, NULL, NULL, ?)
+  `).bind(
+    `dup_promote:${org.id}:${pending.duplicate_subscription_id}`,
+    JSON.stringify({
+      org_id: org.id,
+      previous_kept_subscription_id: pending.kept_subscription_id,
+      promoted_subscription_id: pending.duplicate_subscription_id,
+      promoted_at: new Date().toISOString(),
+    }),
+  ).run();
+
+  console.log(
+    `Promoted pending duplicate subscription ${redactIdentifier(pending.duplicate_subscription_id)} to active for org ${redactIdentifier(org.id)} after kept ${redactIdentifier(pending.kept_subscription_id)} ended`,
   );
 }
 
@@ -954,6 +1297,8 @@ async function handleDuplicateSubscription(
   org: BillingOrgRecord,
   keptSubscriptionId: string,
   duplicateSubscriptionId: string,
+  paidTier: PaidTier,
+  runCtx: BillingRunContext,
   options: { alreadyCancelledInStripe: boolean },
 ): Promise<void> {
   // Record pending intent before calling Stripe so retries complete logging,
@@ -962,6 +1307,8 @@ async function handleDuplicateSubscription(
     org_id: org.id,
     kept_subscription_id: keptSubscriptionId,
     duplicate_subscription_id: duplicateSubscriptionId,
+    paid_tier: paidTier,
+    state: 'pending',
   };
   await env.DB.prepare(`
     INSERT OR IGNORE INTO idempotency_keys (scope, owner, idempotency_key, status, response_json, expires_at)
@@ -974,6 +1321,32 @@ async function handleDuplicateSubscription(
   ).run();
 
   if (!options.alreadyCancelledInStripe) {
+    // Stamp metadata in Stripe before cancelling so there is durable proof in Stripe
+    // as well as D1 that Vanish cancelled this subscription as a duplicate.
+    try {
+      await stripe.updateSubscriptionMetadata(
+        duplicateSubscriptionId,
+        { [DUPLICATE_METADATA_KEY]: keptSubscriptionId },
+        { idempotencyKey: `stamp-dup:${duplicateSubscriptionId}` },
+      );
+    } catch (err) {
+      if (isStripeNotFoundError(err)) {
+        const rechecked = await stripe.getSubscription(duplicateSubscriptionId).catch((recheckErr) => {
+          if (isStripeNotFoundError(recheckErr)) {
+            return null;
+          }
+          throw recheckErr;
+        });
+        if (!rechecked) {
+          await verifySubscriptionNotFoundSanity(stripe, org, duplicateSubscriptionId, null);
+        } else if (!TERMINAL_SUBSCRIPTION_STATUSES.includes(rechecked.status)) {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
+
     try {
       await stripe.cancelSubscription(duplicateSubscriptionId);
     } catch (err) {
@@ -984,7 +1357,9 @@ async function handleDuplicateSubscription(
           }
           throw recheckErr;
         });
-        if (rechecked && !TERMINAL_SUBSCRIPTION_STATUSES.includes(rechecked.status)) {
+        if (!rechecked) {
+          await verifySubscriptionNotFoundSanity(stripe, org, duplicateSubscriptionId, null);
+        } else if (!TERMINAL_SUBSCRIPTION_STATUSES.includes(rechecked.status)) {
           throw err;
         }
       } else {
@@ -1013,6 +1388,21 @@ async function handleDuplicateSubscription(
   let refund: StripeRefund | null = null;
   let alreadyRefunded = false;
   if (paidInvoice) {
+    if (!paidInvoice.payment_intent && !paidInvoice.charge) {
+      await recordManualRefundNeeded(
+        env,
+        org,
+        keptSubscriptionId,
+        duplicateSubscriptionId,
+        paidTier,
+        paidInvoice,
+        'missing_payment_reference',
+        null,
+        runCtx,
+      );
+      return;
+    }
+
     try {
       refund = await stripe.createRefund({
         paymentIntent: paidInvoice.payment_intent,
@@ -1031,8 +1421,25 @@ async function handleDuplicateSubscription(
         console.warn(
           `Duplicate subscription ${redactIdentifier(duplicateSubscriptionId)} paid invoice was already refunded`,
         );
-      } else {
+      } else if (isRetryableStripeError(err)) {
         throw err;
+      } else {
+        const errorCode = err instanceof StripeApiError
+          ? (err.code || `http_${err.status}`)
+          : 'refund_failed';
+        const errorStatus = err instanceof StripeApiError ? err.status : null;
+        await recordManualRefundNeeded(
+          env,
+          org,
+          keptSubscriptionId,
+          duplicateSubscriptionId,
+          paidTier,
+          paidInvoice,
+          errorCode,
+          errorStatus,
+          runCtx,
+        );
+        return;
       }
     }
 
@@ -1057,20 +1464,105 @@ async function handleDuplicateSubscription(
   }
 
   await recordCancelledSubscription(env, duplicateSubscriptionId, org.id);
-
-  await sendDuplicateSubscriptionAlertEmail(env, {
-    org,
-    keptSubscriptionId,
-    duplicateSubscriptionId,
-    paidInvoice,
-    refund,
-    alreadyRefunded,
-  });
-
   await clearPendingDuplicateCleanup(env, org.id, duplicateSubscriptionId);
+
+  runCtx.backgroundTasks.push(() =>
+    sendDuplicateSubscriptionAlertEmail(env, {
+      org,
+      keptSubscriptionId,
+      duplicateSubscriptionId,
+      paidInvoice,
+      refund,
+      alreadyRefunded,
+      deadlineMs: runCtx.deadlineMs,
+    }),
+  );
 
   console.warn(
     `Duplicate subscription ${redactIdentifier(duplicateSubscriptionId)} cancelled${refund || alreadyRefunded ? ' and refunded' : ''} for org ${redactIdentifier(org.id)}; kept ${redactIdentifier(keptSubscriptionId)}`,
+  );
+}
+
+async function recordManualRefundNeeded(
+  env: Env,
+  org: BillingOrgRecord,
+  keptSubscriptionId: string,
+  duplicateSubscriptionId: string,
+  paidTier: PaidTier,
+  paidInvoice: StripePaidInvoice,
+  errorCode: string,
+  errorStatus: number | null,
+  runCtx: BillingRunContext,
+): Promise<void> {
+  await env.DB.prepare(`
+    INSERT OR IGNORE INTO events (id, name, user_id, site_id, upload_id, properties)
+    VALUES (?, 'duplicate_subscription_refund_failed', NULL, NULL, NULL, ?)
+  `).bind(
+    `dup_refund_failed:${org.id}:${duplicateSubscriptionId}`,
+    JSON.stringify({
+      org_id: org.id,
+      kept_subscription_id: keptSubscriptionId,
+      cancelled_subscription_id: duplicateSubscriptionId,
+      invoice_id: paidInvoice.id,
+      amount: paidInvoice.amount_paid,
+      currency: paidInvoice.currency,
+      error_code: errorCode,
+      ...(errorStatus !== null ? { error_status: errorStatus } : {}),
+      failed_at: new Date().toISOString(),
+    }),
+  ).run();
+
+  await markDuplicateCleanupNeedsManual(
+    env,
+    org.id,
+    keptSubscriptionId,
+    duplicateSubscriptionId,
+    paidTier,
+    errorCode,
+  );
+  await recordCancelledSubscription(env, duplicateSubscriptionId, org.id);
+
+  runCtx.backgroundTasks.push(() =>
+    sendManualRefundAlertEmails(env, {
+      org,
+      keptSubscriptionId,
+      duplicateSubscriptionId,
+      paidInvoice,
+      errorCode,
+      deadlineMs: runCtx.deadlineMs,
+    }),
+  );
+
+  console.error(
+    `Duplicate subscription ${redactIdentifier(duplicateSubscriptionId)} refund failed permanently (${errorCode}) for org ${redactIdentifier(org.id)}; marked needs_manual`,
+  );
+}
+
+async function readOrgManagerEmails(env: Env, orgId: string): Promise<string[]> {
+  const { results: managers } = await env.DB.prepare(`
+    SELECT DISTINCT lower(trim(u.email)) AS email
+    FROM org_members m
+    JOIN users u ON u.id = m.user_id
+    WHERE m.org_id = ?
+      AND m.role IN ('owner', 'admin')
+      AND u.email IS NOT NULL
+      AND length(trim(u.email)) > 0
+    ORDER BY email
+  `).bind(orgId).all<{ email: string }>();
+
+  return Array.from(
+    new Set(managers.map(row => row.email.trim().toLowerCase()).filter(Boolean)),
+  );
+}
+
+function readOpsAlertEmails(env: Env): string[] {
+  return Array.from(
+    new Set(
+      (env.OPS_ALERT_EMAIL || '')
+        .split(',')
+        .map(value => value.trim().toLowerCase())
+        .filter(Boolean),
+    ),
   );
 }
 
@@ -1083,37 +1575,24 @@ async function sendDuplicateSubscriptionAlertEmail(
     paidInvoice: StripePaidInvoice | null;
     refund: StripeRefund | null;
     alreadyRefunded: boolean;
+    deadlineMs: number;
   },
 ): Promise<void> {
   if (!env.RESEND_API_KEY || !env.ACCESS_EMAIL_FROM) {
     return;
   }
 
-  const { results: managers } = await env.DB.prepare(`
-    SELECT DISTINCT lower(trim(u.email)) AS email
-    FROM org_members m
-    JOIN users u ON u.id = m.user_id
-    WHERE m.org_id = ?
-      AND m.role IN ('owner', 'admin')
-      AND u.email IS NOT NULL
-      AND length(trim(u.email)) > 0
-    ORDER BY email
-  `).bind(params.org.id).all<{ email: string }>();
+  const timeoutMs = remainingCallTimeoutMs(params.deadlineMs, RESEND_CALL_TIMEOUT_MS);
+  if (timeoutMs === null) {
+    console.error(`Skipped duplicate subscription alert email for org ${redactIdentifier(params.org.id)}: deadline exceeded`);
+    return;
+  }
 
-  const opsEmails = Array.from(
-    new Set(
-      (env.OPS_ALERT_EMAIL || '')
-        .split(',')
-        .map(value => value.trim().toLowerCase())
-        .filter(Boolean),
-    ),
-  );
+  const managerEmails = await readOrgManagerEmails(env, params.org.id);
+  const opsEmails = readOpsAlertEmails(env);
 
   const uniqueRecipients: string[] = [];
   const seen = new Set<string>();
-  const managerEmails = managers
-    .map(row => row.email.trim().toLowerCase())
-    .filter(Boolean);
 
   for (const email of managerEmails) {
     if (seen.has(email)) continue;
@@ -1179,11 +1658,139 @@ async function sendDuplicateSubscriptionAlertEmail(
       subject,
       text,
       idempotencyKey: `duplicate-sub-alert:${params.org.id}:${params.duplicateSubscriptionId}`,
+      timeoutMs,
     });
   } catch (err) {
     console.error(
       `Failed to send duplicate subscription alert email for org ${redactIdentifier(params.org.id)}:`,
       err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+async function sendManualRefundAlertEmails(
+  env: Env,
+  params: {
+    org: BillingOrgRecord;
+    keptSubscriptionId: string;
+    duplicateSubscriptionId: string;
+    paidInvoice: StripePaidInvoice;
+    errorCode: string;
+    deadlineMs: number;
+  },
+): Promise<void> {
+  if (!env.RESEND_API_KEY || !env.ACCESS_EMAIL_FROM) {
+    return;
+  }
+
+  const safeOrgName = params.org.name.replace(/[\r\n]+/g, ' ').trim();
+  const formattedAmount = formatStripeAmount(params.paidInvoice.amount_paid, params.paidInvoice.currency);
+  const opsEmails = readOpsAlertEmails(env);
+  const managerEmails = (await readOrgManagerEmails(env, params.org.id)).slice(0, RESEND_MAX_RECIPIENTS);
+
+  if (opsEmails.length > 0) {
+    const opsTimeoutMs = remainingCallTimeoutMs(params.deadlineMs, RESEND_CALL_TIMEOUT_MS);
+    if (opsTimeoutMs !== null) {
+      try {
+        await sendEmail(env, {
+          to: opsEmails.slice(0, RESEND_MAX_RECIPIENTS),
+          subject: `Action required: duplicate subscription refund failed (${safeOrgName})`,
+          text: [
+            'Manual refund intervention is required for a cancelled duplicate subscription.',
+            '',
+            'Details:',
+            `- Organization: ${params.org.name} (${params.org.slug}, id=${params.org.id})`,
+            `- Kept subscription: ${params.keptSubscriptionId}`,
+            `- Cancelled duplicate subscription: ${params.duplicateSubscriptionId}`,
+            `- Paid invoice: ${params.paidInvoice.id}`,
+            `- Amount: ${formattedAmount}`,
+            `- Error code: ${params.errorCode}`,
+            '- Status: needs_manual',
+          ].join('\n'),
+          idempotencyKey: `duplicate-sub-ops-manual:${params.org.id}:${params.duplicateSubscriptionId}`,
+          timeoutMs: opsTimeoutMs,
+        });
+      } catch (err) {
+        console.error(
+          `Failed to send ops manual-refund alert for org ${redactIdentifier(params.org.id)}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+  }
+
+  if (managerEmails.length > 0) {
+    const customerTimeoutMs = remainingCallTimeoutMs(params.deadlineMs, RESEND_CALL_TIMEOUT_MS);
+    if (customerTimeoutMs !== null) {
+      try {
+        await sendEmail(env, {
+          to: managerEmails,
+          subject: `Duplicate Vanish subscription cancelled (${safeOrgName})`,
+          text: [
+            'Hello,',
+            '',
+            `A duplicate Vanish subscription for "${params.org.name}" (${params.org.slug}) was detected and cancelled. Your active subscription remains intact.`,
+            '',
+            'We noticed a duplicate charge on the cancelled subscription, and our team has been alerted to review it. We will contact you shortly.',
+            '',
+            'Details:',
+            `- Organization: ${params.org.name} (${params.org.slug})`,
+            `- Kept subscription: ${params.keptSubscriptionId}`,
+            `- Cancelled duplicate subscription: ${params.duplicateSubscriptionId}`,
+          ].join('\n'),
+          idempotencyKey: `duplicate-sub-manual-alert:${params.org.id}:${params.duplicateSubscriptionId}`,
+          timeoutMs: customerTimeoutMs,
+        });
+      } catch (err) {
+        console.error(
+          `Failed to send customer manual-refund notice for org ${redactIdentifier(params.org.id)}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+  }
+}
+
+async function sendOpsSanityAlertEmail(
+  env: Env,
+  err: StripeSanityCheckError,
+  deadlineMs: number,
+): Promise<void> {
+  if (!env.RESEND_API_KEY || !env.ACCESS_EMAIL_FROM) {
+    return;
+  }
+  const opsEmails = readOpsAlertEmails(env);
+  if (opsEmails.length === 0) {
+    return;
+  }
+  const timeoutMs = remainingCallTimeoutMs(deadlineMs, RESEND_CALL_TIMEOUT_MS);
+  if (timeoutMs === null) {
+    return;
+  }
+
+  const safeOrgName = err.org.name.replace(/[\r\n]+/g, ' ').trim();
+  const minuteBucket = Math.floor(Date.now() / 60_000);
+  try {
+    await sendEmail(env, {
+      to: opsEmails.slice(0, RESEND_MAX_RECIPIENTS),
+      subject: `Urgent: Stripe 404 sanity check failed (${safeOrgName})`,
+      text: [
+        'A Stripe subscription lookup returned 404 and the follow-up customer sanity check failed.',
+        'No org plan or subscription state was modified; check STRIPE_SECRET_KEY mode and rotation.',
+        '',
+        'Details:',
+        `- Organization: ${err.org.name} (${err.org.slug}, id=${err.org.id})`,
+        `- Subscription ID: ${err.subscriptionId}`,
+        `- Customer ID: ${err.customerId ?? 'none'}`,
+        `- Sanity check error: ${err.message}`,
+      ].join('\n'),
+      idempotencyKey: `stripe-sanity-404:${err.org.id}:${err.subscriptionId}:${minuteBucket}`,
+      timeoutMs,
+    });
+  } catch (sendErr) {
+    console.error(
+      `Failed to send Stripe sanity alert email for org ${redactIdentifier(err.org.id)}:`,
+      sendErr instanceof Error ? sendErr.message : String(sendErr),
     );
   }
 }

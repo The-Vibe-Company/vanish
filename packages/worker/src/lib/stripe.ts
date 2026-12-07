@@ -3,9 +3,16 @@
  * No SDK needed — Cloudflare Workers can call the Stripe REST API directly.
  */
 
-const DEFAULT_STRIPE_TIMEOUT_MS = 10_000;
+const DEFAULT_STRIPE_TIMEOUT_MS = 5_000;
 const STRIPE_LIST_PAGE_LIMIT = 100;
 const MAX_SUBSCRIPTION_LIST_PAGES = 20;
+
+export interface StripeSubscription {
+  id: string;
+  status: string;
+  customer: string;
+  metadata: Record<string, string>;
+}
 
 export interface StripePaidInvoice {
   id: string;
@@ -23,6 +30,13 @@ export interface StripeRefund {
   status: string;
   payment_intent: string | null;
   charge: string | null;
+}
+
+export class StripeTimeoutError extends Error {
+  constructor(message = 'Stripe request deadline exceeded') {
+    super(message);
+    this.name = 'StripeTimeoutError';
+  }
 }
 
 export class StripeApiError extends Error {
@@ -47,14 +61,23 @@ export function isStripeNotFoundError(err: unknown): boolean {
   return err instanceof StripeApiError && err.status === 404;
 }
 
+export function isRetryableStripeError(err: unknown): boolean {
+  if (err instanceof StripeApiError) {
+    return err.status === 429 || err.status >= 500;
+  }
+  return true;
+}
+
 export class StripeClient {
   private secretKey: string;
   private baseUrl = 'https://api.stripe.com/v1';
   private timeoutMs: number;
+  private deadlineMs?: number;
 
-  constructor(secretKey: string, options?: { timeoutMs?: number }) {
+  constructor(secretKey: string, options?: { timeoutMs?: number; deadlineMs?: number }) {
     this.secretKey = secretKey;
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_STRIPE_TIMEOUT_MS;
+    this.deadlineMs = options?.deadlineMs;
   }
 
   private async request(
@@ -63,6 +86,15 @@ export class StripeClient {
     body?: Record<string, string>,
     options?: { idempotencyKey?: string },
   ): Promise<Record<string, unknown>> {
+    let effectiveTimeoutMs = this.timeoutMs;
+    if (this.deadlineMs !== undefined) {
+      const remainingMs = this.deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        throw new StripeTimeoutError('Stripe request deadline exceeded');
+      }
+      effectiveTimeoutMs = Math.min(effectiveTimeoutMs, remainingMs);
+    }
+
     const headers: Record<string, string> = {
       'Authorization': `Bearer ${this.secretKey}`,
     };
@@ -77,7 +109,7 @@ export class StripeClient {
       method,
       headers,
       body: body ? new URLSearchParams(body).toString() : undefined,
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
     });
 
     const text = await response.text();
@@ -181,18 +213,52 @@ export class StripeClient {
   }
 
   /**
+   * Retrieve a Stripe customer (also used as a key/mode sanity check).
+   */
+  async getCustomer(customerId: string): Promise<{ id: string; deleted?: boolean }> {
+    const data = await this.request('GET', `/customers/${encodeURIComponent(customerId)}`);
+    return {
+      id: String(data.id || customerId),
+      deleted: data.deleted === true,
+    };
+  }
+
+  /**
    * Retrieve a subscription.
    */
-  async getSubscription(subscriptionId: string): Promise<{
-    id: string;
-    status: string;
-    customer: string;
-  }> {
+  async getSubscription(subscriptionId: string): Promise<StripeSubscription> {
     const data = await this.request('GET', `/subscriptions/${encodeURIComponent(subscriptionId)}`);
     return {
       id: data.id as string,
       status: data.status as string,
       customer: data.customer as string,
+      metadata: extractStringRecord(data.metadata),
+    };
+  }
+
+  /**
+   * Update metadata on a Stripe subscription (merges with existing metadata).
+   */
+  async updateSubscriptionMetadata(
+    subscriptionId: string,
+    metadata: Record<string, string>,
+    options?: { idempotencyKey?: string },
+  ): Promise<StripeSubscription> {
+    const body: Record<string, string> = {};
+    for (const [key, value] of Object.entries(metadata)) {
+      body[`metadata[${key}]`] = value;
+    }
+    const data = await this.request(
+      'POST',
+      `/subscriptions/${encodeURIComponent(subscriptionId)}`,
+      body,
+      options,
+    );
+    return {
+      id: String(data.id || subscriptionId),
+      status: String(data.status || ''),
+      customer: String(data.customer || ''),
+      metadata: extractStringRecord(data.metadata),
     };
   }
 
@@ -275,23 +341,45 @@ export class StripeClient {
   }
 
   /**
-   * Retrieve the latest paid invoice with a refundable charge or payment intent for a subscription.
+   * Retrieve the latest paid invoice (amount_paid > 0) for a subscription.
+   * Supports both pre-basil (`invoice.payment_intent` / `invoice.charge`) and
+   * 2025-03-31.basil (`expand[]=data.payments` and `GET /v1/invoice_payments`) shapes.
+   * Always returns the paid invoice when `amount_paid > 0`, even if no payment
+   * reference could be resolved, so callers treat missing references as an error.
    */
   async getLatestPaidInvoice(subscriptionId: string): Promise<StripePaidInvoice | null> {
-    const params = new URLSearchParams({
+    const expandedParams = new URLSearchParams({
       subscription: subscriptionId,
       status: 'paid',
       limit: '10',
     });
+    expandedParams.append('expand[]', 'data.payments');
 
     let data: Record<string, unknown>;
     try {
-      data = await this.request('GET', `/invoices?${params.toString()}`);
+      data = await this.request('GET', `/invoices?${expandedParams.toString()}`);
     } catch (err) {
       if (isStripeNotFoundError(err)) {
         return null;
       }
-      throw err;
+      if (err instanceof StripeApiError && err.status === 400) {
+        // Pre-basil Stripe API versions reject `expand[]=data.payments`.
+        const fallbackParams = new URLSearchParams({
+          subscription: subscriptionId,
+          status: 'paid',
+          limit: '10',
+        });
+        try {
+          data = await this.request('GET', `/invoices?${fallbackParams.toString()}`);
+        } catch (fallbackErr) {
+          if (isStripeNotFoundError(fallbackErr)) {
+            return null;
+          }
+          throw fallbackErr;
+        }
+      } else {
+        throw err;
+      }
     }
 
     const items = Array.isArray(data.data) ? data.data as Array<Record<string, unknown>> : [];
@@ -300,19 +388,50 @@ export class StripeClient {
         continue;
       }
       const amountPaid = typeof item.amount_paid === 'number' ? item.amount_paid : 0;
-      const { paymentIntent, charge } = extractInvoicePaymentTarget(item);
-      if (amountPaid > 0 && (paymentIntent || charge)) {
-        return {
-          id: String(item.id || ''),
-          status: 'paid',
-          amount_paid: amountPaid,
-          currency: String(item.currency || 'eur').toLowerCase(),
-          payment_intent: paymentIntent,
-          charge,
-        };
+      if (amountPaid <= 0) {
+        continue;
       }
+
+      const invoiceId = String(item.id || '');
+      let { paymentIntent, charge } = extractInvoicePaymentTarget(item);
+
+      if (!paymentIntent && !charge && invoiceId) {
+        const fromPaymentsEndpoint = await this.getInvoicePaymentTarget(invoiceId);
+        paymentIntent = fromPaymentsEndpoint.paymentIntent;
+        charge = fromPaymentsEndpoint.charge;
+      }
+
+      return {
+        id: invoiceId,
+        status: 'paid',
+        amount_paid: amountPaid,
+        currency: String(item.currency || 'eur').toLowerCase(),
+        payment_intent: paymentIntent,
+        charge,
+      };
     }
     return null;
+  }
+
+  private async getInvoicePaymentTarget(invoiceId: string): Promise<{
+    paymentIntent: string | null;
+    charge: string | null;
+  }> {
+    const params = new URLSearchParams({
+      invoice: invoiceId,
+      status: 'paid',
+      limit: '10',
+    });
+    try {
+      const data = await this.request('GET', `/invoice_payments?${params.toString()}`);
+      const items = Array.isArray(data.data) ? data.data as Array<Record<string, unknown>> : [];
+      return extractTargetFromInvoicePayments(items);
+    } catch (err) {
+      if (err instanceof StripeApiError && (err.status === 404 || err.status === 400)) {
+        return { paymentIntent: null, charge: null };
+      }
+      throw err;
+    }
   }
 
   /**
@@ -358,6 +477,19 @@ export class StripeClient {
   }
 }
 
+function extractStringRecord(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object') {
+    return {};
+  }
+  const result: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === 'string') {
+      result[k] = v;
+    }
+  }
+  return result;
+}
+
 function extractStripeObjectId(value: unknown): string | null {
   if (typeof value === 'string' && value.trim()) {
     return value.trim();
@@ -371,35 +503,60 @@ function extractStripeObjectId(value: unknown): string | null {
   return null;
 }
 
+function extractTargetFromInvoicePayments(entries: unknown[]): {
+  paymentIntent: string | null;
+  charge: string | null;
+} {
+  let fallback: { paymentIntent: string | null; charge: string | null } = {
+    paymentIntent: null,
+    charge: null,
+  };
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') {
+      continue;
+    }
+    const entryObj = entry as Record<string, unknown>;
+    const payment = entryObj.payment;
+    if (!payment || typeof payment !== 'object') {
+      continue;
+    }
+    const paymentObj = payment as Record<string, unknown>;
+    const paymentIntent = extractStripeObjectId(paymentObj.payment_intent);
+    const charge = extractStripeObjectId(paymentObj.charge);
+    if (!paymentIntent && !charge) {
+      continue;
+    }
+    const status = typeof entryObj.status === 'string' ? entryObj.status : '';
+    if (status === 'paid') {
+      return { paymentIntent, charge };
+    }
+    if (!fallback.paymentIntent && !fallback.charge) {
+      fallback = { paymentIntent, charge };
+    }
+  }
+
+  return fallback;
+}
+
 function extractInvoicePaymentTarget(invoice: Record<string, unknown>): {
   paymentIntent: string | null;
   charge: string | null;
 } {
-  let paymentIntent = extractStripeObjectId(invoice.payment_intent);
-  let charge = extractStripeObjectId(invoice.charge);
+  const paymentIntent = extractStripeObjectId(invoice.payment_intent);
+  const charge = extractStripeObjectId(invoice.charge);
+  if (paymentIntent || charge) {
+    return { paymentIntent, charge };
+  }
 
-  if (!paymentIntent && !charge && invoice.payments && typeof invoice.payments === 'object') {
+  if (invoice.payments && typeof invoice.payments === 'object') {
     const paymentsData = (invoice.payments as Record<string, unknown>).data;
     if (Array.isArray(paymentsData)) {
-      for (const entry of paymentsData) {
-        if (!entry || typeof entry !== 'object') {
-          continue;
-        }
-        const payment = (entry as Record<string, unknown>).payment;
-        if (!payment || typeof payment !== 'object') {
-          continue;
-        }
-        const paymentObj = payment as Record<string, unknown>;
-        paymentIntent = extractStripeObjectId(paymentObj.payment_intent);
-        charge = extractStripeObjectId(paymentObj.charge);
-        if (paymentIntent || charge) {
-          break;
-        }
-      }
+      return extractTargetFromInvoicePayments(paymentsData);
     }
   }
 
-  return { paymentIntent, charge };
+  return { paymentIntent: null, charge: null };
 }
 
 /**
