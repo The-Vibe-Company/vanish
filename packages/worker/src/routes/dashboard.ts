@@ -502,10 +502,11 @@ code { font-family: var(--mono); font-size: .9em; }
 /* Billing */
 .billing-hero { margin-bottom: 1rem; }
 .billing-plans { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-bottom: 2.75rem; }
+.billing-hero + .billing-features { margin-top: 2.75rem; }
 .bh-current, .bh-pro { background: var(--card); border: 1px solid var(--rule); border-radius: var(--radius); padding: 1.5rem 1.6rem; min-width: 0; }
 .bh-tag { font-size: .78rem; font-weight: 500; color: var(--ink-2); }
 .bh-tier { font-family: var(--serif); font-size: 2.5rem; font-weight: 400; letter-spacing: -.015em; line-height: 1; color: var(--ink); display: flex; align-items: baseline; gap: .8rem; margin-top: .35rem; margin-bottom: 1.3rem; text-transform: capitalize; }
-.bh-price { font-family: var(--sans); font-size: .875rem; color: var(--ink-2); font-weight: 400; letter-spacing: 0; }
+.bh-price { font-family: var(--sans); font-size: .875rem; color: var(--ink-2); font-weight: 400; letter-spacing: 0; text-transform: none; }
 .bh-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
 .bh-l { font-size: .75rem; font-weight: 500; color: var(--ink-2); }
 .bh-v { color: var(--ink); font: 500 1rem var(--mono); margin: .25rem 0 .45rem; font-variant-numeric: tabular-nums; }
