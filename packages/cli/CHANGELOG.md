@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.27](https://github.com/The-Vibe-Company/vanish/compare/vanish-cli-v0.1.26...vanish-cli-v0.1.27) (2026-12-07)
+
+
+### Bug Fixes
+
+* extend sites by channel and keep keyless sites unframed ([#112](https://github.com/The-Vibe-Company/vanish/issues/112)) ([da72790](https://github.com/The-Vibe-Company/vanish/commit/da7279058c5ae5bae26e0ec495e785f51d0f4588))
+
 ## [0.1.26](https://github.com/The-Vibe-Company/vanish/compare/vanish-cli-v0.1.25...vanish-cli-v0.1.26) (2026-12-07)
 
 
