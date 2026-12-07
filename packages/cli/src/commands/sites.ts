@@ -2,6 +2,7 @@ import { extname } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { loadConfig } from '../lib/config.js';
 import { VanishClient } from '../lib/api-client.js';
+import { resolveSiteTarget } from '../lib/site-target.js';
 import { formatBytes } from '../lib/progress.js';
 import { fail, failWithUnknownError } from '../lib/output.js';
 import { isEmailGate, isPasswordGate, unlockSiteForVerification } from '../lib/site-access-session.js';
@@ -22,8 +23,7 @@ export async function siteAccessCommand(id: string, options: AccessCommandOption
   const input = accessInputFromOptions(options);
   const client = authedClient(options);
   try {
-    const channel = await client.getSiteChannel(id);
-    const target = channel?.site.id || id;
+    const { id: target } = await resolveSiteTarget(client, id);
     const access = await client.setSiteAccess(target, input);
     if (options.json) {
       console.log(JSON.stringify(access, null, 2));
@@ -121,8 +121,8 @@ export async function siteInfoCommand(id: string, options: JsonOptions): Promise
       client.getSite(id),
       client.getSiteFiles(id).catch(() => null),
     ]);
-    const result = files ? { ...site, files: files.files } : site;
     if (options.json) {
+      const result = { ...site, keepUntil: site.settings?.keepUntil ?? null, ...(files ? { files: files.files } : {}) };
       console.log(JSON.stringify(result, null, 2));
       return;
     }

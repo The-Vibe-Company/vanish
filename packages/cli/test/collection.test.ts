@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CliExit } from '../src/lib/output.js';
+import { VanishApiError } from '../src/lib/api-client.js';
 
 const mocks = vi.hoisted(() => ({
   loadConfig: vi.fn(),
@@ -9,6 +10,9 @@ const mocks = vi.hoisted(() => ({
     listCollections: vi.fn(),
     patchCollection: vi.fn(),
     deleteCollection: vi.fn(),
+    getSiteChannel: vi.fn(),
+    getSite: vi.fn(),
+    listSiteVersions: vi.fn(),
   },
 }));
 
@@ -20,7 +24,8 @@ vi.mock('../src/lib/clipboard.js', () => ({
   copyToClipboard: mocks.copyToClipboard,
 }));
 
-vi.mock('../src/lib/api-client.js', () => ({
+vi.mock('../src/lib/api-client.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/lib/api-client.js')>(),
   VanishClient: vi.fn(function () {
     return mocks.client;
   }),
@@ -34,6 +39,7 @@ const {
   collectionRmCommand,
   parseCollectionTarget,
 } = await import('../src/commands/collection.js');
+const { siteVersionsCommand } = await import('../src/commands/site-versions.js');
 
 describe('collection CLI commands', () => {
   let logSpy: ReturnType<typeof vi.spyOn>;
@@ -86,6 +92,9 @@ describe('collection CLI commands', () => {
     mocks.client.listCollections.mockReset();
     mocks.client.patchCollection.mockReset();
     mocks.client.deleteCollection.mockReset();
+    mocks.client.getSiteChannel.mockReset().mockResolvedValue(null);
+    mocks.client.getSite.mockReset();
+    mocks.client.listSiteVersions.mockReset();
 
     mocks.loadConfig.mockReturnValue({
       api_url: 'https://vanish.sh',
@@ -112,7 +121,10 @@ describe('collection CLI commands', () => {
   it('creates a collection with sites, labels, slug, and --json output', async () => {
     mocks.client.createCollection.mockResolvedValue(sampleCollection);
 
-    await collectionCreateCommand('Directions FT', ['dir-a', 'dir-b'], {
+    mocks.client.getSiteChannel.mockImplementation(async ref =>
+      ref === 'tender' ? { site: { id: 'siteC' } } : null,
+    );
+    await collectionCreateCommand('Directions FT', ['siteA', 'dir-b', 'tender'], {
       slug: 'directions-ft',
       label: ['Editorial', 'Minimal'],
       json: true,
@@ -122,8 +134,9 @@ describe('collection CLI commands', () => {
       title: 'Directions FT',
       slug: 'directions-ft',
       sites: [
-        { site: 'dir-a', label: 'Editorial' },
+        { site: 'siteA', label: 'Editorial' },
         { site: 'dir-b', label: 'Minimal' },
+        'siteC',
       ],
     });
     expect(mocks.copyToClipboard).not.toHaveBeenCalled();
@@ -156,12 +169,15 @@ describe('collection CLI commands', () => {
 
   it('adds, removes, and deletes collections', async () => {
     mocks.client.patchCollection.mockResolvedValue({ ...sampleCollection, siteCount: 3 });
-    await collectionAddCommand('https://directions-ft.vanish.sh/', ['dir-c'], {
+    mocks.client.getSiteChannel.mockImplementation(async ref =>
+      ref === 'tender' ? { site: { id: 'siteE' } } : null,
+    );
+    await collectionAddCommand('https://directions-ft.vanish.sh/', ['siteC', 'dir-d', 'tender'], {
       label: ['Swiss'],
       json: true,
     });
     expect(mocks.client.patchCollection).toHaveBeenCalledWith('directions-ft', {
-      add: [{ site: 'dir-c', label: 'Swiss' }],
+      add: [{ site: 'siteC', label: 'Swiss' }, 'dir-d', 'siteE'],
     });
 
     mocks.client.patchCollection.mockResolvedValue({ ...sampleCollection, siteCount: 1 });
@@ -174,6 +190,56 @@ describe('collection CLI commands', () => {
     await collectionDeleteCommand('directions-ft', { json: true });
     expect(mocks.client.deleteCollection).toHaveBeenCalledWith('directions-ft');
     expect(JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]))).toEqual({ ok: true, id: 'col123456789' });
+  });
+
+  it('preserves site URLs rejected by the channel lookup', async () => {
+    const url = 'https://dir-a.vanish.sh/';
+    mocks.client.getSiteChannel.mockRejectedValue(new VanishApiError('Invalid channel', {
+      error: 'Invalid channel', status: 400, code: 'invalid_channel',
+    }));
+    mocks.client.createCollection.mockResolvedValue(sampleCollection);
+
+    await collectionCreateCommand('Directions', [url], { json: true });
+
+    expect(mocks.client.createCollection).toHaveBeenCalledWith({ title: 'Directions', sites: [url] });
+  });
+
+  it('prefers the tender channel when a different site has the tender slug', async () => {
+    const siteWithSlug = { id: 'siteA', slug: 'tender' };
+    const siteOnChannel = { id: 'siteB', slug: 'second-demo' };
+    mocks.client.getSite.mockImplementation(async ref => ref === siteWithSlug.slug ? siteWithSlug : null);
+    mocks.client.getSiteChannel.mockImplementation(async ref =>
+      ref === 'tender' ? { channel: 'tender', site: siteOnChannel } : null,
+    );
+    mocks.client.createCollection.mockResolvedValue(sampleCollection);
+    mocks.client.patchCollection.mockResolvedValue(sampleCollection);
+    mocks.client.listSiteVersions.mockResolvedValue({ siteId: siteOnChannel.id, versions: [] });
+
+    await collectionCreateCommand('Directions', ['tender'], { json: true });
+    await collectionAddCommand('directions-ft', ['tender'], { json: true });
+    await siteVersionsCommand('tender', { json: true });
+
+    expect(mocks.client.createCollection).toHaveBeenCalledWith({ title: 'Directions', sites: ['siteB'] });
+    expect(mocks.client.patchCollection).toHaveBeenCalledWith('directions-ft', { add: ['siteB'] });
+    expect(mocks.client.listSiteVersions).toHaveBeenCalledWith('siteB');
+    expect(mocks.client.getSite).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ref: 'unknown', status: 404, code: 'site_not_found', message: 'Site not found: unknown' },
+    { ref: 'foreign', status: 404, code: 'site_not_found', message: 'Site not found: foreign' },
+  ])('reports $code in both create and add', async ({ ref, status, code, message }) => {
+    const error = new VanishApiError(message, { error: message, status, code });
+    mocks.client.createCollection.mockRejectedValue(error);
+    mocks.client.patchCollection.mockRejectedValue(error);
+
+    await expect(collectionCreateCommand('Directions', [ref], { json: true })).rejects.toBeInstanceOf(CliExit);
+    await expect(collectionAddCommand('directions-ft', [ref], { json: true })).rejects.toBeInstanceOf(CliExit);
+
+    expect(logSpy).toHaveBeenCalledTimes(2);
+    for (const [output] of logSpy.mock.calls) {
+      expect(JSON.parse(String(output))).toMatchObject({ ok: false, code, status, message: expect.stringContaining(message) });
+    }
   });
 
   it('fails cleanly when not logged in', async () => {
