@@ -133,7 +133,7 @@ async function pointsToFallback(env: Env, hostname: string, signal: AbortSignal)
         query.search = new URLSearchParams({ name, type: 'CNAME' }).toString();
         const response = await fetch(query, {
           headers: { Accept: 'application/dns-json' },
-          redirect: 'error',
+          redirect: 'manual',
           signal,
         });
         if (!response.ok) return null;

@@ -393,6 +393,7 @@ describe('domain routes', () => {
       if (endpoint.hostname === 'cloudflare-dns.com') {
         expect(init?.headers).toEqual({ Accept: 'application/dns-json' });
         expect(init?.signal).toBeInstanceOf(AbortSignal);
+        expect(init?.redirect).toBe('manual');
         if (state.cname === 'error') return new Response(null, { status: 503 });
         const name = endpoint.searchParams.get('name');
         if (name?.startsWith('vanish-dcv-') && !state.wildcard) return Response.json({ Status: 3 });
