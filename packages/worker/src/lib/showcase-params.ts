@@ -3,7 +3,8 @@ import type { FramedDevice } from './device-frames.js';
 /**
  * The `frame` query parameter, on any published site:
  * - `?frame=mobile|tablet|desktop` shows that device frame for this visit,
- *   whatever the site's stored presentation (including `none`);
+ *   whatever the site's stored presentation (including `none`), except on
+ *   sites published without an account, which are never framed;
  * - `?frame=0` always serves the page itself, never the presentation showcase.
  * The legacy `?vanish-raw=1` is still accepted but never emitted, so no
  * buyer-facing URL carries the product name. Any other `frame` value is the

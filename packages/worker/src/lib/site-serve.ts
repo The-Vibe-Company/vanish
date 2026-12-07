@@ -119,7 +119,7 @@ async function serveFile(
   if (status === 404) headers.set('Vary', 'Accept');
   if (status === 404 || fallback) headers.set('Cache-Control', 'no-store');
 
-  const showcase = status === 200 ? await serveShowcase(c, site.presentation, headers) : null;
+  const showcase = status === 200 ? await serveShowcase(c, site.presentation, headers, { linkFrames: Boolean(site.user_id) }) : null;
   if (showcase) {
     // Only a stored page is wrapped, so the shell never frames a 404.
     if (!(await c.env.BUCKET.head(file.r2_key))) return null;

@@ -225,6 +225,8 @@ vanish sites extend tender-demo --until 2027-06-30
 vanish sites ls --expiring 30 --json
 ```
 
+`vanish sites extend` takes a channel, a site ID or a slug.
+
 `--until` keeps the demo available through the end of that date in UTC,
 including the final second. Vanish validates the date against your plan's retention limit (365 days from
 now on Pro) and reports the latest permitted date if the request exceeds it.
@@ -345,7 +347,7 @@ vanish sites info quiet-river-42                         # Presentation: desktop
 | `...?frame=desktop` | the page in a browser window |
 | `...?frame=0` | the plain page, even on a presented site (the older `?vanish-raw=1` still works but is never generated) |
 
-Any other `frame` value (`?frame=3`) is the page's own parameter and is left alone. The parameter stays in the address bar while the visitor browses inside the frame (and across same-site `target="_top"` links), and is never passed to the framed page, so a demo that reads its own query string (`?tab=2&frame=mobile` frames `?tab=2`, byte for byte) works unchanged. A phone, a link preview or a protected site's gate gets the URL as it is; after the gate, the visitor returns to the same link, query string included.
+Any other `frame` value (`?frame=3`) is the page's own parameter and is left alone. Sites published without an account are never framed: `?frame=<device>` is ignored there, as `--present` is. The parameter stays in the address bar while the visitor browses inside the frame (and across same-site `target="_top"` links), and is never passed to the framed page, so a demo that reads its own query string (`?tab=2&frame=mobile` frames `?tab=2`, byte for byte) works unchanged. A phone, a link preview or a protected site's gate gets the URL as it is; after the gate, the visitor returns to the same link, query string included.
 
 How it is served (same URL, same host, so access cookies and custom domains just work):
 

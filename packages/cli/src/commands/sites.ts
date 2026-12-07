@@ -164,7 +164,8 @@ export async function siteExtendCommand(id: string, options: JsonOptions & { day
 
   const client = authedClient(options);
   try {
-    const site = await client.patchSite(id, { days: options.days, until: options.until });
+    const { id: target } = await resolveSiteTarget(client, id);
+    const site = await client.patchSite(target, { days: options.days, until: options.until });
     if (options.json) {
       console.log(JSON.stringify(site, null, 2));
     } else {

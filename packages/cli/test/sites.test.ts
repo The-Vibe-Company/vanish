@@ -4,6 +4,8 @@ const mocks = vi.hoisted(() => ({
   loadConfig: vi.fn(),
   client: {
     getSiteFiles: vi.fn(),
+    getSiteChannel: vi.fn(),
+    patchSite: vi.fn(),
   },
 }));
 
@@ -12,12 +14,15 @@ vi.mock('../src/lib/config.js', () => ({
 }));
 
 vi.mock('../src/lib/api-client.js', () => ({
+  VanishApiError: class VanishApiError extends Error {
+    code?: string;
+  },
   VanishClient: vi.fn(function () {
     return mocks.client;
   }),
 }));
 
-const { siteVerifyCommand } = await import('../src/commands/sites.js');
+const { siteExtendCommand, siteVerifyCommand } = await import('../src/commands/sites.js');
 
 describe('siteVerifyCommand', () => {
   let logSpy: ReturnType<typeof vi.spyOn>;
@@ -103,5 +108,47 @@ describe('siteVerifyCommand', () => {
       }]),
     });
     expect(exitSpy).toHaveBeenCalledWith(1);
+  });
+});
+
+describe('siteExtendCommand', () => {
+  let logSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    mocks.loadConfig.mockReset();
+    mocks.client.getSiteChannel.mockReset();
+    mocks.client.patchSite.mockReset();
+    mocks.loadConfig.mockReturnValue({ api_url: 'https://vanish.test', api_key: 'vnsh_key' });
+    mocks.client.patchSite.mockResolvedValue({
+      id: 'site123',
+      url: 'https://site123.vanish.sh/',
+      expires_at: '2027-06-30T23:59:59.000Z',
+    });
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('extends the site a channel points at', async () => {
+    mocks.client.getSiteChannel.mockResolvedValue({
+      channel: 'tender-demo',
+      site: { id: 'site123', url: 'https://site123.vanish.sh/' },
+    });
+
+    await siteExtendCommand('tender-demo', { until: '2027-06-30', json: true });
+
+    expect(mocks.client.getSiteChannel).toHaveBeenCalledWith('tender-demo');
+    expect(mocks.client.patchSite).toHaveBeenCalledWith('site123', { days: undefined, until: '2027-06-30' });
+    expect(JSON.parse(String(logSpy.mock.calls[0][0]))).toMatchObject({ id: 'site123' });
+  });
+
+  it('falls back to the site ID or slug when no channel has that name', async () => {
+    mocks.client.getSiteChannel.mockResolvedValue(null);
+
+    await siteExtendCommand('quiet-river-42', { days: 90 });
+
+    expect(mocks.client.patchSite).toHaveBeenCalledWith('quiet-river-42', { days: 90, until: undefined });
   });
 });
