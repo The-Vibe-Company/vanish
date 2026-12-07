@@ -7,6 +7,22 @@ const DEFAULT_STRIPE_TIMEOUT_MS = 5_000;
 const STRIPE_LIST_PAGE_LIMIT = 100;
 const MAX_SUBSCRIPTION_LIST_PAGES = 20;
 
+/**
+ * Full list of Stripe webhook event types acted on by `POST /webhooks/stripe`.
+ * Single source of truth shared between the worker handler and the CI deploy
+ * script (`scripts/ensure-stripe-webhook-events.mjs`).
+ */
+export const STRIPE_WEBHOOK_EVENTS = [
+  'checkout.session.completed',
+  'customer.subscription.created',
+  'customer.subscription.updated',
+  'customer.subscription.deleted',
+  'invoice.paid',
+  'payment_intent.succeeded',
+] as const;
+
+export type StripeWebhookEventType = (typeof STRIPE_WEBHOOK_EVENTS)[number];
+
 export interface StripeSubscription {
   id: string;
   status: string;

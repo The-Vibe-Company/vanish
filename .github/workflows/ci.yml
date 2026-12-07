@@ -82,6 +82,7 @@ jobs:
           WORKER_ZONE_ID: ${{ steps.handoff-zone.outputs.zone_id }}
           ACCESS_SECRET: ${{ secrets.VANISH_ACCESS_SESSION_SECRET }}
           RESEND_KEY: ${{ secrets.RESEND_API_KEY }}
+          OPS_ALERT_EMAIL: ${{ secrets.OPS_ALERT_EMAIL }}
         run: |
           test -n "$CUSTOM_HOSTNAMES_API_TOKEN"
           test -n "$WORKER_ZONE_ID"
@@ -92,6 +93,10 @@ jobs:
           # Optional: email allowlists stay unavailable (503) until this secret exists.
           if [ -n "$RESEND_KEY" ]; then
             printf '%s' "$RESEND_KEY" | npx wrangler secret put RESEND_API_KEY
+          fi
+          # Optional: ops alert recipient for billing incidents (also recorded as ops_alert events).
+          if [ -n "$OPS_ALERT_EMAIL" ]; then
+            printf '%s' "$OPS_ALERT_EMAIL" | npx wrangler secret put OPS_ALERT_EMAIL
           fi
 
       - name: Deploy to Cloudflare
@@ -107,3 +112,18 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Sync Stripe webhook endpoint events
+        continue-on-error: true
+        run: |
+          if [ -z "$STRIPE_SECRET_KEY" ]; then
+            echo "::warning::STRIPE_SECRET_KEY is not set; skipping Stripe webhook event sync"
+            exit 0
+          fi
+          if ! node scripts/ensure-stripe-webhook-events.mjs; then
+            echo "::warning::Failed to sync Stripe webhook endpoint events; verify STRIPE_WEBHOOK_EVENTS are enabled in Stripe"
+            exit 1
+          fi
+        env:
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          BASE_URL: https://vanish.sh

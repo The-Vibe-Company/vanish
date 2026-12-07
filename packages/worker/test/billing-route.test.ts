@@ -2357,8 +2357,8 @@ describe('billing routes (organization billing)', () => {
       amount: 1000,
     });
     const sepaRow = sqlite.prepare(
-      "SELECT response_json FROM idempotency_keys WHERE scope = 'duplicate-subscription' AND idempotency_key = 'sub_sepa_1'",
-    ).get() as { response_json: string } | undefined;
+      "SELECT response_json, expires_at FROM idempotency_keys WHERE scope = 'duplicate-subscription' AND idempotency_key = 'sub_sepa_1'",
+    ).get() as { response_json: string; expires_at: string } | undefined;
     expect(sepaRow).toBeDefined();
     expect(JSON.parse(sepaRow!.response_json)).toMatchObject({
       state: 'needs_manual',
@@ -2366,14 +2366,41 @@ describe('billing routes (organization billing)', () => {
       invoice_id: 'in_sepa_1',
       payment_intent_id: 'pi_sepa_1',
     });
+    // Awaiting-settlement records must be retained for 90 days (not 30).
+    const expiresMs = Date.parse(sepaRow!.expires_at.replace(' ', 'T') + 'Z');
+    const daysUntilExpiry = (expiresMs - Date.now()) / (24 * 60 * 60 * 1000);
+    expect(daysUntilExpiry).toBeGreaterThan(85);
+    expect(daysUntilExpiry).toBeLessThanOrEqual(91);
+
+    // Durable ops_alert row is always recorded and surfaced via GET /api/stats (opsAlertsOpen).
+    const statsEnv: Env = { ...alertEnv, STATS_TOKEN: 'stats_test_token' };
+    const openOpsAlert = allEvents().find(e => e.id === 'ops_alert:refund_pending:org_acme:sub_sepa_1');
+    expect(openOpsAlert).toBeDefined();
+    expect(openOpsAlert?.name).toBe('ops_alert');
+    expect(JSON.parse(openOpsAlert!.properties)).toMatchObject({
+      kind: 'duplicate_subscription_refund_pending',
+      org_id: 'org_acme',
+      kept_subscription_id: 'sub_1',
+      duplicate_subscription_id: 'sub_sepa_1',
+      invoice_id: 'in_sepa_1',
+      amount: 1000,
+    });
+    const statsBeforeSettle = await (await request(statsEnv, '/api/stats', {
+      headers: { Authorization: 'Bearer stats_test_token' },
+    })).json() as { opsAlertsOpen: number };
+    expect(statsBeforeSettle.opsAlertsOpen).toBe(1);
+
     const sepaEmails = fakeStripe.emails.slice(emailsBeforeSepa);
     expect(sepaEmails).toHaveLength(2);
     expect(sepaEmails[0].to).toEqual(['ops@vanish.sh']);
     expect(sepaEmails[1].to).toEqual(['admin1@example.com', 'owner1@example.com']);
-    expect(sepaEmails[1].text).toMatch(/once the payment settles/i);
+    expect(sepaEmails[1].text).toMatch(/refunded as soon as the payment settles/i);
+    expect(sepaEmails[1].text).toMatch(/team has been notified/i);
+    expect(sepaEmails[1].text).not.toMatch(/automatically refund/i);
     expect(sepaEmails[1].text).not.toMatch(/no refund was needed/i);
 
-    // Later, SEPA settles and invoice.paid arrives -> automatically refunds with Idempotency-Key refund:sub_sepa_1!
+    // Later, SEPA settles and invoice.paid arrives -> automatically refunds with Idempotency-Key refund:sub_sepa_1
+    // and acknowledges the pending ops_alert row so opsAlertsOpen drops back to 0!
     const sepaInv = fakeStripe.invoices.find(i => i.id === 'in_sepa_1')!;
     sepaInv.status = 'paid';
     sepaInv.amount_paid = 1000;
@@ -2397,6 +2424,10 @@ describe('billing routes (organization billing)', () => {
       idempotencyKey: 'refund:sub_sepa_1',
     }));
     expect(allEvents().find(e => e.id === 'dup_refund:org_acme:sub_sepa_1')).toBeDefined();
+    const statsAfterSettle = await (await request(statsEnv, '/api/stats', {
+      headers: { Authorization: 'Bearer stats_test_token' },
+    })).json() as { opsAlertsOpen: number };
+    expect(statsAfterSettle.opsAlertsOpen).toBe(0);
 
     // 3) Delayed settlement via payment_intent.succeeded also triggers automatic refund.
     fakeStripe.addSubscription({ id: 'sub_sepa_2', status: 'active', customer: 'cus_acme' });
@@ -2518,6 +2549,67 @@ describe('billing routes (organization billing)', () => {
     expect(fakeStripe.emails).toHaveLength(2);
     expect(fakeStripe.emails[1].to).toEqual(['ops@vanish.sh']);
     expect(fakeStripe.emails[1].text).toContain('cancel_subscription');
+
+    // Both permanent failures also recorded durable ops_alert rows even if OPS_ALERT_EMAIL were unset.
+    const opsAlerts = allEvents().filter(e => e.name === 'ops_alert');
+    expect(opsAlerts.map(e => e.id)).toEqual([
+      'ops_alert:cancel_failed:org_acme:sub_stamp_400',
+      'ops_alert:cancel_failed:org_acme:sub_cancel_400',
+    ]);
+  });
+
+  it('records durable ops_alert rows and exposes them in GET /api/stats even when OPS_ALERT_EMAIL is unset', async () => {
+    const noOpsEmailEnv: Env = {
+      ...env,
+      OPS_ALERT_EMAIL: undefined,
+      STATS_TOKEN: 'stats_secret_token',
+    };
+    sqlite.prepare("UPDATE orgs SET plan = 'pro', stripe_customer_id = 'cus_acme', stripe_subscription_id = 'sub_1' WHERE id = 'org_acme'").run();
+    fakeStripe.addCustomer('cus_acme');
+    fakeStripe.addSubscription({ id: 'sub_1', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addSubscription({ id: 'sub_no_ops_email', status: 'active', customer: 'cus_acme' });
+    fakeStripe.addInvoice({
+      id: 'in_no_ops_email',
+      subscription: 'sub_no_ops_email',
+      status: 'paid',
+      amount_paid: 1000,
+      currency: 'eur',
+      payment_intent: 'pi_no_ops_email',
+    });
+    fakeStripe.failRefundError = {
+      status: 400,
+      code: 'charge_disputed',
+      message: 'Disputed charge',
+    };
+
+    expect((await sendSignedWebhook(noOpsEmailEnv, JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          metadata: { org_id: 'org_acme', vanish_tier: 'pro' },
+          customer: 'cus_acme',
+          subscription: 'sub_no_ops_email',
+        },
+      },
+    }))).status).toBe(200);
+
+    // No email sent (OPS_ALERT_EMAIL and RESEND_API_KEY unset), yet ops_alert is persisted and visible in /api/stats.
+    expect(fakeStripe.emails).toHaveLength(0);
+    const alertRow = allEvents().find(e => e.id === 'ops_alert:refund_failed:org_acme:sub_no_ops_email');
+    expect(alertRow).toBeDefined();
+    expect(JSON.parse(alertRow!.properties)).toMatchObject({
+      kind: 'duplicate_subscription_refund_failed',
+      org_id: 'org_acme',
+      kept_subscription_id: 'sub_1',
+      duplicate_subscription_id: 'sub_no_ops_email',
+      error_code: 'charge_disputed',
+    });
+
+    const statsRes = await request(noOpsEmailEnv, '/api/stats', {
+      headers: { Authorization: 'Bearer stats_secret_token' },
+    });
+    expect(statsRes.status).toBe(200);
+    expect(await statsRes.json()).toMatchObject({ opsAlertsOpen: 1 });
   });
 
   it('paginates customer subscriptions beyond 10 (and beyond 100) in the checkout guard', async () => {

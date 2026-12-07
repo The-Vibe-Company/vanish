@@ -7,6 +7,7 @@ interface Stats {
   new_users_7d: number;
   active_users_1d: number;
   active_users_7d: number;
+  opsAlertsOpen: number;
 }
 
 const stats = new Hono<{ Bindings: Env }>();
@@ -44,7 +45,14 @@ stats.get('/api/stats', async (c, next) => {
       COALESCE(SUM(EXISTS (
         SELECT 1 FROM api_keys ak WHERE ak.user_id = u.id
           AND julianday(ak.last_used_at) BETWEEN now - 7 AND now
-      )), 0) AS active_users_7d
+      )), 0) AS active_users_7d,
+      (
+        SELECT COUNT(*)
+        FROM events e
+        WHERE e.name = 'ops_alert'
+          AND json_extract(e.properties, '$.acknowledged_at') IS NULL
+          AND COALESCE(json_extract(e.properties, '$.acknowledged'), 0) = 0
+      ) AS opsAlertsOpen
     FROM users u CROSS JOIN clock
   `).bind(new Date().toISOString()).first<Stats>();
 

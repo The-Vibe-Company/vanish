@@ -66,7 +66,7 @@ describe('GET /api/stats', () => {
     expect(prepare).not.toHaveBeenCalled();
   });
 
-  it('returns exactly five integer zero counts for an empty database', async () => {
+  it('returns zero counts including opsAlertsOpen for an empty database', async () => {
     const response = await request(`Bearer ${env.STATS_TOKEN}`);
     expect(response.status).toBe(200);
     expect(response.headers.get('Content-Type')).toContain('application/json');
@@ -74,6 +74,7 @@ describe('GET /api/stats', () => {
     expect(await response.json()).toEqual({
       total_users: 0, new_users_1d: 0, new_users_7d: 0,
       active_users_1d: 0, active_users_7d: 0,
+      opsAlertsOpen: 0,
     });
   });
 
@@ -109,8 +110,25 @@ describe('GET /api/stats', () => {
     expect(body).toEqual({
       total_users: 7, new_users_1d: 2, new_users_7d: 4,
       active_users_1d: 2, active_users_7d: 4,
+      opsAlertsOpen: 0,
     });
     expect(Object.values(body).every(Number.isInteger)).toBe(true);
+    expect(prepare).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts unacknowledged ops_alert events in opsAlertsOpen and excludes acknowledged or other events', async () => {
+    db.prepare(`
+      INSERT INTO events (id, name, properties) VALUES
+        ('oa_open_1', 'ops_alert', '{"kind":"duplicate_subscription_refund_failed","org_id":"org_1"}'),
+        ('oa_open_2', 'ops_alert', '{"kind":"stripe_404_sanity_check_failed","org_id":"org_2"}'),
+        ('oa_ack_ts', 'ops_alert', '{"kind":"duplicate_subscription_refund_pending","acknowledged_at":"2026-10-19T11:00:00.000Z"}'),
+        ('oa_ack_bool', 'ops_alert', '{"kind":"duplicate_subscription_cancel_failed","acknowledged":true}'),
+        ('other_evt', 'upgrade_completed', '{"tier":"pro"}')
+    `).run();
+
+    const response = await request(`Bearer ${env.STATS_TOKEN}`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ opsAlertsOpen: 2 });
     expect(prepare).toHaveBeenCalledTimes(1);
   });
 
