@@ -269,10 +269,16 @@ Returns non-breaking fields such as:
   "fileCount": 3,
   "expires": "2026-05-12T10:30:00.000Z",
   "expiresInHours": 48,
+  "keepUntil": null,
   "tier": "free",
   "updateCommand": "vanish site ./demo --root index.html --update k8m2q9z4p1ad"
 }
 ```
+
+Publish and update (`vanish site --json`) and `vanish sites info --json`
+include a top-level `keepUntil`. It is an ISO date (`YYYY-MM-DD`) with
+`--until <date>`, an ISO UTC timestamp if saved as a timestamp, `"never"`
+for explicit indefinite retention, or `null` when no keep-until value is set.
 
 Agent-safe preflight:
 
@@ -485,7 +491,8 @@ and device class (mobile, tablet, desktop, other). It defaults to 30 days and
 caps the daily counts at 7 days on Free and 400 days on Pro, including today.
 The JSON response includes `daysRequested` and `daysApplied`. The CLI text
 output shows the applied window when the plan caps the request.
-The CLI resolves a site ID before checking for a channel with the same name.
+The CLI checks for a channel in the active organization first, then tries the
+reference as a site ID or slug.
 Days with no visits are omitted from the JSON `byDay` array. The first and last
 timestamps cover the lifetime of the site. The `GET /sites` list includes a
 `visits` summary with a total for the tier's full window and the last visit time.
@@ -552,6 +559,13 @@ vanish collection add directions-ft siteD --label "Bold"
 vanish collection rm directions-ft siteB
 vanish collection delete directions-ft
 ```
+
+In `vanish collection create` and `vanish collection add`, refer to sites
+by channel, ID, slug, or URL. A matching channel in the active organization
+takes precedence over a site ID or slug with the same name. For direct API
+requests, supply a site ID, slug, or URL in `POST /collections` or the `add`
+field of `PATCH /collections/:id`. Unknown sites and sites outside the active
+organization both return HTTP 404 with `site_not_found`.
 
 Collections require authentication, belong to the active organization, and can only include published sites owned by that organization (up to 24 sites per collection; up to 3 active collections on Free, 50 on Pro, and 1,000 on Unlimited). Protected member sites appear as locked cards linking to each site's own gate, expired member sites render as expired cards, empty collections expire after 24 hours, and non-empty collections expire (`410`) when their last site expires. Deleted or expired collection slugs remain tombstoned for other organizations for 30 days.
 

@@ -334,7 +334,7 @@ describe('collections routes and host gallery', () => {
     const addRes = await fetchWorker(`/collections/${created.id}`, {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${proKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ add: [{ site: siteA.id, label: 'Re-added A' }] }),
+      body: JSON.stringify({ add: [{ site: siteA.slug, label: 'Re-added A' }] }),
     });
     expect(addRes.status).toBe(200);
     const afterAdd = await addRes.json() as typeof created;
@@ -373,24 +373,6 @@ describe('collections routes and host gallery', () => {
     expect(unauth.status).toBe(401);
     expect(await unauth.json()).toMatchObject({ code: 'auth_required' });
 
-    // Foreign site refused on create
-    const foreignCreate = await fetchWorker('/collections', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${ownerKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'Sneaky', sites: [ownerSite.id, otherSite.id] }),
-    });
-    expect(foreignCreate.status).toBe(403);
-    expect(await foreignCreate.json()).toMatchObject({ code: 'site_not_owned' });
-
-    // Anonymous site refused on create
-    const anonCreate = await fetchWorker('/collections', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${ownerKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'Anon', sites: [anonSite.id] }),
-    });
-    expect(anonCreate.status).toBe(403);
-    expect(await anonCreate.json()).toMatchObject({ code: 'site_not_owned' });
-
     // Owner creates valid collection
     const createdRes = await fetchWorker('/collections', {
       method: 'POST',
@@ -400,14 +382,29 @@ describe('collections routes and host gallery', () => {
     expect(createdRes.status).toBe(201);
     const created = await createdRes.json() as { id: string };
 
-    // Foreign site refused on PATCH add
-    const foreignAdd = await fetchWorker(`/collections/${created.id}`, {
-      method: 'PATCH',
-      headers: { Authorization: `Bearer ${ownerKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ add: [otherSite.id] }),
-    });
-    expect(foreignAdd.status).toBe(403);
-    expect(await foreignAdd.json()).toMatchObject({ code: 'site_not_owned' });
+    for (const [ref, identifier] of [
+      ['missing-site', 'missing-site'],
+      [otherSite.id, otherSite.id],
+      [otherSite.slug, otherSite.slug],
+      [otherSite.url, otherSite.slug],
+      [anonSite.id, anonSite.id],
+    ]) {
+      for (const [path, method, body] of [
+        ['/collections', 'POST', { title: 'Unavailable site', sites: [ref] }],
+        [`/collections/${created.id}`, 'PATCH', { add: [ref] }],
+      ] as const) {
+        const unavailable = await fetchWorker(path, {
+          method,
+          headers: { Authorization: `Bearer ${ownerKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        expect(unavailable.status).toBe(404);
+        expect(await unavailable.json()).toMatchObject({
+          code: 'site_not_found',
+          message: `Site not found: ${identifier}`,
+        });
+      }
+    }
 
     // Foreign user (outsider in another org) gets 404 (matching routes/sites.ts on main)
     expect((await fetchWorker(`/collections/${created.id}`, { headers: { Authorization: `Bearer ${otherKey}` } })).status).toBe(404);
@@ -1094,8 +1091,8 @@ describe('collections routes and host gallery', () => {
       headers: { Authorization: `Bearer ${aliceKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ add: [outsiderSite.id] }),
     });
-    expect(addOutsiderSite.status).toBe(403);
-    expect(await addOutsiderSite.json()).toMatchObject({ code: 'site_not_owned' });
+    expect(addOutsiderSite.status).toBe(404);
+    expect(await addOutsiderSite.json()).toMatchObject({ code: 'site_not_found' });
 
     // Bob (colleague in the same org) sees the collection in GET /collections, reads it, patches it, and deletes it
     const bobList = await fetchWorker('/collections', { headers: { Authorization: `Bearer ${bobKey}` } });
@@ -1134,7 +1131,7 @@ describe('collections routes and host gallery', () => {
       method: 'POST',
       headers: { Authorization: `Bearer ${outsiderKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'Steal', sites: [aliceSite.id] }),
-    })).status).toBe(403);
+    })).status).toBe(404);
 
     // Bob deletes the org's collection -> within 30d tombstone, outsider is blocked (409) while Alice (same org!) can reclaim it
     expect((await fetchWorker(`/collections/${created.id}`, {

@@ -1,0 +1,59 @@
+name: Custom domains diagnose
+
+# Manual, read-only by default: prints how custom hostnames are routed to the Worker.
+on:
+  workflow_dispatch:
+    inputs:
+      hostname:
+        description: Custom hostname to inspect (optional)
+        required: false
+        type: string
+      ensure_route:
+        description: Create the catch-all Worker route for custom hostnames if it is missing
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_HOSTNAMES_TOKEN: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      HOSTNAME_INPUT: ${{ inputs.hostname }}
+      ENSURE_ROUTE: ${{ inputs.ensure_route }}
+    steps:
+      - name: Inspect zone routing
+        run: |
+          set -u
+          A=https://api.cloudflare.com/client/v4
+          cf() { curl -sS -H "Authorization: Bearer $1" -H 'Content-Type: application/json' "${@:2}"; }
+          ZID=$(cf "$CF_HOSTNAMES_TOKEN" "$A/zones?name=vanish.sh" | jq -r '.result[0].id // empty')
+          [ -n "$ZID" ] || { echo "zone vanish.sh not visible"; exit 1; }
+          echo "## Worker routes"
+          cf "$CF_TOKEN" "$A/zones/$ZID/workers/routes" | jq -c '{success, routes:[.result[]? | {pattern, script}], errors:[.errors[]?.message]}'
+          echo "## Worker custom domains"
+          cf "$CF_TOKEN" "$A/accounts/$CF_ACCOUNT/workers/domains" | jq -c '{success, domains:[.result[]? | {hostname, service}], errors:[.errors[]?.message]}'
+          echo "## Fallback origin"
+          cf "$CF_HOSTNAMES_TOKEN" "$A/zones/$ZID/custom_hostnames/fallback_origin" | jq -c '{success, origin:.result.origin, status:.result.status, errors:[.errors[]?.message]}'
+          echo "## DNS records for fallback"
+          cf "$CF_TOKEN" "$A/zones/$ZID/dns_records?name=fallback.vanish.sh" | jq -c '{success, records:[.result[]? | {type, name, content, proxied}], errors:[.errors[]?.message]}'
+          if [ -n "${HOSTNAME_INPUT:-}" ]; then
+            echo "## Custom hostname $HOSTNAME_INPUT"
+            cf "$CF_HOSTNAMES_TOKEN" "$A/zones/$ZID/custom_hostnames?hostname=$HOSTNAME_INPUT" | jq -c '{success, hosts:[.result[]? | {hostname, status, ssl:.ssl.status, origin:.custom_origin_server}], errors:[.errors[]?.message]}'
+          fi
+          if [ "${ENSURE_ROUTE:-false}" = "true" ]; then
+            echo "## Ensure catch-all route"
+            SCRIPT=$(cf "$CF_TOKEN" "$A/zones/$ZID/workers/routes" | jq -r '[.result[]? | select(.pattern|test("vanish\\.sh")) | .script][0] // empty')
+            HAS=$(cf "$CF_TOKEN" "$A/zones/$ZID/workers/routes" | jq -r '[.result[]? | select(.pattern=="*/*")] | length')
+            if [ "$HAS" = "0" ] && [ -n "$SCRIPT" ]; then
+              cf "$CF_TOKEN" -X POST "$A/zones/$ZID/workers/routes" -d "$(jq -n --arg s "$SCRIPT" '{pattern:"*/*", script:$s}')" | jq -c '{success, route:.result, errors:[.errors[]?.message]}'
+            else
+              echo "nothing to do (has=$HAS script=$SCRIPT)"
+            fi
+          fi

@@ -1,5 +1,6 @@
 import { loadConfig } from '../lib/config.js';
-import { VanishApiError, VanishClient, type SiteVisits } from '../lib/api-client.js';
+import { VanishClient, type SiteVisits } from '../lib/api-client.js';
+import { resolveSiteTarget } from '../lib/site-target.js';
 import { fail, failWithUnknownError } from '../lib/output.js';
 
 export async function siteVisitsCommand(site: string, options: { days: string; json?: boolean }): Promise<void> {
@@ -15,7 +16,8 @@ export async function siteVisitsCommand(site: string, options: { days: string; j
 
   const client = new VanishClient(config);
   try {
-    const visits = await resolveSiteVisits(client, site, days);
+    const { id } = await resolveSiteTarget(client, site);
+    const visits = await client.getSiteVisits(id, days);
     if (options.json) {
       console.log(JSON.stringify(visits, null, 2));
       return;
@@ -32,17 +34,6 @@ export async function siteVisitsCommand(site: string, options: { days: string; j
     console.log(`Last visit:  ${visits.lastVisitAt ?? 'none'}`);
   } catch (error) {
     failWithUnknownError(error, options, 'Failed to get site visits');
-  }
-}
-
-async function resolveSiteVisits(client: VanishClient, site: string, days: number): Promise<SiteVisits> {
-  try {
-    return await client.getSiteVisits(site, days);
-  } catch (error) {
-    if (!(error instanceof VanishApiError) || error.code !== 'site_not_found') throw error;
-    const channel = await client.getSiteChannel(site);
-    if (!channel) throw error;
-    return client.getSiteVisits(channel.site.id, days);
   }
 }
 

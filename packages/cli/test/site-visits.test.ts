@@ -28,7 +28,7 @@ describe('sites visits', () => {
     vi.restoreAllMocks();
   });
 
-  it('prefers the exact site ID when a channel with the same name exists', async () => {
+  it('prefers the channel when a site with the same reference exists', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const fetchMock = vi.fn(async (url: string) => {
       if (url === `${API_URL}/sites/${TARGET}/visits?days=30`) return Response.json(EMPTY);
@@ -40,28 +40,27 @@ describe('sites visits', () => {
 
     await siteVisitsCommand(TARGET, { days: '30', json: true });
 
-    expect(fetchMock).toHaveBeenCalledOnce();
-    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify(EMPTY, null, 2));
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      `${API_URL}/sites/channels/${TARGET}`,
+      `${API_URL}/sites/${CHANNEL_SITE}/visits?days=30`,
+    ]);
+    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify(VISITED, null, 2));
   });
 
-  it('looks up an owned channel when no site matches directly', async () => {
+  it('falls back to a direct site reference when no channel matches', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const fetchMock = vi.fn(async (url: string) => {
-      if (url === `${API_URL}/sites/demo-channel/visits?days=14`) {
-        return Response.json({ code: 'site_not_found', error: 'Site not found' }, { status: 404 });
-      }
-      if (url === `${API_URL}/sites/channels/demo-channel`) return Response.json({ site: { id: CHANNEL_SITE } });
-      if (url === `${API_URL}/sites/${CHANNEL_SITE}/visits?days=14`) return Response.json(VISITED);
+      if (url === `${API_URL}/sites/channels/demo-site`) return new Response(null, { status: 404 });
+      if (url === `${API_URL}/sites/demo-site/visits?days=14`) return Response.json(VISITED);
       throw new Error(`Unexpected request: ${url}`);
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    await siteVisitsCommand('demo-channel', { days: '14', json: true });
+    await siteVisitsCommand('demo-site', { days: '14', json: true });
 
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      `${API_URL}/sites/demo-channel/visits?days=14`,
-      `${API_URL}/sites/channels/demo-channel`,
-      `${API_URL}/sites/${CHANNEL_SITE}/visits?days=14`,
+      `${API_URL}/sites/channels/demo-site`,
+      `${API_URL}/sites/demo-site/visits?days=14`,
     ]);
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify(VISITED, null, 2));
   });
@@ -72,7 +71,9 @@ describe('sites visits', () => {
   ])('reports the plan cap in text only when requested $daysRequested differs from applied $daysApplied',
     async ({ daysRequested, daysApplied, note }) => {
       const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ...EMPTY, daysRequested, daysApplied })));
+      vi.stubGlobal('fetch', vi.fn()
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockResolvedValueOnce(Response.json({ ...EMPTY, daysRequested, daysApplied })));
 
       await siteVisitsCommand(TARGET, { days: String(daysRequested) });
 

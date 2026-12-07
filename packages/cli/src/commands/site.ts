@@ -361,6 +361,7 @@ export async function siteCommand(folder: string, options: SiteOptions): Promise
       access,
       version: published.version,
       presentation: published.settings?.presentation ?? presentation,
+      keepUntil: published.settings?.keepUntil ?? null,
       updateCommand: canManageSite
         ? buildUpdateCommand(folder, rootPath, published.id)
         : undefined,
