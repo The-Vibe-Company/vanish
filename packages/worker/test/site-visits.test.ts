@@ -137,7 +137,7 @@ describe('site visit reporting', () => {
     });
   });
 
-  it('treats ?frame=0 as the raw switch only on presented sites, and skips only the shell\'s own fallback', async () => {
+  it('treats ?frame=0 as the raw switch on every site, and skips only the shell\'s own fallback', async () => {
     const withFetch = (extra: Record<string, string>) => {
       const headers = navigation();
       for (const [name, value] of Object.entries(extra)) headers.set(name, value);
@@ -146,11 +146,14 @@ describe('site visit reporting', () => {
     const typed = { 'Sec-Fetch-Site': 'none', 'Sec-Fetch-User': '?1' };
     const scripted = { 'Sec-Fetch-Site': 'same-origin' };
 
-    // No presentation: `frame` is the demo's own parameter, every navigation counts.
+    // No stored presentation: a ?frame=mobile link frames it, so the shell's own switch to
+    // ?frame=0 is skipped here too; a typed or shared ?frame=0 link still counts.
     expect(await (await request('/s/demo/?frame=0', withFetch(typed))).text()).toBe(HTML);
+    expect(await (await request('/s/demo/?frame=mobile', withFetch(typed))).text()).toContain('data-vanish-showcase');
+    expect(await (await request('/s/demo/', withFetch({ 'Sec-Fetch-Dest': 'iframe', 'Sec-Fetch-Site': 'same-origin' }))).text()).toBe(HTML);
     expect(await (await request('/s/demo/?frame=0', withFetch(scripted))).text()).toBe(HTML);
     expect(await (await request('/s/demo/?vanish-raw=1', withFetch(scripted))).text()).toBe(HTML);
-    expect(await (await report()).json()).toMatchObject({ total: 3 });
+    expect(await (await report()).json()).toMatchObject({ total: 2 });
 
     seedSite('shown', 'owner');
     sqlite.prepare("INSERT INTO site_settings (site_id, presentation) VALUES ('shown', 'mobile')").run();

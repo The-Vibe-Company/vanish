@@ -3,7 +3,9 @@ import { fail, type JsonErrorOptions } from './output.js';
 
 export const PRESENTATIONS: readonly Presentation[] = ['none', 'mobile', 'tablet', 'desktop'];
 
-export const PRESENTATION_HELP = 'Present the site in a device frame on large screens: none, mobile, tablet, or desktop';
+export const PRESENTATION_HELP = 'Opt in to a device frame on large screens: none, mobile, tablet, or desktop '
+  + '(new sites default to none; updates keep the stored value). '
+  + 'Any link can also add ?frame=mobile|tablet|desktop for that visit, or ?frame=0 for the plain page';
 
 /** Validates a `--present` / `sites present` value, exiting with a stable code when invalid. */
 export function parsePresentation(value: string, options: JsonErrorOptions): Presentation {

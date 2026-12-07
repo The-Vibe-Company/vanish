@@ -1,9 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
-import jsQR from 'jsqr';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/lib/api-key.js';
-import { encodeQr, qrSvg } from '../src/lib/qr.js';
 import { FRAME_BUST_PATTERN, isDocumentNavigation, pickLocale } from '../src/lib/showcase.js';
 import type { Env, Tier } from '../src/types.js';
 import { createSqliteD1 } from './helpers/sqlite-d1.js';
@@ -74,6 +72,9 @@ describe('presentation showcase', () => {
       expect(html).not.toMatch(/Vanish/);
       expect(html).not.toMatch(/\bdemo\b/i);
       expect(html).not.toMatch(/<script[^>]+src=|<link[^>]+href="https?:/i);
+      // Only the device and the page: no toolbar, switcher, QR code or full-screen control.
+      expectNoControls(html);
+      expect(configOf(html)).toMatchObject({ mode: 'mobile', linkMode: null });
 
       const page = await request(`/s/${site.id}/`, { headers: iframeLoad() });
       expect(page.status).toBe(200);
@@ -232,37 +233,18 @@ describe('presentation showcase', () => {
       expect(await (await request(`/s/${site.id}/`, { headers: navigation() })).text()).toBe(INDEX_HTML);
     });
 
-    it('localises the chrome from Accept-Language', async () => {
+    it('localises the frame title from Accept-Language', async () => {
       const site = await publishDemo({ presentation: 'mobile' });
       const fr = await (await request(`/s/${site.id}/`, { headers: navigation({ 'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8' }) })).text();
       expect(fr).toContain('<html lang="fr"');
-      expect(fr).toContain('Ouvrir sur mon téléphone');
-      expect(fr).toContain('Plein écran');
       expect(fr).toContain('title="Aperçu de la page"');
+      expect(fr).toContain('Ouvrir la page');
+      expectNoControls(fr);
 
       const en = await (await request(`/s/${site.id}/`, { headers: navigation({ 'Accept-Language': 'de-DE,en;q=0.5' }) })).text();
       expect(en).toContain('<html lang="en"');
-      expect(en).toContain('Open on my phone');
-    });
-
-    it('embeds a server-side QR code that decodes to the raw URL', async () => {
-      const site = await publishDemo({ presentation: 'mobile' });
-      const html = await (await request(`/s/${site.id}/about.html`, { headers: navigation() })).text();
-      const svg = html.match(/<div class="qr-code">(<svg[\s\S]*?<\/svg>)<\/div>/)?.[1];
-      expect(svg).toBeDefined();
-      // The clean URL: a real phone gets the page itself anyway.
-      expect(decodeSvgQr(svg!)).toBe(`http://localhost:8787/s/${site.id}/about.html`);
-      expect(html).not.toContain('vanish-raw');
-    });
-
-    it('keeps the QR scannable for long URLs and never fails the navigation', async () => {
-      const site = await publishDemo({ presentation: 'mobile' });
-      const longQuery = `?state=${'x'.repeat(3000)}`;
-      const response = await request(`/s/${site.id}/about.html${longQuery}`, { headers: navigation() });
-      expect(response.status).toBe(200);
-      const html = await response.text();
-      const svg = html.match(/<div class="qr-code">(<svg[\s\S]*?<\/svg>)<\/div>/)![1];
-      expect(decodeSvgQr(svg)).toBe(`http://localhost:8787/s/${site.id}/about.html`);
+      expect(en).toContain('title="Page preview"');
+      expectNoControls(en);
     });
 
     it('serves the page itself to link-preview bots', async () => {
@@ -335,18 +317,159 @@ describe('presentation showcase', () => {
       expect(subHtml.replace(/data-vanish-showcase/g, '').replace(new RegExp(`${site.slug}\\.vanish\\.sh`, 'g'), '')).not.toMatch(/vanish/i);
       expect(subHtml).toContain(`<span id="vs-address">${site.slug}.vanish.sh/?step=2&amp;frame=0x</span>`);
       expect(subHtml).toContain('<a href="/?step=2&amp;frame=0x&amp;frame=0">');
-      const subSvg = subHtml.match(/<div class="qr-code">(<svg[\s\S]*?<\/svg>)<\/div>/)![1];
-      expect(decodeSvgQr(subSvg)).toBe(`https://${site.slug}.vanish.sh/?step=2&frame=0x`);
 
       const custom = await fetchWith(hosted, 'https://demo.client.example/about.html', navigation({ Host: 'demo.client.example' }));
       const html = await custom.text();
       expect(html).toContain('data-vanish-showcase');
-      const svg = html.match(/<div class="qr-code">(<svg[\s\S]*?<\/svg>)<\/div>/)![1];
-      expect(decodeSvgQr(svg)).toBe('https://demo.client.example/about.html');
       expect(html).toContain('<span id="vs-address">demo.client.example/about.html</span>');
 
       const customFrame = await fetchWith(hosted, 'https://demo.client.example/about.html', iframeLoad({ Host: 'demo.client.example' }));
       expect(await customFrame.text()).toBe(ABOUT_HTML);
+    });
+  });
+
+  describe('opt-in frames', () => {
+    it('serves a site published without --present as the plain page, with or without a query string', async () => {
+      const site = await publishDemo({});
+      const settings = await (await api(`/sites/${site.id}`)).json() as { settings: { presentation: string } };
+      expect(settings.settings.presentation).toBe('none');
+
+      for (const path of ['/', '/?tab=2', '/about.html?step=2&utm_source=mail', '/?frame=3']) {
+        const page = await request(`/s/${site.id}${path}`, { headers: navigation() });
+        expect(page.status).toBe(200);
+        expect(page.headers.get('Vary')).toBeNull();
+        expect(page.headers.get('X-Vanish-Presentation')).toBeNull();
+        expect(await page.text()).not.toContain('data-vanish-showcase');
+      }
+    });
+
+    it('frames any site for a ?frame=mobile|tablet|desktop link, with no controls', async () => {
+      const site = await publishDemo({});
+      for (const device of ['mobile', 'tablet', 'desktop'] as const) {
+        const shell = await request(`/s/${site.id}/?tab=2&frame=${device}`, { headers: navigation() });
+        expect(shell.status).toBe(200);
+        expect(shell.headers.get('X-Vanish-Presentation')).toBe(device);
+        expect(shell.headers.get('Cache-Control')).toBe('private, no-store');
+        const html = await shell.text();
+        expect(html).toContain(`data-mode="${device}"`);
+        expectNoControls(html);
+        // The address bar keeps ?frame=<device> while browsing; the framed page never sees it.
+        expect(configOf(html)).toMatchObject({ mode: device, linkMode: device, rawParam: 'frame', switchValues: ['0', 'mobile', 'tablet', 'desktop'] });
+        expect(html).toContain(`<span id="vs-address">localhost:8787/s/${site.id}/?tab=2</span>`);
+        expect(html).toContain(`<a href="/s/${site.id}/?tab=2&amp;frame=0">`);
+      }
+
+      // The framed page keeps the demo's own query string, without our switch.
+      const framed = await request(`/s/${site.id}/?tab=2`, { headers: iframeLoad() });
+      expect(await framed.text()).toBe(INDEX_HTML);
+    });
+
+    it('serves the page for ?frame=0, legacy ?vanish-raw=1 and unknown frame values', async () => {
+      const site = await publishDemo({});
+      for (const path of ['/?frame=0', '/?frame=mobile&frame=0', '/?vanish-raw=1&frame=desktop', '/?frame=x', '/?frame=Mobile']) {
+        const page = await request(`/s/${site.id}${path}`, { headers: navigation() });
+        expect(await page.text()).toBe(INDEX_HTML);
+      }
+      // Scripts, fetch() and the framed page itself are never wrapped, whatever the link says.
+      expect(await (await request(`/s/${site.id}/app.js?frame=mobile`, { headers: navigation() })).text()).toBe(APP_JS);
+      expect(await (await request(`/s/${site.id}/?frame=mobile`, { headers: { 'Sec-Fetch-Dest': 'empty', Accept: 'text/html' } })).text()).toBe(INDEX_HTML);
+      const iframe = await request(`/s/${site.id}/?frame=mobile`, { headers: iframeLoad() });
+      expect(await iframe.text()).toBe(INDEX_HTML);
+      expect(iframe.headers.get('Vary')).toBe('Sec-Fetch-Dest');
+    });
+
+    it('never frames on a phone, and only the phone frame on a tablet, whatever the link says', async () => {
+      const site = await publishDemo({});
+      for (const device of ['mobile', 'tablet', 'desktop']) {
+        expect(await (await request(`/s/${site.id}/?frame=${device}`, { headers: navigation({ 'User-Agent': IPHONE_UA }) })).text()).toBe(INDEX_HTML);
+        expect(await (await request(`/s/${site.id}/?frame=${device}`, { headers: navigation({ 'Sec-CH-UA-Mobile': '?1' }) })).text()).toBe(INDEX_HTML);
+      }
+      expect(await (await request(`/s/${site.id}/?frame=tablet`, { headers: navigation({ 'User-Agent': IPAD_UA }) })).text()).toBe(INDEX_HTML);
+      expect(await (await request(`/s/${site.id}/?frame=desktop`, { headers: navigation({ 'User-Agent': IPAD_UA }) })).text()).toBe(INDEX_HTML);
+      expect(await (await request(`/s/${site.id}/?frame=mobile`, { headers: navigation({ 'User-Agent': IPAD_UA }) })).text()).toContain('data-mode="mobile"');
+      // Link previews and bots get the page too.
+      expect(await (await request(`/s/${site.id}/?frame=mobile`, { headers: navigation({ 'User-Agent': 'Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)' }) })).text()).toBe(INDEX_HTML);
+    });
+
+    it('lets the link win over the stored presentation', async () => {
+      const site = await publishDemo({ presentation: 'mobile' });
+      const stored = await (await request(`/s/${site.id}/`, { headers: navigation() })).text();
+      expect(stored).toContain('data-mode="mobile"');
+      expectNoControls(stored);
+
+      const desktop = await (await request(`/s/${site.id}/about.html?frame=desktop`, { headers: navigation() })).text();
+      expect(desktop).toContain('data-mode="desktop"');
+      expect(configOf(desktop)).toMatchObject({ mode: 'desktop', linkMode: 'desktop' });
+      expect(desktop).toContain(`<span id="vs-address">localhost:8787/s/${site.id}/about.html</span>`);
+
+      expect(await (await request(`/s/${site.id}/?frame=0`, { headers: navigation() })).text()).toBe(INDEX_HTML);
+      // An unknown value is the page's own: the stored setting applies.
+      expect(await (await request(`/s/${site.id}/?frame=x`, { headers: navigation() })).text()).toContain('data-mode="mobile"');
+      // On a phone the stored setting and the link both give way to the page.
+      expect(await (await request(`/s/${site.id}/?frame=desktop`, { headers: navigation({ 'User-Agent': IPHONE_UA }) })).text()).toBe(INDEX_HTML);
+    });
+
+    it('keeps the access gate first for framed links', async () => {
+      const site = await publishDemo({}, { mode: 'password', password: 'jury-password' });
+      const gate = await request(`/s/${site.id}/?frame=mobile`, { headers: navigation() });
+      expect(gate.status).toBe(401);
+      expect(await gate.text()).not.toContain('data-vanish-showcase');
+    });
+
+    it('counts one visit per human visit in every mode', async () => {
+      const site = await publishDemo({});
+      const visits = () => (sqlite.prepare('SELECT COALESCE(SUM(visits), 0) AS n FROM site_visits WHERE site_id = ?').get(site.id) as { n: number }).n;
+
+      // Plain page.
+      await request(`/s/${site.id}/`, { headers: navigation() });
+      expect(visits()).toBe(1);
+
+      // Framed by the link: the shell is the visit, the framed page loads are not.
+      for (const device of ['mobile', 'tablet', 'desktop']) {
+        await request(`/s/${site.id}/?tab=2&frame=${device}`, { headers: navigation() });
+        await request(`/s/${site.id}/?tab=2`, { headers: iframeLoad({ 'Sec-Fetch-Site': 'same-origin' }) });
+        await request(`/s/${site.id}/about.html`, { headers: iframeLoad({ 'Sec-Fetch-Site': 'same-origin' }) });
+      }
+      expect(visits()).toBe(4);
+
+      // The shell's own switch to the page (hidden page, loop guard) is not a second visit.
+      expect(await (await request(`/s/${site.id}/?tab=2&frame=0`, { headers: navigation({ 'Sec-Fetch-Site': 'same-origin' }) })).text()).toBe(INDEX_HTML);
+      expect(visits()).toBe(4);
+      // A ?frame=0 link opened from elsewhere is a real visit.
+      await request(`/s/${site.id}/?frame=0`, { headers: navigation({ 'Sec-Fetch-Site': 'cross-site' }) });
+      expect(visits()).toBe(5);
+
+      // Stored presentation: same rule.
+      const presented = await publishDemo({ presentation: 'tablet' });
+      await request(`/s/${presented.id}/`, { headers: navigation() });
+      await request(`/s/${presented.id}/`, { headers: iframeLoad({ 'Sec-Fetch-Site': 'same-origin' }) });
+      await request(`/s/${presented.id}/?frame=desktop`, { headers: navigation() });
+      await request(`/s/${presented.id}/`, { headers: iframeLoad({ 'Sec-Fetch-Site': 'same-origin' }) });
+      const presentedVisits = sqlite.prepare('SELECT COALESCE(SUM(visits), 0) AS n FROM site_visits WHERE site_id = ?').get(presented.id);
+      expect(presentedVisits).toEqual({ n: 2 });
+    });
+
+    it('never sets a presentation implicitly: replacement publishes keep the stored value', async () => {
+      // First publish to a channel without --present: plain page.
+      const plain = await publishDemo({}, undefined, 'plain-channel');
+      expect(await settingsOf(plain.id)).toMatchObject({ presentation: 'none' });
+      expect(await (await request(`/s/${plain.id}/`, { headers: navigation() })).text()).toBe(INDEX_HTML);
+      // Republishing the channel (a replacement) without --present, even with routing settings, keeps none.
+      await replaceDemo(plain.id, {});
+      await replaceDemo(plain.id, { settings: { cleanUrls: true } });
+      expect(await settingsOf(plain.id)).toMatchObject({ presentation: 'none' });
+      expect(await (await request(`/s/${plain.id}/`, { headers: navigation() })).text()).toBe(INDEX_HTML);
+
+      // A stored presentation survives an update without --present, and is never reset or invented.
+      const shown = await publishDemo({ presentation: 'tablet' }, undefined, 'shown-channel');
+      await replaceDemo(shown.id, {});
+      await replaceDemo(shown.id, { settings: { spaFallback: false } });
+      expect(await settingsOf(shown.id)).toMatchObject({ presentation: 'tablet' });
+      expect(await (await request(`/s/${shown.id}/`, { headers: navigation() })).text()).toContain('data-mode="tablet"');
+      // Only an explicit value changes it.
+      await replaceDemo(shown.id, { settings: { presentation: 'none' } });
+      expect(await settingsOf(shown.id)).toMatchObject({ presentation: 'none' });
+      expect(await (await request(`/s/${shown.id}/`, { headers: navigation() })).text()).toBe(INDEX_HTML);
     });
   });
 
@@ -430,13 +553,6 @@ describe('presentation showcase', () => {
       expect(pickLocale('es')).toBe('en');
     });
 
-    it('encodes QR codes that a real decoder reads back, across versions', () => {
-      for (const length of [1, 20, 60, 140, 400, 1200]) {
-        const text = `https://x.example/é?frame=0#${'a'.repeat(length)}`;
-        expect(decodeSvgQr(qrSvg(text))).toBe(text);
-      }
-      expect(encodeQr('https://abc.vanish.sh/').size).toBe(25);
-    });
   });
 
   async function publishDemo(
@@ -486,6 +602,38 @@ describe('presentation showcase', () => {
     return { id: draft.id, slug: draft.slug };
   }
 
+  async function settingsOf(id: string) {
+    return ((await (await api(`/sites/${id}`)).json()) as { settings: Record<string, unknown> }).settings;
+  }
+
+  async function replaceDemo(id: string, body: Record<string, unknown>, key: string = FREE_KEY) {
+    const created = await api(`/sites/${id}/replacements`, {
+      method: 'POST',
+      key,
+      body: { rootPath: 'index.html', fileCount: 1, totalBytes: Buffer.byteLength(INDEX_HTML) },
+    });
+    expect(created.status).toBe(201);
+    const draft = await created.json() as { id: string; token: string };
+    const uploaded = await request(`/sites/${draft.id}/files?path=index.html`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${key}`,
+        'X-Site-Token': draft.token,
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(Buffer.byteLength(INDEX_HTML)),
+      },
+      body: INDEX_HTML,
+    });
+    expect(uploaded.status).toBe(200);
+    const published = await api(`/sites/${id}/replacements/${draft.id}/publish`, {
+      method: 'POST',
+      key,
+      headers: { 'X-Site-Token': draft.token },
+      body,
+    });
+    expect(published.status).toBe(200);
+  }
+
   async function api(
     path: string,
     options: { method?: string; headers?: Record<string, string>; body?: unknown; key?: string | null } = {},
@@ -518,22 +666,17 @@ describe('presentation showcase', () => {
 
 });
 
-/** Rasterises the module path of an inline QR SVG and decodes it with jsQR. */
-function decodeSvgQr(svg: string): string | null {
-  const dim = Number(svg.match(/viewBox="0 0 (\d+) \1"/)![1]);
-  const d = svg.match(/ d="([^"]+)"/)![1];
-  const scale = 4;
-  const width = dim * scale;
-  const pixels = new Uint8ClampedArray(width * width * 4).fill(255);
-  for (const [, x, y, w] of d.matchAll(/M(\d+) (\d+)h(\d+)v1h-\d+z/g)) {
-    for (let py = Number(y) * scale; py < (Number(y) + 1) * scale; py++) {
-      for (let px = Number(x) * scale; px < (Number(x) + Number(w)) * scale; px++) {
-        const i = (py * width + px) * 4;
-        pixels[i] = pixels[i + 1] = pixels[i + 2] = 0;
-      }
-    }
-  }
-  return jsQR(pixels, width, width)?.data ?? null;
+const CONTROL_MARKUP = ['vs-bar', 'data-vs-mode', 'vs-qr', 'vs-exit', 'vs-rotate', 'seg-btn', 'requestFullscreen',
+  'Open on my phone', 'Ouvrir sur mon téléphone', 'Full screen', 'Plein écran', 'Tablette', 'Ordinateur'];
+
+function expectNoControls(html: string): void {
+  for (const marker of CONTROL_MARKUP) expect(html).not.toContain(marker);
+  expect(html).not.toMatch(/<button\b/);
+  expect(html).not.toMatch(/<dialog\b/);
+}
+
+function configOf(html: string): Record<string, unknown> {
+  return JSON.parse(html.match(/<script type="application\/json" id="vs-config">([\s\S]*?)<\/script>/)![1]);
 }
 
 class MemoryBucket {
