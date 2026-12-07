@@ -1,5 +1,6 @@
 import { loadConfig } from '../lib/config.js';
 import { VanishClient } from '../lib/api-client.js';
+import { resolveSiteTarget } from '../lib/site-target.js';
 import { fail, failWithUnknownError } from '../lib/output.js';
 import { describePresentation, parsePresentation } from '../lib/presentation.js';
 
@@ -17,16 +18,15 @@ export async function sitePresentCommand(target: string, mode: string, options: 
 
   const client = new VanishClient(config);
   try {
-    const channel = await client.getSiteChannel(target);
-    const siteId = channel?.site.id || target;
+    const { id: siteId, url } = await resolveSiteTarget(client, target);
     const result = await client.updateSiteSettings(siteId, { presentation });
     if (options.json) {
       console.log(JSON.stringify({ ok: true, siteId: result.siteId, presentation: result.settings.presentation, settings: result.settings }, null, 2));
       return;
     }
     console.log(`Presentation: ${describePresentation(result.settings.presentation)}`);
-    if (channel?.site.url) {
-      console.log(channel.site.url);
+    if (url) {
+      console.log(url);
     }
   } catch (err) {
     failWithUnknownError(err, options, 'Failed to update presentation');

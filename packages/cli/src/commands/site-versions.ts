@@ -1,5 +1,6 @@
 import { loadConfig } from '../lib/config.js';
-import { VanishApiError, VanishClient } from '../lib/api-client.js';
+import { VanishClient } from '../lib/api-client.js';
+import { resolveSiteTarget } from '../lib/site-target.js';
 import { formatBytes } from '../lib/progress.js';
 import { fail, failWithUnknownError } from '../lib/output.js';
 
@@ -15,7 +16,7 @@ export async function siteVersionsCommand(idOrChannel: string, options: JsonOpti
   const client = authedClient(options);
 
   try {
-    const target = await resolveSiteTarget(client, idOrChannel);
+    const { id: target } = await resolveSiteTarget(client, idOrChannel);
     const result = await client.listSiteVersions(target);
 
     if (options.json) {
@@ -61,7 +62,7 @@ export async function siteRollbackCommand(
   const client = authedClient(options);
 
   try {
-    const target = await resolveSiteTarget(client, idOrChannel);
+    const { id: target } = await resolveSiteTarget(client, idOrChannel);
     let targetVersionNumber = explicitTarget;
 
     if (targetVersionNumber === null) {
@@ -86,20 +87,6 @@ export async function siteRollbackCommand(
   } catch (err) {
     failWithUnknownError(err, options, 'Failed to roll back site');
   }
-}
-
-export async function resolveSiteTarget(client: VanishClient, idOrChannel: string): Promise<string> {
-  try {
-    const channel = await client.getSiteChannel(idOrChannel);
-    if (channel?.site?.id) {
-      return channel.site.id;
-    }
-  } catch (err) {
-    if (!(err instanceof VanishApiError && err.code === 'invalid_channel')) {
-      throw err;
-    }
-  }
-  return idOrChannel;
 }
 
 function parseVersionNumberOption(value: string | number): number | null {

@@ -1,8 +1,8 @@
 import { loadConfig } from '../lib/config.js';
-import { VanishApiError, VanishClient, type CollectionSiteInput } from '../lib/api-client.js';
+import { VanishClient, type CollectionSiteInput } from '../lib/api-client.js';
 import { copyToClipboard } from '../lib/clipboard.js';
 import { fail, failWithUnknownError } from '../lib/output.js';
-import { resolveSiteTarget } from './site-versions.js';
+import { resolveSiteTarget } from '../lib/site-target.js';
 
 interface JsonOptions {
   json?: boolean;
@@ -196,28 +196,10 @@ async function resolveCollectionSites(
   labels: string[],
 ): Promise<CollectionSiteInput[]> {
   return Promise.all(sites.map(async (ref, index) => {
-    const site = await resolveCollectionSite(client, ref.trim());
+    const { id: site } = await resolveSiteTarget(client, ref.trim());
     const label = labels[index];
     return label === undefined ? site : { site, label };
   }));
-}
-
-async function resolveCollectionSite(client: VanishClient, ref: string): Promise<string> {
-  const target = await resolveSiteTarget(client, ref);
-  if (target === ref) {
-    return ref;
-  }
-
-  // Preserve existing ID and slug references when a channel shares their name.
-  try {
-    await client.getSite(ref);
-    return ref;
-  } catch (err) {
-    if (!(err instanceof VanishApiError && err.status === 404)) {
-      throw err;
-    }
-    return target;
-  }
 }
 
 function authedClient(options: JsonOptions): VanishClient {

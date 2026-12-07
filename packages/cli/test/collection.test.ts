@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
     deleteCollection: vi.fn(),
     getSiteChannel: vi.fn(),
     getSite: vi.fn(),
+    listSiteVersions: vi.fn(),
   },
 }));
 
@@ -38,6 +39,7 @@ const {
   collectionRmCommand,
   parseCollectionTarget,
 } = await import('../src/commands/collection.js');
+const { siteVersionsCommand } = await import('../src/commands/site-versions.js');
 
 describe('collection CLI commands', () => {
   let logSpy: ReturnType<typeof vi.spyOn>;
@@ -91,9 +93,8 @@ describe('collection CLI commands', () => {
     mocks.client.patchCollection.mockReset();
     mocks.client.deleteCollection.mockReset();
     mocks.client.getSiteChannel.mockReset().mockResolvedValue(null);
-    mocks.client.getSite.mockReset().mockRejectedValue(new VanishApiError('Site not found', {
-      error: 'Site not found', status: 404,
-    }));
+    mocks.client.getSite.mockReset();
+    mocks.client.listSiteVersions.mockReset();
 
     mocks.loadConfig.mockReturnValue({
       api_url: 'https://vanish.sh',
@@ -203,22 +204,30 @@ describe('collection CLI commands', () => {
     expect(mocks.client.createCollection).toHaveBeenCalledWith({ title: 'Directions', sites: [url] });
   });
 
-  it('prefers an existing site slug when a channel has the same name', async () => {
-    mocks.client.getSiteChannel.mockResolvedValue({ site: { id: 'channel-site' } });
-    mocks.client.getSite.mockResolvedValue({ id: 'original-site' });
+  it('prefers the tender channel when a different site has the tender slug', async () => {
+    const siteWithSlug = { id: 'siteA', slug: 'tender' };
+    const siteOnChannel = { id: 'siteB', slug: 'second-demo' };
+    mocks.client.getSite.mockImplementation(async ref => ref === siteWithSlug.slug ? siteWithSlug : null);
+    mocks.client.getSiteChannel.mockImplementation(async ref =>
+      ref === 'tender' ? { channel: 'tender', site: siteOnChannel } : null,
+    );
     mocks.client.createCollection.mockResolvedValue(sampleCollection);
     mocks.client.patchCollection.mockResolvedValue(sampleCollection);
+    mocks.client.listSiteVersions.mockResolvedValue({ siteId: siteOnChannel.id, versions: [] });
 
-    await collectionCreateCommand('Directions', ['dir-a'], { json: true });
-    await collectionAddCommand('directions-ft', ['dir-a'], { json: true });
+    await collectionCreateCommand('Directions', ['tender'], { json: true });
+    await collectionAddCommand('directions-ft', ['tender'], { json: true });
+    await siteVersionsCommand('tender', { json: true });
 
-    expect(mocks.client.createCollection).toHaveBeenCalledWith({ title: 'Directions', sites: ['dir-a'] });
-    expect(mocks.client.patchCollection).toHaveBeenCalledWith('directions-ft', { add: ['dir-a'] });
+    expect(mocks.client.createCollection).toHaveBeenCalledWith({ title: 'Directions', sites: ['siteB'] });
+    expect(mocks.client.patchCollection).toHaveBeenCalledWith('directions-ft', { add: ['siteB'] });
+    expect(mocks.client.listSiteVersions).toHaveBeenCalledWith('siteB');
+    expect(mocks.client.getSite).not.toHaveBeenCalled();
   });
 
   it.each([
     { ref: 'unknown', status: 404, code: 'site_not_found', message: 'Site not found: unknown' },
-    { ref: 'foreign', status: 403, code: 'site_not_owned', message: 'Not authorized to include site: foreign' },
+    { ref: 'foreign', status: 404, code: 'site_not_found', message: 'Site not found: foreign' },
   ])('reports $code in both create and add', async ({ ref, status, code, message }) => {
     const error = new VanishApiError(message, { error: message, status, code });
     mocks.client.createCollection.mockRejectedValue(error);
