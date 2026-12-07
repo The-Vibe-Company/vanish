@@ -1,10 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { getDomain } from 'tldts';
 import { STRIPE_WEBHOOK_EVENTS } from '../packages/worker/src/lib/stripe.ts';
 
 const STRIPE_API = 'https://api.stripe.com/v1';
 const REQUEST_TIMEOUT_MS = 10_000;
-const MAX_PAGES = 20;
+const ROUTE_SEGMENTS = new Set([
+  '', 'api', 'billing', 'events', 'hooks', 'legacy', 'payments', 'stripe', 'v1', 'v2', 'webhook', 'webhooks',
+]);
 
 export async function ensureStripeWebhookEvents({
   secretKey = process.env.STRIPE_SECRET_KEY,
@@ -12,38 +15,70 @@ export async function ensureStripeWebhookEvents({
   requiredEvents = STRIPE_WEBHOOK_EVENTS,
   fetchImpl = fetch,
 } = {}) {
-  if (!secretKey) {
-    throw new Error('STRIPE_SECRET_KEY is required');
+  const keyMode = /^(?:sk|rk)_(live|test)_/.exec(secretKey)?.[1];
+  if (!keyMode) {
+    throw new Error('STRIPE_SECRET_KEY must be a Stripe secret or restricted API key');
   }
 
-  const targetHost = new URL(baseUrl).hostname.toLowerCase();
-  const endpoints = await listWebhookEndpoints(secretKey, fetchImpl);
-  const matching = endpoints.filter((endpoint) => isMatchingWebhookEndpoint(endpoint?.url, targetHost));
+  const target = parseEndpointUrl(baseUrl);
+  if (!target) {
+    throw new Error('BASE_URL must be a valid HTTP or HTTPS URL');
+  }
+  const targetDomain = getDomain(target.hostname, { allowPrivateDomains: true });
+  let endpoints;
+  try {
+    endpoints = await listWebhookEndpoints(secretKey, fetchImpl);
+  } catch (error) {
+    if (error instanceof StripeRequestError && error.status === 403) {
+      return { status: 'skipped_list_permission_denied', updated: [] };
+    }
+    throw error;
+  }
+
+  if (endpoints.length === 0) {
+    return { status: 'skipped_no_endpoints', updated: [] };
+  }
+
+  const listed = endpoints.map((endpoint) => ({ endpoint, url: parseEndpointUrl(endpoint.url) }));
+  const matching = listed.filter(({ endpoint, url }) => (
+    endpoint.status === 'enabled' &&
+    endpoint.livemode === (keyMode === 'live') &&
+    url?.pathname.replace(/\/+$/, '') === '/webhooks/stripe' &&
+    (url.hostname === target.hostname ||
+      (targetDomain && getDomain(url.hostname, { allowPrivateDomains: true }) === targetDomain))
+  ));
 
   if (matching.length === 0) {
-    return { status: 'skipped_no_endpoint', updated: [] };
+    return {
+      status: 'skipped_no_matching_endpoint',
+      updated: [],
+      inspected: listed.map(({ endpoint, url }) => {
+        const location = url ? describeEndpointLocation(url) : '(invalid URL)';
+        const status = ['enabled', 'disabled'].includes(endpoint.status) ? endpoint.status : 'unknown status';
+        const mode = endpoint.livemode === true ? 'live' : endpoint.livemode === false ? 'test' : 'unknown mode';
+        return `${location} (${status}, ${mode})`;
+      }),
+    };
   }
 
   const updated = [];
-  for (const endpoint of matching) {
-    const current = Array.isArray(endpoint.enabled_events)
-      ? endpoint.enabled_events.filter((ev) => typeof ev === 'string')
-      : [];
-
+  for (const { endpoint } of matching) {
+    const current = endpoint.enabled_events;
+    if (!Array.isArray(current) || current.some((event) => typeof event !== 'string')) {
+      throw new Error('Invalid enabled_events in Stripe webhook endpoint');
+    }
     if (current.includes('*')) {
       continue;
     }
 
-    const missing = requiredEvents.filter((ev) => !current.includes(ev));
+    const missing = requiredEvents.filter((event) => !current.includes(event));
     if (missing.length === 0) {
       continue;
     }
 
-    // Preserve every existing event (never remove events) and append missing ones.
-    const nextEvents = [...current, ...missing];
     const body = new URLSearchParams();
-    for (const ev of nextEvents) {
-      body.append('enabled_events[]', ev);
+    for (const event of [...current, ...missing]) {
+      body.append('enabled_events[]', event);
     }
 
     await stripeRequest(
@@ -55,56 +90,60 @@ export async function ensureStripeWebhookEvents({
     updated.push({ id: endpoint.id, added: missing });
   }
 
-  return {
-    status: updated.length > 0 ? 'updated' : 'already_synced',
-    updated,
-  };
+  return { status: updated.length > 0 ? 'updated' : 'already_synced', updated };
 }
 
-function isMatchingWebhookEndpoint(urlValue, targetHost) {
-  if (typeof urlValue !== 'string' || !urlValue.trim()) {
-    return false;
-  }
+function parseEndpointUrl(value) {
   try {
-    const parsed = new URL(urlValue);
-    return (
-      parsed.hostname.toLowerCase() === targetHost &&
-      parsed.pathname.replace(/\/+$/, '').endsWith('/webhooks/stripe')
-    );
+    const url = new URL(value);
+    if (url.protocol === 'https:' || url.protocol === 'http:') {
+      return url;
+    }
   } catch {
-    return false;
+    // Malformed URLs cannot be matched or safely displayed.
   }
+  return null;
+}
+
+function describeEndpointLocation(url) {
+  const hostname = url.hostname.replace(/(?:(?:sk|rk|pk)_(?:live|test)_|whsec_)[a-z\d_-]+/gi, '[redacted]');
+  // Webhook providers can put opaque credentials in the path itself.
+  const path = url.pathname.split('/')
+    .map((segment) => ROUTE_SEGMENTS.has(segment.toLowerCase()) ? segment : '[redacted]')
+    .join('/');
+  return hostname + path;
 }
 
 async function listWebhookEndpoints(secretKey, fetchImpl) {
   const endpoints = [];
-  let startingAfter = '';
+  const params = new URLSearchParams({ limit: '100' });
+  const cursors = new Set();
 
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const params = new URLSearchParams({ limit: '100' });
-    if (startingAfter) {
-      params.set('starting_after', startingAfter);
+  while (true) {
+    const payload = await stripeRequest(secretKey, `/webhook_endpoints?${params}`, {}, fetchImpl);
+    if (!Array.isArray(payload?.data) || typeof payload.has_more !== 'boolean' ||
+        payload.data.some((endpoint) => typeof endpoint?.id !== 'string' || !endpoint.id)) {
+      throw new Error('Invalid Stripe webhook endpoint list');
+    }
+    endpoints.push(...payload.data);
+    if (!payload.has_more) {
+      return endpoints;
     }
 
-    const payload = await stripeRequest(
-      secretKey,
-      `/webhook_endpoints?${params.toString()}`,
-      {},
-      fetchImpl,
-    );
-    const items = Array.isArray(payload?.data) ? payload.data : [];
-    endpoints.push(...items);
-
-    const lastId = items.length > 0 && typeof items[items.length - 1]?.id === 'string'
-      ? items[items.length - 1].id
-      : '';
-    if (payload?.has_more !== true || !lastId || lastId === startingAfter) {
-      break;
+    const lastId = payload.data.at(-1)?.id;
+    if (!lastId || cursors.has(lastId)) {
+      throw new Error('Stripe webhook endpoint pagination did not advance');
     }
-    startingAfter = lastId;
+    cursors.add(lastId);
+    params.set('starting_after', lastId);
   }
+}
 
-  return endpoints;
+class StripeRequestError extends Error {
+  constructor(method, status) {
+    super(`Stripe webhook endpoint ${method === 'POST' ? 'update' : 'list'} failed (HTTP ${status})`);
+    this.status = status;
+  }
 }
 
 async function stripeRequest(secretKey, path, init, fetchImpl) {
@@ -117,23 +156,15 @@ async function stripeRequest(secretKey, path, init, fetchImpl) {
     },
   });
 
-  const text = await response.text();
-  let payload = {};
-  if (text) {
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      if (response.ok) {
-        throw new Error(`Invalid JSON from Stripe (${response.status})`);
-      }
-    }
-  }
-
   if (!response.ok) {
-    const message = payload?.error?.message || `Stripe request failed (${response.status})`;
-    throw new Error(message);
+    // Stripe error bodies can include details supplied by the caller.
+    throw new StripeRequestError(init.method, response.status);
   }
-  return payload;
+  try {
+    return await response.json();
+  } catch {
+    throw new Error(`Invalid JSON from Stripe (HTTP ${response.status})`);
+  }
 }
 
 function readDefaultBaseUrl() {
@@ -151,12 +182,24 @@ function readDefaultBaseUrl() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const result = await ensureStripeWebhookEvents();
-  if (result.updated.length > 0) {
-    const summary = result.updated
-      .map((entry) => `${entry.id} (+${entry.added.join(', ')})`)
-      .join('; ');
-    console.log(`Synced Stripe webhook events: ${summary}`);
-  } else {
-    console.log(`Stripe webhook events sync: ${result.status}`);
+  const prefix = 'Stripe webhook events sync:';
+  switch (result.status) {
+    case 'skipped_list_permission_denied':
+      console.log(`::warning::${prefix} permission denied listing webhook endpoints (HTTP 403). Check the API key's webhook endpoint permissions.`);
+      break;
+    case 'skipped_no_endpoints':
+      console.log(`::warning::${prefix} Stripe returned zero webhook endpoints for this key.`);
+      break;
+    case 'skipped_no_matching_endpoint':
+      console.log(`::warning::${prefix} no enabled /webhooks/stripe endpoint matched the BASE_URL domain and key mode. Inspected: ${result.inspected.join(', ')}`);
+      break;
+    case 'updated': {
+      const summary = result.updated.map(({ added }) => `+${added.join(', ')}`).join('; ');
+      console.log(`${prefix} updated ${result.updated.length} endpoint(s): ${summary}`);
+      break;
+    }
+    case 'already_synced':
+      console.log(`${prefix} already complete.`);
+      break;
   }
 }
