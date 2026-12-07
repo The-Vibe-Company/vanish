@@ -269,20 +269,31 @@ describe('domain routes', () => {
     expect(dns.methods).toEqual(['POST txt']);
   });
 
-  it('uses HTTP for a standalone CNAME and keeps wildcard-only claims on TXT', async () => {
+  it('keeps a standalone hostname with a resolving CNAME on TXT during creation, verify, and cron', async () => {
     const dns = fakeProvider({ cname: 'fallback.vanish.sh.' });
     const hostname = 'x.demo.thevibecompany.co';
-    dns.wildcard = true;
-    expect((await addDomain(hostname)).status).toBe(201);
-    expect(await (await verifyDomain(hostname)).json()).toMatchObject({
+    const created = await addDomain(hostname);
+    expect(created.status).toBe(201);
+    const expected = {
       status: 'pending_tls',
+      parentHostname: null,
       dnsRecords: [{ type: 'TXT', name: `_acme-challenge.${hostname}`, value: 'certificate' }],
-    });
+    };
+    expect(await created.json()).toMatchObject(expected);
+    expect(await (await verifyDomain(hostname)).json()).toMatchObject(expected);
+    await runCron();
     expect(dns.methods).toEqual(['POST txt']);
+  });
 
-    dns.wildcard = false;
-    await verifyDomain(hostname);
-    expect(dns.methods).toEqual(['POST txt', 'PATCH http']);
+  it('keeps a child on TXT until its same-org parent is verified', async () => {
+    seedCustomerParent();
+    sqlite.prepare("UPDATE custom_domains SET status = 'pending_tls', verified_at = NULL").run();
+    const dns = fakeProvider({ cname: 'fallback.vanish.sh.' });
+    const hostname = 'x.demo.thevibecompany.co';
+    expect((await addDomain(hostname)).status).toBe(201);
+    expect((await verifyDomain(hostname)).status).toBe(200);
+    await runCron();
+    expect(dns.methods).toEqual(['POST txt']);
   });
 
   it('allows standalone enrollment below an unverified foreign ancestor', async () => {
@@ -294,8 +305,11 @@ describe('domain routes', () => {
     const dns = fakeProvider({ cname: 'fallback.vanish.sh.' });
     const created = await addDomain('x.demo.thevibecompany.co');
     expect(created.status).toBe(201);
-    expect(await created.json()).toMatchObject({ parentHostname: null, dnsRecords: [] });
-    expect(dns.methods).toEqual(['POST http']);
+    expect(await created.json()).toMatchObject({
+      parentHostname: null,
+      dnsRecords: [{ type: 'TXT', name: '_acme-challenge.x.demo.thevibecompany.co', value: 'certificate' }],
+    });
+    expect(dns.methods).toEqual(['POST txt']);
   });
 
   it.each(['verify', 'cron'] as const)('switches a stuck TXT child once via %s, then polls until active', async (entry) => {
@@ -386,7 +400,7 @@ describe('domain routes', () => {
   }
 
   function fakeProvider({ cname, patchError }: { cname?: string; patchError?: boolean }) {
-    const state = { cname, wildcard: false, method: 'txt', tlsActive: false, methods: [] as string[] };
+    const state = { cname, method: 'txt', tlsActive: false, methods: [] as string[] };
     let hostname = '';
     vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
       const endpoint = new URL(url);
@@ -396,7 +410,6 @@ describe('domain routes', () => {
         expect(init?.redirect).toBe('manual');
         if (state.cname === 'error') return new Response(null, { status: 503 });
         const name = endpoint.searchParams.get('name');
-        if (name?.startsWith('vanish-dcv-') && !state.wildcard) return Response.json({ Status: 3 });
         const target = name === 'alias.example.com' ? 'FALLBACK.VANISH.SH.' : state.cname;
         return Response.json({ Status: 0, Answer: target ? [{ name, type: 5, data: target }] : [] });
       }

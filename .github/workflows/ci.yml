@@ -101,43 +101,44 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
-      - name: Ensure Worker routes
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          WORKER_ZONE_ID: ${{ steps.handoff-zone.outputs.zone_id }}
-        run: |
-          routes_url="https://api.cloudflare.com/client/v4/zones/$WORKER_ZONE_ID/workers/routes"
-          cf() {
-            curl --silent --show-error --fail-with-body \
-              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-              -H 'Content-Type: application/json' "$@" "$routes_url"
-          }
-          routes=$(cf)
-          jq -e '.success and (.result | type == "array")' <<< "$routes" > /dev/null
-          # DCV paths must bypass the SaaS catch-all so Cloudflare can serve its edge tokens.
-          for pattern in '*/.well-known/acme-challenge/*' '*/.well-known/pki-validation/*' 'vanish.sh/*' '*.vanish.sh/*' '*/*'; do
-            script=vanish-worker
-            if [[ "$pattern" == '*/.well-known/'* ]]; then
-              script=
-            fi
-            if jq -e --arg pattern "$pattern" --arg script "$script" \
-                'any(.result[]; .pattern == $pattern and (.script // "") == $script)' <<< "$routes" > /dev/null; then
-              echo "Worker route already present: $pattern"
-            elif jq -e --arg pattern "$pattern" 'any(.result[]; .pattern == $pattern)' <<< "$routes" > /dev/null; then
-              echo "::error::Worker route $pattern already belongs to another routing configuration"
-              exit 1
-            else
-              payload=$(jq -nc --arg pattern "$pattern" --arg script "$script" \
-                '{pattern: $pattern} + if $script == "" then {} else {script: $script} end')
-              created=$(cf -X POST -d "$payload")
-              jq -e '.success' <<< "$created" > /dev/null
-              echo "Created Worker route: $pattern"
-            fi
-          done
-
       - name: Update the rollback-compatible Stripe price
         run: echo "${{ steps.stripe-price.outputs.price_id }}" | npx wrangler secret put STRIPE_PRICE_ID
         working-directory: packages/worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Ensure Worker routes
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WORKER_ZONE_ID: ${{ steps.handoff-zone.outputs.zone_id }}
+        run: |
+          routes_url="https://api.cloudflare.com/client/v4/zones/$WORKER_ZONE_ID/workers/routes"
+          cf() {
+            curl --silent --show-error --fail-with-body --max-time 15 \
+              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              -H 'Content-Type: application/json' "$@" "$routes_url"
+          }
+          if ! routes=$(cf) || ! jq -e '.success and (.result | type == "array")' <<< "$routes" > /dev/null; then
+            echo "::warning::Cloudflare GET /zones/$WORKER_ZONE_ID/workers/routes failed"
+            exit 1
+          fi
+          failed=0
+          for pattern in 'vanish.sh/*' '*.vanish.sh/*' '*/*'; do
+            if jq -e --arg pattern "$pattern" 'any(.result[]; .pattern == $pattern and .script == "vanish-worker")' <<< "$routes" > /dev/null; then
+              echo "Worker route already present: $pattern"
+            elif jq -e --arg pattern "$pattern" 'any(.result[]; .pattern == $pattern)' <<< "$routes" > /dev/null; then
+              echo "::warning::Cloudflare GET /zones/$WORKER_ZONE_ID/workers/routes found a conflicting route for $pattern"
+              failed=1
+            else
+              payload=$(jq -nc --arg pattern "$pattern" '{pattern: $pattern, script: "vanish-worker"}')
+              if created=$(cf -X POST -d "$payload") && jq -e '.success' <<< "$created" > /dev/null; then
+                echo "Created Worker route: $pattern"
+              else
+                echo "::warning::Cloudflare POST /zones/$WORKER_ZONE_ID/workers/routes failed for $pattern"
+                failed=1
+              fi
+            fi
+          done
+          exit "$failed"

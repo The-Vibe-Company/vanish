@@ -388,6 +388,11 @@ vanish domains add studio.example.com --channel homepage
 vanish domains verify studio.example.com
 ```
 
+A verified custom domain reserves every hostname below it for the organization
+that owns it. That organization can publish routes on direct children. A
+standalone custom domain always uses TXT certificate validation, even when its
+CNAME already points to Vanish.
+
 To publish per-demo hostnames, first verify the parent custom domain. Then add
 one DNS-only wildcard CNAME from `*.studio.example.com` to
 `fallback.vanish.sh`. Keep the parent domain's own CNAME in place. Once the

@@ -121,7 +121,7 @@ export function hostnameAncestors(hostname: string): string[] {
   return labels.slice(1).map((_, index) => labels.slice(index + 1).join('.'));
 }
 
-async function pointsToFallback(env: Env, hostname: string, signal: AbortSignal): Promise<boolean | null> {
+async function pointsToFallback(env: Env, hostname: string, signal = AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS)): Promise<boolean> {
   const fallback = normalizeHostname(env.CUSTOM_DOMAIN_FALLBACK_HOST!);
   const aliases = new Map<string, string>();
   const visited = new Set([hostname]);
@@ -136,15 +136,13 @@ async function pointsToFallback(env: Env, hostname: string, signal: AbortSignal)
           redirect: 'manual',
           signal,
         });
-        if (!response.ok) return null;
+        if (!response.ok) return false;
         const answer = await response.json() as {
           Status?: number;
           TC?: boolean;
           Answer?: Array<{ name: string; type: number; data: string }>;
         };
-        if (answer.TC) return null;
-        if (answer.Status === 3) return false;
-        if (answer.Status !== 0) return null;
+        if (answer.TC || answer.Status !== 0) return false;
         for (const record of answer.Answer || []) {
           if (record.type !== 5) continue;
           const source = normalizeHostname(record.name);
@@ -154,7 +152,7 @@ async function pointsToFallback(env: Env, hostname: string, signal: AbortSignal)
       }
       const target = aliases.get(name);
       if (!target) return false;
-      if (visited.has(target)) return null;
+      if (visited.has(target)) return false;
       if (target === fallback) return true;
       visited.add(target);
       name = target;
@@ -162,25 +160,17 @@ async function pointsToFallback(env: Env, hostname: string, signal: AbortSignal)
   } catch {
     // Resolver errors leave the existing TXT onboarding flow available.
   }
-  return null;
+  return false;
 }
 
-async function canUseHttpValidation(env: Env, hostname: string, signal: AbortSignal): Promise<boolean> {
-  const domain = await env.DB.prepare(`
-    SELECT child.parent_hostname, parent.status AS parent_status
-    FROM custom_domains AS child
-    LEFT JOIN custom_domains AS parent
-      ON parent.hostname = child.parent_hostname AND parent.org_id = child.org_id
-    WHERE child.hostname = ?
-  `).bind(hostname).first<{ parent_hostname: string | null; parent_status: CustomDomainStatus | null }>();
-  if (domain?.parent_hostname) return domain.parent_status === 'active';
-
-  // A standalone claim must not gain HTTP DCV through an unenrolled wildcard.
-  // Query a random sibling under the same DNS parent within the same deadline.
-  const parent = hostname.slice(hostname.indexOf('.') + 1);
-  const sibling = `vanish-dcv-${crypto.randomUUID()}.${parent}`;
-  return (await pointsToFallback(env, sibling, signal)) === false;
-}
+// Only a recorded child of an active custom domain can use external HTTP DCV.
+const HAS_VERIFIED_PARENT = `EXISTS (
+  SELECT 1 FROM custom_domains AS parent
+  WHERE parent.hostname = child.parent_hostname
+    AND parent.org_id = child.org_id
+    AND parent.parent_hostname IS NULL
+    AND parent.status = 'active'
+)`;
 
 export async function createProviderHostname(
   env: Env,
@@ -188,9 +178,11 @@ export async function createProviderHostname(
   managedDns = false,
 ): Promise<{ providerId: string; status: CustomDomainStatus; dnsRecords: DnsRecord[]; error: string | null }> {
   ensureProviderConfigured(env);
-  const signal = AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS);
-  const cnameReady = !managedDns && await pointsToFallback(env, hostname, signal) === true;
-  const method = managedDns || (cnameReady && await canUseHttpValidation(env, hostname, signal)) ? 'http' : 'txt';
+  const cnameReady = !managedDns && await pointsToFallback(env, hostname);
+  const verifiedParent = cnameReady && await env.DB.prepare(`
+    SELECT 1 FROM custom_domains AS child WHERE child.hostname = ? AND ${HAS_VERIFIED_PARENT}
+  `).bind(hostname).first();
+  const method = managedDns || verifiedParent ? 'http' : 'txt';
   const result = await cloudflareRequest<CloudflareCustomHostname>(env, '', {
     method: 'POST',
     body: JSON.stringify({
@@ -224,8 +216,7 @@ export async function adoptOrCreateProviderHostname(
 ): Promise<{ providerId: string; status: CustomDomainStatus; dnsRecords: DnsRecord[]; error: string | null }> {
   const existing = await findProviderHostnameByExactName(env, hostname);
   if (!existing) return createProviderHostname(env, hostname, managedDns);
-  const cnameReady = !managedDns &&
-    await pointsToFallback(env, existing.hostname, AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS)) === true;
+  const cnameReady = !managedDns && await pointsToFallback(env, existing.hostname);
   return providerState(env, existing, managedDns, cnameReady);
 }
 
@@ -283,22 +274,21 @@ export async function syncDomain(env: Env, domain: SyncableDomain, switchValidat
     let switched = false;
     let result = await cloudflareRequest<CloudflareCustomHostname>(env, path, { method: 'GET' });
     const managedDns = domain.managed_dns === 1;
-    const signal = AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS);
-    const cnameReady = !managedDns && await pointsToFallback(env, domain.hostname, signal) === true;
+    const cnameReady = !managedDns && await pointsToFallback(env, domain.hostname);
     const ssl = result.ssl;
-    if (switchValidation && cnameReady && result.status === 'active' &&
-        ssl?.status !== 'active' && ssl?.method === 'txt' && attemptedFor !== providerId &&
-        await canUseHttpValidation(env, domain.hostname, signal)) {
+    if (switchValidation && domain.parent_hostname && cnameReady && result.status === 'active' &&
+        ssl?.status !== 'active' && ssl?.method === 'txt' && attemptedFor !== providerId) {
       // Claim this provider hostname before PATCH so verify and cron cannot both
       // restart DCV. Keep the claim even if the provider response is ambiguous.
       const claimed = await env.DB.prepare(`
-        UPDATE custom_domains SET http_validation_attempted_for = ?
+        UPDATE custom_domains AS child SET http_validation_attempted_for = ?
         WHERE hostname = ? AND provider_hostname_id = ? AND status = ?
           AND http_validation_attempted_for IS ?
+          AND ${HAS_VERIFIED_PARENT}
           AND NOT EXISTS (
             SELECT 1 FROM custom_domains AS ancestor
             WHERE ancestor.hostname IN (SELECT value FROM json_each(?))
-              AND ancestor.org_id IS NOT custom_domains.org_id
+              AND ancestor.org_id IS NOT child.org_id
               AND (ancestor.verified_at IS NOT NULL OR ancestor.status = 'active')
           )
       `).bind(providerId, domain.hostname, providerId, domain.status, attemptedFor,
