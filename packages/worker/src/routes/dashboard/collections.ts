@@ -223,7 +223,7 @@ export const collectionsScript = String.raw`
   document.addEventListener('keydown', function(e) {
     var el = e.target;
     var form = el && el.form;
-    if (e.key !== 'Escape' || !form || form.getAttribute('data-dx-form') !== 'collection-label') return;
+    if (e.key !== 'Escape' || e.isComposing || !form || form.getAttribute('data-dx-form') !== 'collection-label') return;
     var c = dx.collections;
     var editing = c && c.editing;
     if (!editing || c.pending[editing.id]) return;
