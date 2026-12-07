@@ -27,6 +27,7 @@ type Renderers = {
   DX_FORMS: Record<string, (form: unknown) => void>;
   fetched: string[];
   requests: Array<{ path: string; method: string; body: any }>;
+  listeners: Record<string, Array<(e: unknown) => void>>;
 };
 
 /**
@@ -41,7 +42,8 @@ function loadModules(me: Record<string, unknown>, sites: Array<Record<string, un
     var TIER_LIMITS = ${JSON.stringify(TIER_LIMITS)};
     var state = { me: me, sites: sites, section: 'sites', sitesOpen: {} };
     var rootEl = {};
-    var document = { addEventListener: function() {}, querySelector: function() { return null; }, querySelectorAll: function() { return []; } };
+    var listeners = {};
+    var document = { addEventListener: function(type, fn) { (listeners[type] = listeners[type] || []).push(fn); }, querySelector: function() { return null; }, querySelectorAll: function() { return []; } };
     var window = { addEventListener: function() {} };
     function MutationObserver() { this.observe = function() {}; }
     function setTimeout(fn) { fn(); }
@@ -71,7 +73,7 @@ function loadModules(me: Record<string, unknown>, sites: Array<Record<string, un
     'state', 'dx', 'renderSiteDrawer', 'renderPresentationSection', 'renderVersionsSection', 'renderVisitsSection',
     'renderExpirySection', 'renderRoutingSection', 'renderCollectionsPage', 'renderMembersPage', 'renderOrgSwitcher',
     'renderOrgBillingNotice', 'dxBillingOrgParam', 'dxCanManageBilling', 'isPaidPlan', 'planLabel', 'dxSite', 'fetched',
-    'dxEmpty', 'DX_ACTIONS', 'DX_FORMS', 'requests',
+    'dxEmpty', 'DX_ACTIONS', 'DX_FORMS', 'requests', 'listeners',
   ];
   const factory = new Function('me', 'sites', host + dashboardModulesScript + `return { ${exported.map(n => `${n}: ${n}`).join(', ')} };`);
   return factory(me, sites) as Renderers;
@@ -369,6 +371,16 @@ describe('dashboard modules', () => {
     m.dx.collections.pending = {};
     m.DX_FORMS['collection-label'](form('   '));
     expect(m.requests.at(-1)).toEqual({ path: '/collections/col1', method: 'PATCH', body: { labels: { s1: null } } });
+
+    // Typed text survives a redraw triggered by another collection action.
+    m.dx.collections.pending = {};
+    m.DX_ACTIONS['collection-label-edit'](attrs({ 'data-id': 'col1', 'data-site': 's2' }));
+    const typed = { name: 'label', value: 'Half typed', form: { getAttribute: () => 'collection-label' } };
+    m.listeners.input.forEach(fn => fn({ target: typed }));
+    expect(m.renderCollectionsPage()).toContain('placeholder="beta" value="Half typed"');
+    const title = { name: 'title', value: 'Draft title', form: { getAttribute: () => 'collection-create' } };
+    m.listeners.input.forEach(fn => fn({ target: title }));
+    expect(m.renderCollectionsPage()).toContain('value="Draft title"');
 
     m.DX_ACTIONS['collection-label-cancel'](attrs({}));
     expect(m.dx.collections.editing).toBeNull();

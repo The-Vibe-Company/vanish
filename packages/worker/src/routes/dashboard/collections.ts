@@ -77,7 +77,7 @@ export const collectionsScript = String.raw`
       '<p class="page-sub">one public link for several mini-sites' + (c.loaded && !c.error ? ' · ' + c.list.length + ' active' : '') + '</p></div></header>';
     var pick = published.length
       ? '<div class="dx-pick" role="group" aria-label="Sites to include">' + published.map(function(s) {
-          return '<label><input type="checkbox" name="site" value="' + attr(s.id) + '"' + (c.draft.sites.indexOf(s.id) !== -1 ? ' checked' : '') + (c.createPending ? ' disabled' : '') + '><span>' + escapeHtml(s.slug || s.name || s.id) + '</span></label>';
+          return '<label><input type="checkbox" name="site" data-dx-change="collection-pick" value="' + attr(s.id) + '"' + (c.draft.sites.indexOf(s.id) !== -1 ? ' checked' : '') + (c.createPending ? ' disabled' : '') + '><span>' + escapeHtml(s.slug || s.name || s.id) + '</span></label>';
         }).join('') + '</div>'
       : '<div class="dx-note">No published sites yet. Publish one with <code>vanish site ./demo</code>, then add it here.</div>';
     var create = '<section class="set-section"><h2>New collection</h2><div class="dx-org-panel">' +
@@ -235,6 +235,23 @@ export const collectionsScript = String.raw`
       rerenderMain();
       dxFocus('[data-dx="collection-label-edit"][data-id="' + id + '"][data-site="' + site + '"]');
     });
+  });
+  // Keep unsaved text in state: any redraw (another collection's PATCH, a
+  // reorder) rebuilds form controls from it.
+  document.addEventListener('input', function(e) {
+    var el = e.target;
+    var form = el && el.form;
+    var name = form && form.getAttribute('data-dx-form');
+    var c = dx.collections;
+    if (!c) return;
+    if (name === 'collection-label' && c.editing && el.name === 'label') c.editing.draft = el.value;
+    if (name === 'collection-create' && el.name === 'title') c.draft.title = el.value;
+  });
+  dxOnChange('collection-pick', function(el) {
+    var c = dxCols();
+    var sites = c.draft.sites.filter(function(id) { return id !== el.value; });
+    if (el.checked) sites.push(el.value);
+    c.draft.sites = sites;
   });
   dxOn('collection-remove', function(el) {
     var id = el.getAttribute('data-id');
