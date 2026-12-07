@@ -4,7 +4,7 @@
  */
 
 export const plansCss = `
-.tier-unlimited { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); text-transform: none; }
+.tier-unlimited { background: var(--ink); color: var(--paper); border-color: var(--ink); text-transform: none; }
 `;
 
 export const plansScript = String.raw`
