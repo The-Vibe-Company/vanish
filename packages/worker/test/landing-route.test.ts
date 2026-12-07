@@ -27,6 +27,8 @@ describe('landing route', () => {
     expect(html).toContain('Plans and limits');
     expect(html).toContain('Is it public?');
     expect(html).toContain('Who can open it');
+    expect(html).toContain('<div class="gate-h">Protected page</div>');
+    expect(html).toContain('<div class="gate-b">Continue</div>');
     expect(html).not.toContain('There is no password');
     expect(html).toContain('300 MB · 100 files');
     expect(html).toContain('5,000 files · within 10 GB');

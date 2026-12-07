@@ -173,6 +173,9 @@ sites
   .argument('<site>', 'site ID, slug, or channel')
   .argument('<mode>', 'none, mobile, tablet, or desktop')
   .option('--json', 'Output as JSON')
+  .addHelpText('after', '\nWithout a stored presentation, any link can still ask for a frame for one visit:\n'
+    + '  <url>?frame=mobile | ?frame=tablet | ?frame=desktop   device frame (never on a phone)\n'
+    + '  <url>?frame=0                                         the plain page, always')
   .action(sitePresentCommand);
 
 const files = program
@@ -251,7 +254,7 @@ collection
   .command('create')
   .description('Create a gallery collection of owned mini-sites')
   .argument('<title>', 'Collection title')
-  .argument('[sites...]', 'Site IDs, slugs, or URLs to include')
+  .argument('[sites...]', 'Sites to include (channel first, then ID, slug, or URL)')
   .option('--slug <slug>', 'Custom vanish.sh subdomain slug (paid plans)')
   .option('--label <label>', 'Display label for each site in order (repeatable)', collectLabel)
   .option('--json', 'Output as JSON')
@@ -269,7 +272,7 @@ collection
   .command('add')
   .description('Add site(s) to an existing collection')
   .argument('<collection>', 'Collection ID, slug, or URL')
-  .argument('<sites...>', 'Site IDs, slugs, or URLs to add')
+  .argument('<sites...>', 'Sites to add (channel first, then ID, slug, or URL)')
   .option('--label <label>', 'Display label for each added site in order (repeatable)', collectLabel)
   .option('--json', 'Output as JSON')
   .action(collectionAddCommand);

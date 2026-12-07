@@ -269,10 +269,16 @@ Returns non-breaking fields such as:
   "fileCount": 3,
   "expires": "2026-05-12T10:30:00.000Z",
   "expiresInHours": 48,
+  "keepUntil": null,
   "tier": "free",
   "updateCommand": "vanish site ./demo --root index.html --update k8m2q9z4p1ad"
 }
 ```
+
+Publish and update (`vanish site --json`) and `vanish sites info --json`
+include a top-level `keepUntil`. It is an ISO date (`YYYY-MM-DD`) with
+`--until <date>`, an ISO UTC timestamp if saved as a timestamp, `"never"`
+for explicit indefinite retention, or `null` when no keep-until value is set.
 
 Agent-safe preflight:
 
@@ -317,31 +323,44 @@ Visitors see a neutral gate page (a small lock, "Protected page" / "Page protég
 
 ### Presentation mode
 
-Show a mobile app as a mobile app: with `--present`, a laptop visitor sees the site inside a realistic device frame at device width, while a real phone opens it full screen with no frame. Requires login (any plan except anonymous); any member of the organization that owns the site can change it.
+A published site is just the site, on every device: no frame, no toolbar. A device frame is strictly opt-in, for the occasional mobile-app demo, and never shown on a phone.
+
+**Per site**, with `--present` (default `none`): a laptop visitor sees the site inside a realistic device frame at device width, while a real phone opens it full screen with no frame. Requires login (any plan except anonymous); any member of the organization that owns the site can change it. Nothing sets a presentation implicitly: a publish or an update without `--present` keeps the stored value (`none` for a new site), and rollback keeps it too.
 
 ```bash
 vanish site ./demo --root index.html --present mobile    # phone frame, 390x844
-vanish site ./demo --root index.html --present tablet    # tablet frame, 820x1180, rotatable
+vanish site ./demo --root index.html --present tablet    # tablet frame, 820x1180
 vanish site ./demo --root index.html --present desktop   # browser window, 1280-1440 wide
 vanish sites present quiet-river-42 desktop              # change it later, no republish
 vanish sites present tender-demo none                    # by channel; back to the plain page
 vanish sites info quiet-river-42                         # Presentation: desktop
 ```
 
+**Per link**, on any published site, with the `frame` query parameter. It wins over the stored setting, for that visit only:
+
+| Link | Shows |
+| --- | --- |
+| `https://quiet-river-42.vanish.sh/?frame=mobile` | the page in a phone frame |
+| `...?frame=tablet` | the page in a tablet frame |
+| `...?frame=desktop` | the page in a browser window |
+| `...?frame=0` | the plain page, even on a presented site (the older `?vanish-raw=1` still works but is never generated) |
+
+Any other `frame` value (`?frame=3`) is the page's own parameter and is left alone. The parameter stays in the address bar while the visitor browses inside the frame (and across same-site `target="_top"` links), and is never passed to the framed page, so a demo that reads its own query string (`?tab=2&frame=mobile` frames `?tab=2`, byte for byte) works unchanged. A phone, a link preview or a protected site's gate gets the URL as it is; after the gate, the visitor returns to the same link, query string included.
+
 How it is served (same URL, same host, so access cookies and custom domains just work):
 
-- A top-level HTML navigation (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-*` headers and `Accept: text/html`) gets a small showcase page that embeds the very same URL in an iframe; the iframe request (`Sec-Fetch-Dest: iframe`) gets the real page. Scripts, styles, images and `fetch()` calls are never wrapped.
-- On a site with a presentation, `?frame=0` always returns the real page (the older `?vanish-raw=1` still works but is never generated). On other sites `frame` is an ordinary query parameter. When the showcase is itself framed by another tool, that frame gets the real page too.
-- Phones (and tablets, except for `mobile`) get the page directly. Bots, link previews (Slack, Teams, Outlook, WhatsApp...), mail scanners and headless browsers get the page too (the same agent list as visit counting), so unfurls keep the page's title and preview image.
-- A browser window too small for the frame (short side up to 500 px, touch screens up to 1100 px for `tablet`/`desktop`, or at most 820 px wide for `tablet`) shows the page full-bleed with no frame and no controls.
+- A top-level HTML navigation (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-*` headers and `Accept: text/html`) of a framed page gets a small showcase page that embeds the same URL (without `frame=<device>`) in an iframe; the iframe request (`Sec-Fetch-Dest: iframe`) gets the real page. Scripts, styles, images and `fetch()` calls are never wrapped. When the showcase is itself framed by another tool, that frame gets the real page too.
+- The showcase shows only the device with the page on a neutral background: no toolbar, no device switcher, no QR code. It loads no external resources and never shows the product name in its own wording; the desktop frame's address field shows the full host and path, like a browser.
+- Phones (and tablets, except for `mobile`) get the page directly, whatever the setting or the link. Bots, link previews (Slack, Teams, Outlook, WhatsApp...), mail scanners and headless browsers get the page too (the same agent list as visit counting), so unfurls keep the page's title and preview image.
+- A browser window too small for the frame (short side up to 500 px, touch screens up to 1100 px for `tablet`/`desktop`, or at most 820 px wide for `tablet`) shows the page full-bleed with no frame.
 - The address bar follows in-frame navigation, including hash routes such as `#e=ecran`, so a copied deep link reopens on the same screen.
-- Visitors can switch between mobile, tablet, desktop and full screen, and open a QR code of the page's clean URL ("Open on my phone" / "Ouvrir sur mon téléphone", picked from `Accept-Language`); a phone gets the page itself. The QR code is rendered on the server as inline SVG. The showcase loads no external resources and never shows the product name in its own wording; the desktop frame's address field shows the full host and path, like a browser.
+- The access gate comes first: a protected site shows its gate, then returns to the same URL (query string included) and the showcase.
 - The framed page runs in a sandboxed iframe that allows scripts, same-origin access, forms, popups, modals, downloads and user-clicked `target="_top"` links, but blocks scripted top navigation, so frame-busting code (`if (top !== self) top.location = ...`) stays inside the frame instead of reloading the showcase. As a second safety net, a third scripted load of the showcase within 3 seconds in the same tab shows the page with `?frame=0` for that navigation only. Loads that follow a click or Enter in the framed page (such as `target="_top"` links), reloads and history moves are not counted.
 - A page that hides itself when framed (the classic anti-clickjacking snippet: `body{display:none}` until `self === top`) would leave a blank screen. When the framed page's `<html>` or `<body>` computes to `display:none` or `visibility:hidden` after it loads and the page has an inline frame-busting script (`top.location`, `self !== top`, `window.top != window.self`...), the showcase switches to the page itself with `?frame=0` at once. Without such a script it waits until the page has stayed hidden for 4 seconds, so a loader that hides the page for a moment stays framed. Only that page view leaves the frame; the next page gets the showcase again.
 - The page is looked up before the showcase is sent: only an existing HTML page answered with 200 is framed, so a missing page is a plain 404.
 - A site whose service worker answers navigations cache-first may show without the frame on later visits, because the worker serves the cached page before the request reaches Vanish.
-- Site visits count the showcase page as the visit; the framed page load and the showcase's own switch to `?frame=0` (a same-origin navigation) are not counted again. A `?frame=0` link opened from elsewhere (typed, bookmarked, from mail or chat) counts normally. SPA fallback routes are framed too; custom 404 pages never are.
-- The showcase sends the same `noindex` and `no-referrer` headers as the site, `Cache-Control: private, no-store`, and never `X-Frame-Options`. HTML pages of presented sites add `Vary: Sec-Fetch-Dest`.
+- Site visits count the showcase page as the visit; the framed page loads and the showcase's own switch to `?frame=0` (a same-origin navigation) are not counted again. A `?frame=0` link opened from elsewhere (typed, bookmarked, from mail or chat) counts normally. SPA fallback routes are framed too; custom 404 pages never are.
+- The showcase sends the same `noindex` and `no-referrer` headers as the site, `Cache-Control: private, no-store`, and never `X-Frame-Options`. HTML pages that can be framed (a stored presentation or a `?frame=<device>` link) add `Vary: Sec-Fetch-Dest`.
 
 ### Custom domains
 
@@ -485,7 +504,8 @@ and device class (mobile, tablet, desktop, other). It defaults to 30 days and
 caps the daily counts at 7 days on Free and 400 days on Pro, including today.
 The JSON response includes `daysRequested` and `daysApplied`. The CLI text
 output shows the applied window when the plan caps the request.
-The CLI resolves a site ID before checking for a channel with the same name.
+The CLI checks for a channel in the active organization first, then tries the
+reference as a site ID or slug.
 Days with no visits are omitted from the JSON `byDay` array. The first and last
 timestamps cover the lifetime of the site. The `GET /sites` list includes a
 `visits` summary with a total for the tier's full window and the last visit time.
@@ -552,6 +572,13 @@ vanish collection add directions-ft siteD --label "Bold"
 vanish collection rm directions-ft siteB
 vanish collection delete directions-ft
 ```
+
+In `vanish collection create` and `vanish collection add`, refer to sites
+by channel, ID, slug, or URL. A matching channel in the active organization
+takes precedence over a site ID or slug with the same name. For direct API
+requests, supply a site ID, slug, or URL in `POST /collections` or the `add`
+field of `PATCH /collections/:id`. Unknown sites and sites outside the active
+organization both return HTTP 404 with `site_not_found`.
 
 Collections require authentication, belong to the active organization, and can only include published sites owned by that organization (up to 24 sites per collection; up to 3 active collections on Free, 50 on Pro, and 1,000 on Unlimited). Protected member sites appear as locked cards linking to each site's own gate, expired member sites render as expired cards, empty collections expire after 24 hours, and non-empty collections expire (`410`) when their last site expires. Deleted or expired collection slugs remain tombstoned for other organizations for 30 days.
 

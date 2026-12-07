@@ -301,7 +301,7 @@ export async function resolveOwnedPublishedSite(
   rawRef: string,
 ): Promise<
   | { ok: true; site: Site }
-  | { ok: false; status: 400 | 403 | 404; code: string; error: string }
+  | { ok: false; status: 400 | 404; code: string; error: string }
 > {
   const ref = extractIdentifierFromInput(rawRef);
   if (!ref) {
@@ -318,12 +318,8 @@ export async function resolveOwnedPublishedSite(
     LIMIT 1
   `).bind(ref, ref, ref).first<Site>();
 
-  if (!site) {
+  if (!site || !canOrgAccessResource(org, site)) {
     return { ok: false, status: 404, code: 'site_not_found', error: `Site not found: ${ref}` };
-  }
-
-  if (!canOrgAccessResource(org, site)) {
-    return { ok: false, status: 403, code: 'site_not_owned', error: `Not authorized to include site: ${ref}` };
   }
 
   if (!site.published_at) {

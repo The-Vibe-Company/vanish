@@ -103,22 +103,28 @@ describe('presentation CLI', () => {
 
   it('site --present sends the presentation with the publish and reports it', async () => {
     mockAccountAndPublish();
+    const until = '2027-03-31';
+    routes['POST /sites/draft1/publish'] = () => json(published('draft1', 'mobile', until));
 
-    await siteCommand(folder, { root: 'index.html', present: 'mobile', json: true, clipboard: false });
+    await siteCommand(folder, { root: 'index.html', present: 'mobile', until, json: true, clipboard: false });
 
     const publish = calls.find(call => call.path === '/sites/draft1/publish');
+    expect(calls.find(call => call.path === '/sites' && call.method === 'POST')?.body).toMatchObject({ until });
     expect(publish?.body).toEqual({ settings: { presentation: 'mobile' } });
-    expect(JSON.parse(String(logSpy.mock.calls.at(-1)![0]))).toMatchObject({ id: 'draft1', presentation: 'mobile' });
+    expect(JSON.parse(String(logSpy.mock.calls.at(-1)![0]))).toMatchObject({
+      id: 'draft1', presentation: 'mobile', keepUntil: until,
+    });
   });
 
   it('site --present also applies to replacements', async () => {
     mockAccountAndPublish();
     routes['POST /sites/site123/replacements'] = () => json({ id: 'draft2', token: 'tok2', targetId: 'site123', rootPath: 'index.html', fileCount: 1, maxFiles: 10, maxBytes: null, expires: null }, 201);
-    routes['POST /sites/site123/replacements/draft2/publish'] = () => json(published('site123', 'desktop'));
+    routes['POST /sites/site123/replacements/draft2/publish'] = () => json(published('site123', 'desktop', 'never'));
 
     await siteCommand(folder, { root: 'index.html', update: 'site123', present: 'desktop', json: true, clipboard: false });
 
     expect(calls.find(call => call.path.endsWith('/draft2/publish'))?.body).toMatchObject({ settings: { presentation: 'desktop' } });
+    expect(JSON.parse(String(logSpy.mock.calls.at(-1)![0]))).toMatchObject({ id: 'site123', keepUntil: 'never' });
   });
 
   it('site --present validates the mode and requires login', async () => {
@@ -135,18 +141,37 @@ describe('presentation CLI', () => {
     mockAccountAndPublish();
     await siteCommand(folder, { root: 'index.html', json: true, clipboard: false });
     expect(calls.find(call => call.path === '/sites/draft1/publish')?.body).toEqual({});
+    expect(JSON.parse(String(logSpy.mock.calls.at(-1)![0]))).toMatchObject({ keepUntil: null });
+  });
+
+  it('an update without --present never sends or invents a presentation', async () => {
+    mockAccountAndPublish();
+    routes['GET /sites/site123'] = () => json({
+      id: 'site123', url: 'https://x.vanish.sh/', root_path: 'index.html', file_count: 1, size_bytes: 10,
+      settings: { presentation: 'mobile', cleanUrls: true, spaFallback: false, rewrites: [], notFoundPath: null, keepUntil: null },
+    });
+    routes['POST /sites/site123/replacements'] = () => json({ id: 'draft2', token: 'tok2', targetId: 'site123', rootPath: 'index.html', fileCount: 1, maxFiles: 10, maxBytes: null, expires: null }, 201);
+    routes['POST /sites/site123/replacements/draft2/publish'] = () => json(published('site123', 'mobile', 'never'));
+
+    await siteCommand(folder, { root: 'index.html', update: 'site123', json: true, clipboard: false });
+
+    const body = calls.find(call => call.path.endsWith('/draft2/publish'))?.body as { settings?: Record<string, unknown> };
+    expect(body.settings ?? {}).not.toHaveProperty('presentation');
   });
 
   it('sites info shows the presentation', async () => {
     routes['GET /sites/site123'] = () => json({
       id: 'site123', url: 'https://x.vanish.sh/', root_path: 'index.html', file_count: 1, size_bytes: 10,
-      expires_at: null, settings: { presentation: 'mobile' },
+      expires_at: '2027-03-31T23:59:59.999Z', settings: { presentation: 'mobile', keepUntil: '2027-03-31' },
     });
     routes['GET /sites/site123/files'] = () => json({ site: {}, files: [] });
 
     await siteInfoCommand('site123', {});
     expect(logSpy.mock.calls.map(args => String(args[0]))).toContain('Presentation: mobile');
     expect(errSpy).not.toHaveBeenCalled();
+
+    await siteInfoCommand('site123', { json: true });
+    expect(JSON.parse(String(logSpy.mock.calls.at(-1)![0]))).toMatchObject({ keepUntil: '2027-03-31', files: [] });
   });
 
   function mockAccountAndPublish() {
@@ -160,8 +185,8 @@ describe('presentation CLI', () => {
   }
 });
 
-function published(id: string, presentation: string) {
-  return { ok: true, id, url: `https://${id}.vanish.sh/`, rootPath: 'index.html', size: 11, fileCount: 1, expires: null, settings: { presentation } };
+function published(id: string, presentation: string, keepUntil?: string) {
+  return { ok: true, id, url: `https://${id}.vanish.sh/`, rootPath: 'index.html', size: 11, fileCount: 1, expires: null, settings: { presentation, keepUntil } };
 }
 
 function json(body: unknown, status = 200): Response {
