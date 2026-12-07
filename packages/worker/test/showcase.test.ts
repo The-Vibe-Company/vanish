@@ -99,7 +99,8 @@ describe('presentation showcase', () => {
       // Two shell loads in a tab are legitimate (arrive, then a target=_top link): the third one trips it.
       expect(head).toContain('loads.length>=3');
       expect(head).not.toContain('loads.length>=2');
-      expect(head).toContain('"frame","0"');
+      expect(head).toContain('var P="frame"');
+      expect(head).toContain('add(strip(new URL(location.href)),"0")');
       // Loads that follow a click or Enter in the framed page (target=_top links) are not counted.
       expect(head).toContain('vs-user-nav');
       expect(html).toContain('"userNavKey":"vs-user-nav"');
@@ -354,10 +355,14 @@ describe('presentation showcase', () => {
         expect(html).toContain(`data-mode="${device}"`);
         expectNoControls(html);
         // The address bar keeps ?frame=<device> while browsing; the framed page never sees it.
-        expect(configOf(html)).toMatchObject({ mode: device, linkMode: device, rawParam: 'frame', switchValues: ['0', 'mobile', 'tablet', 'desktop'] });
+        expect(configOf(html)).toMatchObject({ mode: device, linkMode: device, rawParam: 'frame', rawValue: '0' });
         expect(html).toContain(`<span id="vs-address">localhost:8787/s/${site.id}/?tab=2</span>`);
         expect(html).toContain(`<a href="/s/${site.id}/?tab=2&amp;frame=0">`);
       }
+
+      // The address keeps the page's own encoding.
+      const encoded = await (await request(`/s/${site.id}/?q=a%20b&frame=desktop&r=c+d`, { headers: navigation() })).text();
+      expect(encoded).toContain(`<span id="vs-address">localhost:8787/s/${site.id}/?q=a%20b&amp;r=c+d</span>`);
 
       // The framed page keeps the demo's own query string, without our switch.
       const framed = await request(`/s/${site.id}/?tab=2`, { headers: iframeLoad() });
@@ -409,11 +414,47 @@ describe('presentation showcase', () => {
       expect(await (await request(`/s/${site.id}/?frame=desktop`, { headers: navigation({ 'User-Agent': IPHONE_UA }) })).text()).toBe(INDEX_HTML);
     });
 
-    it('keeps the access gate first for framed links', async () => {
+    it('keeps the access gate first for framed links, then returns to the framed link', async () => {
       const site = await publishDemo({}, { mode: 'password', password: 'jury-password' });
-      const gate = await request(`/s/${site.id}/?frame=mobile`, { headers: navigation() });
+      const gate = await request(`/s/${site.id}/?tab=2&frame=mobile`, { headers: navigation() });
       expect(gate.status).toBe(401);
-      expect(await gate.text()).not.toContain('data-vanish-showcase');
+      const gateHtml = await gate.text();
+      expect(gateHtml).not.toContain('data-vanish-showcase');
+      expect(gateHtml).toContain(`name="return" value="/s/${site.id}/?tab=2&amp;frame=mobile"`);
+
+      const unlocked = await request('/.vanish/access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ site: site.id, password: 'jury-password', return: `/s/${site.id}/?tab=2&frame=mobile` }).toString(),
+      });
+      expect(unlocked.status).toBe(303);
+      expect(unlocked.headers.get('Location')).toBe(`/s/${site.id}/?tab=2&frame=mobile`);
+      const cookie = unlocked.headers.get('Set-Cookie')!.split(';')[0];
+      const shell = await request(`/s/${site.id}/?tab=2&frame=mobile`, { headers: navigation({ Cookie: cookie }) });
+      expect(await shell.text()).toContain('data-mode="mobile"');
+    });
+
+    it('carries a link frame across user-clicked target=_top links in the shell script', async () => {
+      const site = await publishDemo({});
+      const html = await (await request(`/s/${site.id}/?frame=tablet`, { headers: navigation() })).text();
+      expect(html).toContain("closest('a[href]')");
+      expect(html).toContain('/^_(top|parent)$/i');
+      const scripts = [...html.matchAll(/<script nonce="[^"]+">([\s\S]*?)<\/script>/g)].map(m => m[1]);
+      expect(scripts).toHaveLength(2);
+      for (const script of scripts) {
+        expect(() => new Function(script)).not.toThrow();
+        // Both scripts strip our switches with the same function.
+        expect(script).toContain('function strip(u){');
+      }
+      const source = html.match(/var P=[\s\S]*?function add\(u,v\)\{.*?return u;\}/)![0];
+      const { strip, add } = new Function(`${source};return {strip:strip,add:add};`)() as { strip: (u: URL) => URL; add: (u: URL, v: string) => URL };
+      expect(strip(new URL('http://x.test/a?tab=2&frame=mobile&frame=3#e=1')).href).toBe('http://x.test/a?tab=2&frame=3#e=1');
+      expect(strip(new URL('http://x.test/a?frame=0&frame=desktop')).href).toBe('http://x.test/a');
+      // The page's own query string is kept byte for byte.
+      expect(strip(new URL('http://x.test/a?q=a%20b&frame=mobile&r=c+d&x')).href).toBe('http://x.test/a?q=a%20b&r=c+d&x');
+      expect(strip(new URL('http://x.test/a?q=%E0%A4%A&frame')).href).toBe('http://x.test/a?q=%E0%A4%A&frame');
+      expect(add(strip(new URL('http://x.test/a?q=a%20b&frame=tablet')), 'tablet').href).toBe('http://x.test/a?q=a%20b&frame=tablet');
+      expect(add(new URL('http://x.test/a'), '0').href).toBe('http://x.test/a?frame=0');
     });
 
     it('counts one visit per human visit in every mode', async () => {

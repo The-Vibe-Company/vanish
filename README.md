@@ -101,7 +101,7 @@ June 30, 2027 UTC. Vanish sends `X-Robots-Tag: noindex, nofollow, noarchive`
 automatically. Anyone with the URL can open a link-access demo.
 
 Save the returned `url` and `id`. Check the buyer's view in a signed-out
-browser. On a desktop browser, mobile presentation wraps the page in a
+browser. On a desktop browser, mobile presentation can wrap the page in a
 phone frame. Append `?frame=0` to open the raw page. Link preview bots get
 the real page. A classic anti-clickjacking snippet that hides the body until
 `self === top` can leave a blank iframe. Open the raw URL in that case.
@@ -345,7 +345,7 @@ vanish sites info quiet-river-42                         # Presentation: desktop
 | `...?frame=desktop` | the page in a browser window |
 | `...?frame=0` | the plain page, even on a presented site (the older `?vanish-raw=1` still works but is never generated) |
 
-Any other `frame` value (`?frame=3`) is the page's own parameter and is left alone. The parameter stays in the address bar while the visitor browses inside the frame, and is never passed to the framed page, so a demo that reads its own query string (`?tab=2&frame=mobile` frames `?tab=2`) works unchanged.
+Any other `frame` value (`?frame=3`) is the page's own parameter and is left alone. The parameter stays in the address bar while the visitor browses inside the frame (and across same-site `target="_top"` links), and is never passed to the framed page, so a demo that reads its own query string (`?tab=2&frame=mobile` frames `?tab=2`, byte for byte) works unchanged. A phone, a link preview or a protected site's gate gets the URL as it is; after the gate, the visitor returns to the same link, query string included.
 
 How it is served (same URL, same host, so access cookies and custom domains just work):
 
@@ -354,7 +354,7 @@ How it is served (same URL, same host, so access cookies and custom domains just
 - Phones (and tablets, except for `mobile`) get the page directly, whatever the setting or the link. Bots, link previews (Slack, Teams, Outlook, WhatsApp...), mail scanners and headless browsers get the page too (the same agent list as visit counting), so unfurls keep the page's title and preview image.
 - A browser window too small for the frame (short side up to 500 px, touch screens up to 1100 px for `tablet`/`desktop`, or at most 820 px wide for `tablet`) shows the page full-bleed with no frame.
 - The address bar follows in-frame navigation, including hash routes such as `#e=ecran`, so a copied deep link reopens on the same screen.
-- The access gate comes first: a protected site shows its gate, then the showcase.
+- The access gate comes first: a protected site shows its gate, then returns to the same URL (query string included) and the showcase.
 - The framed page runs in a sandboxed iframe that allows scripts, same-origin access, forms, popups, modals, downloads and user-clicked `target="_top"` links, but blocks scripted top navigation, so frame-busting code (`if (top !== self) top.location = ...`) stays inside the frame instead of reloading the showcase. As a second safety net, a third scripted load of the showcase within 3 seconds in the same tab shows the page with `?frame=0` for that navigation only. Loads that follow a click or Enter in the framed page (such as `target="_top"` links), reloads and history moves are not counted.
 - A page that hides itself when framed (the classic anti-clickjacking snippet: `body{display:none}` until `self === top`) would leave a blank screen. When the framed page's `<html>` or `<body>` computes to `display:none` or `visibility:hidden` after it loads and the page has an inline frame-busting script (`top.location`, `self !== top`, `window.top != window.self`...), the showcase switches to the page itself with `?frame=0` at once. Without such a script it waits until the page has stayed hidden for 4 seconds, so a loader that hides the page for a moment stays framed. Only that page view leaves the frame; the next page gets the showcase again.
 - The page is looked up before the showcase is sent: only an existing HTML page answered with 200 is framed, so a missing page is a plain 404.

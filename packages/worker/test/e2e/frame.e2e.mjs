@@ -50,7 +50,7 @@ const site = join(work, 'site');
 mkdirSync(site);
 const style = 'body{margin:0;font:18px/1.5 system-ui;background:#0f766e;color:#fff;min-height:100vh;display:grid;place-items:center;text-align:center}a{color:#fff}';
 writeFileSync(join(site, 'index.html'), `<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>Orion app</title><style>${style}</style></head>
-<body><main><h1 id="tab">Home</h1><p id="query"></p><p><a id="tab3" href="?tab=3">Tab 3</a> · <a id="about" href="about.html">About</a></p></main>
+<body><main><h1 id="tab">Home</h1><p id="query"></p><p><a id="tab3" href="?tab=3">Tab 3</a> · <a id="about" href="about.html">About</a> · <a id="top" href="about.html?from=top" target="_top">Open about</a></p></main>
 <script>var q=new URLSearchParams(location.search);document.getElementById('tab').textContent=q.get('tab')?'Tab '+q.get('tab'):'Home';document.getElementById('query').textContent='search: '+(location.search||'(none)');</script></body></html>`);
 writeFileSync(join(site, 'about.html'), `<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>About Orion</title><style>${style.replace('#0f766e', '#7c3aed')}</style></head>
 <body><main><h1>About</h1><p><a id="home" href="index.html?tab=2">Back to tab 2</a></p></main></body></html>`);
@@ -160,7 +160,26 @@ for (const device of ['mobile', 'tablet', 'desktop']) {
   assert.equal(new URL(page.url()).search, '?tab=2&frame=mobile');
   assert.equal(new URL(await frameUrl(page)).search, '?tab=2');
 
+  // The page's own query string reaches the framed page byte for byte.
+  await page.goto(`${plain.url}?q=a%20b&frame=mobile&r=c+d`);
+  await frame.locator('#query').waitFor();
+  assert.equal(await frame.locator('#query').textContent(), 'search: ?q=a%20b&r=c+d');
+  await settle();
+  assert.equal(new URL(page.url()).search, '?q=a%20b&r=c+d&frame=mobile');
+  expectedPlain += 1;
+
+  // A same-site target=_top link keeps the frame the link asked for.
+  await frame.locator('#top').click();
+  await page.waitForURL((url) => url.pathname.endsWith('/about.html'));
+  await frame.locator('#home').waitFor();
+  assert.equal(await page.getAttribute('html', 'data-mode'), 'mobile');
+  assert.equal(new URL(page.url()).search, '?from=top&frame=mobile');
+  assert.equal(new URL(await frameUrl(page)).search, '?from=top');
+  expectedPlain += 1;
+
   // Reloading the copied address reopens the same frame and screen.
+  await page.goto(`${plain.url}?tab=2&frame=mobile`);
+  expectedPlain += 1;
   await page.reload();
   await frame.locator('#tab').waitFor();
   assert.equal(await page.getAttribute('html', 'data-mode'), 'mobile');
@@ -168,7 +187,7 @@ for (const device of ['mobile', 'tablet', 'desktop']) {
   expectedPlain += 1;
   assert.deepEqual(errors, []);
   await context.close();
-  log('in-frame navigation keeps ?frame=mobile in the address bar; the page\'s own ?tab= works framed');
+  log('in-frame navigation and target=_top links keep ?frame=mobile in the address bar; the page\'s own ?tab= and encoding reach it unchanged');
 }
 
 // 4. ?frame=0 and unknown values: the page.

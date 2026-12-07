@@ -153,7 +153,6 @@ export function renderShowcase({ url, presentation, fromLink = false, locale, ba
     linkMode: fromLink ? presentation : null,
     rawParam: RAW_PARAM,
     rawValue: RAW_VALUE,
-    switchValues: FRAME_SWITCH_VALUES,
     hiddenMs: HIDDEN_PAGE_FALLBACK_MS,
     bustPattern: FRAME_BUST_PATTERN.source,
     userNavKey: USER_NAV_KEY,
@@ -198,6 +197,16 @@ ${deviceFrameMarkup(iframe, escapeHtml(address), url.protocol === 'https:')}
   return new Response(html, { status: 200, headers });
 }
 
+/**
+ * Client twin of `withoutFrameParams`, shared by both inline scripts: removes
+ * our `frame` switches so they never reach the framed page (the page's own
+ * `frame` values and other parameters are kept as-is).
+ */
+const STRIP_SCRIPT = `var P=${JSON.stringify(RAW_PARAM)},SW=${JSON.stringify(FRAME_SWITCH_VALUES)};
+function dec(s){try{return decodeURIComponent(s.replace(/\\+/g,' '));}catch(e){return null;}}
+function strip(u){var parts=u.search.slice(1).split('&').filter(Boolean),kept=parts.filter(function(s){var i=s.indexOf('=');return !(i>=0&&dec(s.slice(0,i))===P&&SW.indexOf(dec(s.slice(i+1)))>=0);});if(kept.length!==parts.length)u.search=kept.length?'?'+kept.join('&'):'';return u;}
+function add(u,v){u.search=(u.search.length>1?u.search+'&':'?')+P+'='+v;return u;}`;
+
 /** Set by the shell when the visitor clicks or presses Enter in the framed page; read once by the next shell load. */
 const USER_NAV_KEY = 'vs-user-nav';
 
@@ -211,11 +220,9 @@ const USER_NAV_KEY = 'vs-user-nav';
  *   not counted. Nothing is remembered beyond the 3-second window.
  */
 function guardScript(): string {
-  const param = JSON.stringify(RAW_PARAM);
-  const value = JSON.stringify(RAW_VALUE);
-  const ours = JSON.stringify(FRAME_SWITCH_VALUES);
   return `(function(){
-function raw(){var u=new URL(location.href),k=[];u.searchParams.forEach(function(v,n){if(!(n===${param}&&${ours}.indexOf(v)>=0))k.push([n,v]);});k.push([${param},${value}]);u.search=new URLSearchParams(k).toString();location.replace(u.href);}
+${STRIP_SCRIPT}
+function raw(){location.replace(add(strip(new URL(location.href)),${JSON.stringify(RAW_VALUE)}).href);}
 try{if(window.parent!==window&&window.parent.document.documentElement.hasAttribute('data-vanish-showcase')){raw();return;}}catch(e){}
 try{
 var now=Date.now(),act=Number(sessionStorage.getItem(${JSON.stringify(USER_NAV_KEY)}))||0;
@@ -303,12 +310,7 @@ function layout(){
 var pending=0;
 addEventListener('resize',function(){if(!pending)pending=requestAnimationFrame(function(){pending=0;layout();});});
 // Our frame switches never reach the framed page, so the page's own query string is untouched.
-function strip(u){
-  var kept=[],changed=false;
-  u.searchParams.forEach(function(v,k){if(k===cfg.rawParam&&cfg.switchValues.indexOf(v)>=0)changed=true;else kept.push([k,v]);});
-  if(changed)u.search=new URLSearchParams(kept).toString();
-  return u;
-}
+${STRIP_SCRIPT}
 function here(){return location.pathname+location.search+location.hash;}
 function sync(){
   try{
@@ -317,7 +319,7 @@ function sync(){
     var u=strip(new URL(loc.href));
     addr.textContent=location.host+u.pathname+u.search;
     // A frame asked for by the link stays in the address bar while the visitor browses.
-    if(cfg.linkMode)u.searchParams.append(cfg.rawParam,cfg.linkMode);
+    if(cfg.linkMode)add(u,cfg.linkMode);
     var next=u.pathname+u.search+u.hash;
     if(next!==here())history.replaceState(history.state,'',next);
     var title=w.document.title;
@@ -356,9 +358,7 @@ function watchHidden(){
       if(busting===null)busting=bustsFrames(w.document);
       if(!busting&&Date.now()-start<cfg.hiddenMs)return;
       clearInterval(hideTimer);
-      var u=strip(new URL(w.location.href));
-      u.searchParams.append(cfg.rawParam,cfg.rawValue);
-      location.replace(u.href);
+      location.replace(add(strip(new URL(w.location.href)),cfg.rawValue).href);
     }catch(e){clearInterval(hideTimer);}
   }
   hideTimer=setInterval(check,100);
@@ -366,7 +366,19 @@ function watchHidden(){
 }
 // A click or Enter in the framed page may be a target=_top link: tell the next shell load it was the visitor.
 var watchedDoc=null;
-function markUser(e){if(e.type==='click'||e.key==='Enter'){try{sessionStorage.setItem(cfg.userNavKey,String(Date.now()));}catch(x){}}}
+function markUser(e){
+  if(e.type!=='click'&&e.key!=='Enter')return;
+  try{sessionStorage.setItem(cfg.userNavKey,String(Date.now()));}catch(x){}
+  // A frame asked for by the link also follows a same-site target=_top link (unless it names its own frame switch).
+  if(e.type!=='click'||!cfg.linkMode)return;
+  try{
+    var a=e.target&&e.target.closest&&e.target.closest('a[href]');
+    if(!a||!/^_(top|parent)$/i.test(a.target||''))return;
+    var u=new URL(a.href,location.href);
+    if(u.origin!==location.origin||strip(new URL(u.href)).href!==u.href)return;
+    a.href=add(u,cfg.linkMode).href;
+  }catch(x){}
+}
 setInterval(function(){
   try{
     var d=frame.contentDocument;

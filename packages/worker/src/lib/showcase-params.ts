@@ -23,8 +23,8 @@ const LEGACY_RAW_PARAM = 'vanish-raw';
 /** `frame` values that are ours (the raw switch and the device names); every other value belongs to the page. */
 export const FRAME_SWITCH_VALUES: readonly string[] = [RAW_VALUE, ...FRAMED_PRESENTATIONS];
 
-function isFrameSwitch(value: string): boolean {
-  return FRAME_SWITCH_VALUES.includes(value);
+function isFrameSwitch(value: string | null): boolean {
+  return value !== null && FRAME_SWITCH_VALUES.includes(value);
 }
 
 export function isRawPageRequest(url: URL): boolean {
@@ -43,13 +43,32 @@ export function requestedFrame(url: URL): 'raw' | FramedDevice | null {
   return (device as FramedDevice | undefined) ?? null;
 }
 
-/** Same URL without our `frame` switches and the legacy raw switch (the page's own parameters are kept as-is). */
+/**
+ * Same URL without our `frame` switches and the legacy raw switch. The page's
+ * own parameters are kept byte for byte (order and encoding), so a page that
+ * reads `location.search` itself sees exactly its own query string.
+ */
 export function withoutFrameParams(url: URL): URL {
   const clean = new URL(url.toString());
-  const ours = ([key, value]: [string, string]) => (key === RAW_PARAM && isFrameSwitch(value)) || key === LEGACY_RAW_PARAM;
-  const entries = Array.from(clean.searchParams.entries());
-  if (entries.some(ours)) {
-    clean.search = new URLSearchParams(entries.filter(entry => !ours(entry))).toString();
+  const parts = clean.search.slice(1).split('&').filter(Boolean);
+  const kept = parts.filter(part => {
+    const [key, value] = decodeQueryPart(part);
+    return !((key === RAW_PARAM && isFrameSwitch(value)) || (key === LEGACY_RAW_PARAM && value === '1'));
+  });
+  if (kept.length !== parts.length) {
+    clean.search = kept.length ? `?${kept.join('&')}` : '';
   }
   return clean;
+}
+
+function decodeQueryPart(part: string): [string, string | null] {
+  const at = part.indexOf('=');
+  const decode = (value: string) => {
+    try {
+      return decodeURIComponent(value.replace(/\+/g, ' '));
+    } catch {
+      return null;
+    }
+  };
+  return [decode(at < 0 ? part : part.slice(0, at)) ?? '', at < 0 ? '' : decode(part.slice(at + 1))];
 }
