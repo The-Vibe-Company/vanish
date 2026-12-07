@@ -136,8 +136,86 @@ describe('StripeClient.createCustomer', () => {
     expect(await client.listOpenCheckoutSessions('cus_1')).toEqual([
       { id: 'cs_1', url: 'https://stripe.test/cs_1', status: 'open', expires_at: 9999999999 },
     ]);
-    expect(await client.cancelSubscription('sub_dup')).toEqual({ id: 'sub_dup', status: 'canceled' });
+    expect(await client.cancelSubscription('sub_dup')).toEqual({
+      id: 'sub_dup',
+      status: 'canceled',
+      canceled_at: null,
+    });
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('lists all subscription invoices, voids open invoices, and retrieves single invoices', async () => {
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target === 'https://api.stripe.com/v1/invoices?subscription=sub_sepa&limit=10&expand%5B%5D=data.payments') {
+        return Response.json({
+          data: [
+            {
+              id: 'in_open_1',
+              subscription: 'sub_sepa',
+              status: 'open',
+              amount_paid: 0,
+              amount_due: 1000,
+              currency: 'eur',
+              created: 1700000000,
+              payment_intent: 'pi_sepa_1',
+            },
+          ],
+        });
+      }
+      if (target === 'https://api.stripe.com/v1/invoices/in_open_1/void' && init?.method === 'POST') {
+        const headers = init.headers as Record<string, string>;
+        expect(headers['Idempotency-Key']).toBe('void-dup:sub_sepa:in_open_1');
+        return Response.json({ id: 'in_open_1', status: 'void' });
+      }
+      if (target === 'https://api.stripe.com/v1/invoices/in_open_1?expand[]=payments' && init?.method === 'GET') {
+        return Response.json({
+          id: 'in_open_1',
+          parent: { subscription_details: { subscription: 'sub_sepa' } },
+          status: 'paid',
+          amount_paid: 1000,
+          amount_due: 0,
+          currency: 'eur',
+          created: 1700000000,
+          payments: { data: [{ status: 'paid', payment: { payment_intent: 'pi_sepa_1' } }] },
+        });
+      }
+      throw new Error(`Unexpected call: ${init?.method} ${target}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new StripeClient('sk_test_fake');
+    const invoices = await client.listSubscriptionInvoices('sub_sepa');
+    expect(invoices).toEqual([
+      {
+        id: 'in_open_1',
+        subscription: 'sub_sepa',
+        status: 'open',
+        amount_paid: 0,
+        amount_due: 1000,
+        currency: 'eur',
+        created: 1700000000,
+        payment_intent: 'pi_sepa_1',
+        charge: null,
+      },
+    ]);
+
+    expect(await client.voidInvoice('in_open_1', { idempotencyKey: 'void-dup:sub_sepa:in_open_1' })).toEqual({
+      id: 'in_open_1',
+      status: 'void',
+    });
+
+    expect(await client.getInvoice('in_open_1')).toEqual({
+      id: 'in_open_1',
+      subscription: 'sub_sepa',
+      status: 'paid',
+      amount_paid: 1000,
+      amount_due: 0,
+      currency: 'eur',
+      created: 1700000000,
+      payment_intent: 'pi_sepa_1',
+      charge: null,
+    });
   });
 
   it('paginates listCustomerSubscriptions across pages using starting_after until has_more is false', async () => {

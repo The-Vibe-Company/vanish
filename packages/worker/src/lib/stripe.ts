@@ -11,7 +11,20 @@ export interface StripeSubscription {
   id: string;
   status: string;
   customer: string;
+  canceled_at: number | null;
   metadata: Record<string, string>;
+}
+
+export interface StripeInvoice {
+  id: string;
+  subscription: string | null;
+  status: string;
+  amount_paid: number;
+  amount_due: number;
+  currency: string;
+  created: number | null;
+  payment_intent: string | null;
+  charge: string | null;
 }
 
 export interface StripePaidInvoice {
@@ -19,6 +32,7 @@ export interface StripePaidInvoice {
   status: string;
   amount_paid: number;
   currency: string;
+  created?: number | null;
   payment_intent: string | null;
   charge: string | null;
 }
@@ -232,12 +246,14 @@ export class StripeClient {
       id: data.id as string,
       status: data.status as string,
       customer: data.customer as string,
+      canceled_at: typeof data.canceled_at === 'number' ? data.canceled_at : null,
       metadata: extractStringRecord(data.metadata),
     };
   }
 
   /**
-   * Update metadata on a Stripe subscription (merges with existing metadata).
+   * Update metadata on a Stripe subscription (merges with existing metadata;
+   * empty string values delete keys in Stripe).
    */
   async updateSubscriptionMetadata(
     subscriptionId: string,
@@ -258,6 +274,7 @@ export class StripeClient {
       id: String(data.id || subscriptionId),
       status: String(data.status || ''),
       customer: String(data.customer || ''),
+      canceled_at: typeof data.canceled_at === 'number' ? data.canceled_at : null,
       metadata: extractStringRecord(data.metadata),
     };
   }
@@ -332,11 +349,117 @@ export class StripeClient {
   async cancelSubscription(subscriptionId: string): Promise<{
     id: string;
     status: string;
+    canceled_at: number | null;
   }> {
     const data = await this.request('DELETE', `/subscriptions/${encodeURIComponent(subscriptionId)}`);
     return {
       id: String(data.id || subscriptionId),
       status: String(data.status || 'canceled'),
+      canceled_at: typeof data.canceled_at === 'number' ? data.canceled_at : null,
+    };
+  }
+
+  /**
+   * List recent invoices (all statuses) for a subscription, expanding payments where supported.
+   */
+  async listSubscriptionInvoices(subscriptionId: string): Promise<StripeInvoice[]> {
+    const expandedParams = new URLSearchParams({
+      subscription: subscriptionId,
+      limit: '10',
+    });
+    expandedParams.append('expand[]', 'data.payments');
+
+    let data: Record<string, unknown>;
+    try {
+      data = await this.request('GET', `/invoices?${expandedParams.toString()}`);
+    } catch (err) {
+      if (isStripeNotFoundError(err)) {
+        return [];
+      }
+      if (err instanceof StripeApiError && err.status === 400) {
+        const fallbackParams = new URLSearchParams({
+          subscription: subscriptionId,
+          limit: '10',
+        });
+        try {
+          data = await this.request('GET', `/invoices?${fallbackParams.toString()}`);
+        } catch (fallbackErr) {
+          if (isStripeNotFoundError(fallbackErr)) {
+            return [];
+          }
+          throw fallbackErr;
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    const items = Array.isArray(data.data) ? data.data as Array<Record<string, unknown>> : [];
+    return items.map(parseStripeInvoice);
+  }
+
+  /**
+   * Retrieve a single Stripe invoice, expanding payments where supported.
+   */
+  async getInvoice(invoiceId: string): Promise<StripeInvoice | null> {
+    const encodedId = encodeURIComponent(invoiceId);
+    let data: Record<string, unknown>;
+    try {
+      data = await this.request('GET', `/invoices/${encodedId}?expand[]=payments`);
+    } catch (err) {
+      if (isStripeNotFoundError(err)) {
+        return null;
+      }
+      if (err instanceof StripeApiError && err.status === 400) {
+        try {
+          data = await this.request('GET', `/invoices/${encodedId}`);
+        } catch (fallbackErr) {
+          if (isStripeNotFoundError(fallbackErr)) {
+            return null;
+          }
+          throw fallbackErr;
+        }
+      } else {
+        throw err;
+      }
+    }
+    return parseStripeInvoice(data);
+  }
+
+  /**
+   * Void an open Stripe invoice so delayed/pending billing cannot collect payment.
+   */
+  async voidInvoice(
+    invoiceId: string,
+    options?: { idempotencyKey?: string },
+  ): Promise<{ id: string; status: string }> {
+    const data = await this.request(
+      'POST',
+      `/invoices/${encodeURIComponent(invoiceId)}/void`,
+      {},
+      options,
+    );
+    return {
+      id: String(data.id || invoiceId),
+      status: String(data.status || 'void'),
+    };
+  }
+
+  /**
+   * Resolve payment_intent / charge for an invoice via /v1/invoice_payments when not present inline.
+   */
+  async resolveInvoicePaymentTarget(
+    invoice: StripeInvoice,
+    options?: { paidOnly?: boolean },
+  ): Promise<StripeInvoice> {
+    if (invoice.payment_intent || invoice.charge || !invoice.id) {
+      return invoice;
+    }
+    const target = await this.getInvoicePaymentTarget(invoice.id, options?.paidOnly ?? true);
+    return {
+      ...invoice,
+      payment_intent: target.paymentIntent,
+      charge: target.charge,
     };
   }
 
@@ -396,7 +519,7 @@ export class StripeClient {
       let { paymentIntent, charge } = extractInvoicePaymentTarget(item);
 
       if (!paymentIntent && !charge && invoiceId) {
-        const fromPaymentsEndpoint = await this.getInvoicePaymentTarget(invoiceId);
+        const fromPaymentsEndpoint = await this.getInvoicePaymentTarget(invoiceId, true);
         paymentIntent = fromPaymentsEndpoint.paymentIntent;
         charge = fromPaymentsEndpoint.charge;
       }
@@ -406,6 +529,7 @@ export class StripeClient {
         status: 'paid',
         amount_paid: amountPaid,
         currency: String(item.currency || 'eur').toLowerCase(),
+        ...(typeof item.created === 'number' ? { created: item.created } : {}),
         payment_intent: paymentIntent,
         charge,
       };
@@ -413,15 +537,15 @@ export class StripeClient {
     return null;
   }
 
-  private async getInvoicePaymentTarget(invoiceId: string): Promise<{
+  private async getInvoicePaymentTarget(invoiceId: string, paidOnly: boolean): Promise<{
     paymentIntent: string | null;
     charge: string | null;
   }> {
-    const params = new URLSearchParams({
-      invoice: invoiceId,
-      status: 'paid',
-      limit: '10',
-    });
+    const params = new URLSearchParams({ invoice: invoiceId });
+    if (paidOnly) {
+      params.set('status', 'paid');
+    }
+    params.set('limit', '10');
     try {
       const data = await this.request('GET', `/invoice_payments?${params.toString()}`);
       const items = Array.isArray(data.data) ? data.data as Array<Record<string, unknown>> : [];
@@ -537,6 +661,40 @@ function extractTargetFromInvoicePayments(entries: unknown[]): {
   }
 
   return fallback;
+}
+
+function extractInvoiceSubscriptionId(invoice: Record<string, unknown>): string | null {
+  const direct = extractStripeObjectId(invoice.subscription);
+  if (direct) {
+    return direct;
+  }
+  if (invoice.parent && typeof invoice.parent === 'object') {
+    const parent = invoice.parent as Record<string, unknown>;
+    if (parent.subscription_details && typeof parent.subscription_details === 'object') {
+      const subId = extractStripeObjectId(
+        (parent.subscription_details as Record<string, unknown>).subscription,
+      );
+      if (subId) {
+        return subId;
+      }
+    }
+  }
+  return null;
+}
+
+function parseStripeInvoice(item: Record<string, unknown>): StripeInvoice {
+  const { paymentIntent, charge } = extractInvoicePaymentTarget(item);
+  return {
+    id: String(item.id || ''),
+    subscription: extractInvoiceSubscriptionId(item),
+    status: String(item.status || ''),
+    amount_paid: typeof item.amount_paid === 'number' ? item.amount_paid : 0,
+    amount_due: typeof item.amount_due === 'number' ? item.amount_due : 0,
+    currency: String(item.currency || 'eur').toLowerCase(),
+    created: typeof item.created === 'number' ? item.created : null,
+    payment_intent: paymentIntent,
+    charge,
+  };
 }
 
 function extractInvoicePaymentTarget(invoice: Record<string, unknown>): {
