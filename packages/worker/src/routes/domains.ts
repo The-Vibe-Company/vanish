@@ -14,6 +14,8 @@ import {
   normalizeHostname,
   requestCustomHostname,
   syncDomain,
+  hostnameAncestors,
+  type SyncableDomain,
 } from '../lib/custom-domains.js';
 import { SITE_HEALTH_PATH } from '../lib/site-health.js';
 import { siteSlugActorId } from '../lib/site-slug.js';
@@ -122,7 +124,14 @@ domains.post('/domains', async (c) => {
       INSERT INTO custom_domains (
         hostname, user_id, org_id, channel, parent_hostname, managed_dns,
         status, dns_records, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'pending_dns', '[]', ?, ?)
+      )
+      SELECT ?, ?, ?, ?, ?, ?, 'pending_dns', '[]', ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM custom_domains
+        WHERE hostname IN (SELECT value FROM json_each(?))
+          AND (verified_at IS NOT NULL OR status = 'active')
+          AND (org_id IS NOT ? OR ? IS NULL)
+      )
     `).bind(
       hostname,
       user.id,
@@ -132,6 +141,9 @@ domains.post('/domains', async (c) => {
       target.managedDns ? 1 : 0,
       now,
       now,
+      JSON.stringify(target.managedDns ? [] : hostnameAncestors(hostname)),
+      orgId,
+      target.parentHostname,
     ).run();
     if (inserted?.meta && inserted.meta.changes !== 1) {
       return c.json({
@@ -347,6 +359,13 @@ domains.post('/domains/:hostname/verify', async (c) => {
     return c.json({ error: 'Upgrade to Pro to reactivate this domain', code: 'pro_required' }, 403);
   }
   if (!domain.provider_hostname_id) {
+    const target = await resolveDomainTarget(c.env, orgId, domain.hostname);
+    if (!target || target.parentHostname !== domain.parent_hostname) {
+      return c.json({
+        error: 'The parent namespace or custom domain is no longer available',
+        code: 'domain_parent_changed',
+      }, 409);
+    }
     try {
       const provider = await adoptOrCreateProviderHostname(c.env, domain.hostname, domain.managed_dns === 1);
       const persisted = await persistProvisionedHostname(c.env, orgId, domain.hostname, provider);
@@ -375,7 +394,7 @@ domains.post('/domains/:hostname/verify', async (c) => {
       }, 502);
     }
   }
-  return c.json(domainToJson(await syncDomain(c.env, domain)));
+  return c.json(domainToJson(await syncDomain(c.env, domain, true)));
 });
 
 domains.patch('/domains/:hostname', async (c) => {
@@ -454,13 +473,13 @@ domains.delete('/domains/:hostname', async (c) => {
   return c.json({ ok: true, hostname });
 });
 
-async function findOwnedDomain(env: Env, orgId: string, hostname: string): Promise<CustomDomain | null> {
+async function findOwnedDomain(env: Env, orgId: string, hostname: string): Promise<SyncableDomain | null> {
   return env.DB.prepare(`
     SELECT hostname, user_id, org_id, channel, parent_hostname, managed_dns, provider_hostname_id, status, dns_records, last_error,
-           verified_at, grace_expires_at, created_at, updated_at
+           verified_at, grace_expires_at, created_at, updated_at, http_validation_attempted_for
     FROM custom_domains
     WHERE org_id = ? AND hostname = ?
-  `).bind(orgId, hostname).first<CustomDomain>();
+  `).bind(orgId, hostname).first<SyncableDomain>();
 }
 
 type ProvisionedHostname = Awaited<ReturnType<typeof adoptOrCreateProviderHostname>>;
@@ -523,20 +542,17 @@ async function resolveDomainTarget(env: Env, orgId: string, input: string): Prom
   }
 
   if (!normalizeCustomHostname(hostname, env.BASE_URL)) return null;
-  const parentHostname = hostname.split('.').slice(1).join('.');
-  const ownedParent = await env.DB.prepare(`
-    SELECT hostname FROM custom_domains
-    WHERE org_id = ? AND hostname = ? AND parent_hostname IS NULL AND status != 'deleting'
-  `).bind(orgId, parentHostname).first<Pick<CustomDomain, 'hostname'>>();
-  if (ownedParent) {
-    const childLabel = hostname.split('.')[0] || '';
-    if (!validateChildDomainLabel(childLabel).ok) return null;
-  }
-  return {
-    hostname,
-    parentHostname: ownedParent?.hostname || null,
-    managedDns: false,
-  };
+  const ancestors = hostnameAncestors(hostname);
+  const { results } = await env.DB.prepare(`
+    SELECT hostname, org_id, parent_hostname, status FROM custom_domains
+    WHERE hostname IN (SELECT value FROM json_each(?))
+      AND (org_id = ? OR verified_at IS NOT NULL OR status = 'active')
+  `).bind(JSON.stringify(ancestors), orgId).all<Pick<CustomDomain, 'hostname' | 'org_id' | 'parent_hostname' | 'status'>>();
+  if (results.some(ancestor => ancestor.org_id !== orgId)) return null;
+  const parent = results.find(ancestor => ancestor.hostname === ancestors[0]);
+  if (results.length > 0 && (!parent || parent.parent_hostname || parent.status === 'deleting')) return null;
+  if (parent && !validateChildDomainLabel(hostname.split('.')[0]).ok) return null;
+  return { hostname, parentHostname: parent?.hostname ?? null, managedDns: false };
 }
 
 async function findReservation(env: Env, orgId: string): Promise<DomainReservation | null> {

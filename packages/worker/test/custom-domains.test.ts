@@ -4,7 +4,6 @@ import {
   beginDomainGrace,
   createProviderHostname,
   deleteProviderHostname,
-  getProviderHostname,
   maintainCustomDomains,
   normalizeCustomHostname,
   requestCustomHostname,
@@ -52,7 +51,11 @@ describe('custom domains', () => {
         },
       },
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('fetch', (url: string | URL, init?: RequestInit) =>
+      new URL(url).hostname === 'cloudflare-dns.com'
+        ? Promise.resolve(Response.json({ Status: 0 }))
+        : fetchMock(url, init)
+    );
 
     const result = await createProviderHostname(configuredEnv(), 'preview.example.com');
 
@@ -81,7 +84,11 @@ describe('custom domains', () => {
         ssl: { status: 'active' },
       }],
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('fetch', (url: string | URL, init?: RequestInit) =>
+      new URL(url).hostname === 'cloudflare-dns.com'
+        ? Promise.resolve(Response.json({ Status: 0 }))
+        : fetchMock(url, init)
+    );
 
     const result = await adoptOrCreateProviderHostname(configuredEnv(), 'preview.example.com');
 
@@ -111,7 +118,11 @@ describe('custom domains', () => {
           ssl: { status: 'pending_validation' },
         },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('fetch', (url: string | URL, init?: RequestInit) =>
+      new URL(url).hostname === 'cloudflare-dns.com'
+        ? Promise.resolve(Response.json({ Status: 0 }))
+        : fetchMock(url, init)
+    );
 
     const result = await adoptOrCreateProviderHostname(configuredEnv(), 'preview.example.com');
 
@@ -140,7 +151,11 @@ describe('custom domains', () => {
           ssl: { status: 'pending_validation' },
         }],
       }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('fetch', (url: string | URL, init?: RequestInit) =>
+      new URL(url).hostname === 'cloudflare-dns.com'
+        ? Promise.resolve(Response.json({ Status: 0 }))
+        : fetchMock(url, init)
+    );
 
     const result = await createProviderHostname(configuredEnv(), 'preview.example.com');
 
@@ -150,26 +165,12 @@ describe('custom domains', () => {
     expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: 'GET' });
   });
 
-  it('maps active TLS state and deletes the provider hostname', async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        success: true,
-        result: {
-          id: 'cf-host-1',
-          hostname: 'preview.example.com',
-          status: 'active',
-          ssl: { status: 'active' },
-        },
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        success: true,
-        result: {},
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  it('deletes the provider hostname', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ success: true, result: {} }));
     vi.stubGlobal('fetch', fetchMock);
 
-    expect(await getProviderHostname(configuredEnv(), 'cf-host-1')).toMatchObject({ status: 'active' });
     await deleteProviderHostname(configuredEnv(), 'cf-host-1');
-    expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: 'DELETE' });
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'DELETE' });
   });
 
   it('uses managed HTTP validation without exposing DNS instructions for Vanish routes', async () => {
@@ -532,7 +533,8 @@ function recordingDb(statements: string[], domains: CustomDomain[]): D1Database 
         },
         async all<T>() {
           statements.push(normalized);
-          return { results: domains as T[] };
+          const polling = normalized.includes("WHERE status IN ('pending_dns', 'pending_tls', 'error')");
+          return { results: (polling ? [] : domains) as T[] };
         },
       } as unknown as D1PreparedStatement;
     },
