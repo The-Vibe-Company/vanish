@@ -28,6 +28,8 @@ CUSTOM_DOMAIN_FALLBACK_HOST = "fallback.vanish.sh"
 UNLIMITED_ORG_SLUGS = "tvc"
 # Sender for access-code emails; the domain must be verified in Resend.
 ACCESS_EMAIL_FROM = "Vanish <access@vanish.sh>"
+# Optional ops alert email address for billing incidents (e.g. duplicate subscriptions).
+# OPS_ALERT_EMAIL = "ops@vanish.sh"
 # Optional PostHog analytics. Without POSTHOG_KEY, analytics only runs on the
 # vanish.sh host with the hosted public project key (never in local dev).
 # POSTHOG_KEY = "phc_..."
@@ -38,5 +40,6 @@ ACCESS_EMAIL_FROM = "Vanish <access@vanish.sh>"
 # STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_ID,
 # STRIPE_PRO_PRICE_ID_EUR_10
 # CLOUDFLARE_API_TOKEN, CLOUDFLARE_ZONE_ID, ACCESS_SESSION_SECRET
-# RESEND_API_KEY (optional; email allowlist codes)
+# RESEND_API_KEY (optional; email allowlist codes and billing alerts)
+# OPS_ALERT_EMAIL (optional; ops email recipient for billing incidents)
 # STATS_TOKEN (GET /api/stats service bearer token)

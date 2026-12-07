@@ -21,7 +21,14 @@ export async function sendAccessCodeEmail(
 
 export async function sendEmail(
   env: Env,
-  message: { to: string | string[]; subject: string; text: string; from?: string; idempotencyKey?: string },
+  message: {
+    to: string | string[];
+    subject: string;
+    text: string;
+    from?: string;
+    idempotencyKey?: string;
+    timeoutMs?: number;
+  },
 ): Promise<void> {
   const from = message.from ?? env.ACCESS_EMAIL_FROM;
   if (!env.RESEND_API_KEY || !from) {
@@ -29,7 +36,7 @@ export async function sendEmail(
   }
   const response = await fetch(RESEND_API_URL, {
     method: 'POST',
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(message.timeoutMs ?? 10_000),
     headers: {
       Authorization: `Bearer ${env.RESEND_API_KEY}`,
       'Content-Type': 'application/json',
