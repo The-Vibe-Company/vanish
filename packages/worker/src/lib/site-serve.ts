@@ -61,7 +61,9 @@ export async function serveSiteIfFound(
   const access = await getSiteAccess(c.env, site.id);
   const protectedSite = isProtectedPolicy(access);
   if (protectedSite && !(await hasSiteAccess(c.req.raw, c.env, access))) {
-    return accessRequired(c.req.raw, { kind: 'site', id: site.id }, access, browserReturnPath, c.env.BASE_URL);
+    // Keep the query string, so a `?frame=<device>` link (or the page's own state) survives the gate.
+    const returnPath = browserReturnPath + new URL(c.req.url).search;
+    return accessRequired(c.req.raw, { kind: 'site', id: site.id }, access, returnPath, c.env.BASE_URL);
   }
 
   const request = decodeRoutingPath(pathname);

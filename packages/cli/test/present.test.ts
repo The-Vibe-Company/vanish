@@ -144,6 +144,21 @@ describe('presentation CLI', () => {
     expect(JSON.parse(String(logSpy.mock.calls.at(-1)![0]))).toMatchObject({ keepUntil: null });
   });
 
+  it('an update without --present never sends or invents a presentation', async () => {
+    mockAccountAndPublish();
+    routes['GET /sites/site123'] = () => json({
+      id: 'site123', url: 'https://x.vanish.sh/', root_path: 'index.html', file_count: 1, size_bytes: 10,
+      settings: { presentation: 'mobile', cleanUrls: true, spaFallback: false, rewrites: [], notFoundPath: null, keepUntil: null },
+    });
+    routes['POST /sites/site123/replacements'] = () => json({ id: 'draft2', token: 'tok2', targetId: 'site123', rootPath: 'index.html', fileCount: 1, maxFiles: 10, maxBytes: null, expires: null }, 201);
+    routes['POST /sites/site123/replacements/draft2/publish'] = () => json(published('site123', 'mobile', 'never'));
+
+    await siteCommand(folder, { root: 'index.html', update: 'site123', json: true, clipboard: false });
+
+    const body = calls.find(call => call.path.endsWith('/draft2/publish'))?.body as { settings?: Record<string, unknown> };
+    expect(body.settings ?? {}).not.toHaveProperty('presentation');
+  });
+
   it('sites info shows the presentation', async () => {
     routes['GET /sites/site123'] = () => json({
       id: 'site123', url: 'https://x.vanish.sh/', root_path: 'index.html', file_count: 1, size_bytes: 10,

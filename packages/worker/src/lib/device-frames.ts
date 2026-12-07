@@ -22,8 +22,9 @@ export const DEVICE_SPECS: Readonly<Record<FramedDevice, Readonly<DeviceSpec>>> 
 export const DESKTOP_MIN_WIDTH = 1280;
 
 /**
- * Frame markup. One stable element tree serves every mode so switching device
- * never re-parents (and therefore never reloads) the iframe.
+ * Frame markup. One stable element tree serves every mode so resizing between
+ * the device and the bare page never re-parents (and therefore never reloads)
+ * the iframe.
  */
 export function deviceFrameMarkup(iframe: string, address: string, secure: boolean): string {
   const lock = secure
@@ -60,11 +61,10 @@ export const DEVICE_FRAME_CSS = `
 [data-mode=mobile] .hw-l3{left:-3px;top:286px;height:62px}
 [data-mode=mobile] .hw-r1{right:-3px;top:236px;height:98px}
 
-/* Tablet: wider even bezel, camera in the bezel, follows the rotation. */
+/* Tablet: wider even bezel, camera in the bezel. */
 [data-mode=tablet] .bezel{padding:22px;border-radius:44px;box-shadow:inset 0 0 0 1.5px var(--hw-rim),inset 0 0 0 4px var(--hw-body),0 0 0 1px var(--hw-edge),var(--device-shadow)}
 [data-mode=tablet] .screen{border-radius:22px}
 [data-mode=tablet] .camera{display:block;position:absolute;top:8px;left:50%;width:7px;height:7px;margin-left:-3.5px;border-radius:50%;background:radial-gradient(circle at 38% 35%,#3a4256 0,#0b0c10 60%)}
-[data-mode=tablet][data-rotated] .camera{top:50%;left:8px;margin:-3.5px 0 0}
 
 /* Desktop: neutral browser window. */
 [data-mode=desktop] .bezel{border-radius:12px;overflow:hidden;background:var(--win-bar);box-shadow:0 0 0 1px var(--win-edge),var(--device-shadow)}
@@ -76,7 +76,7 @@ export const DEVICE_FRAME_CSS = `
 [data-mode=desktop] .address span{overflow:hidden;text-overflow:ellipsis}
 [data-mode=desktop] .address svg{flex:none;opacity:.6}
 
-/* Full screen and direct (no frame) modes. */
-[data-mode=full] .device,[data-mode=bare] .device{left:0;top:0;transform:none;width:100%;height:100%}
-[data-mode=full] .screen,[data-mode=bare] .screen{width:100vw;height:100vh;height:100dvh}
+/* Window too small for the device: the page fills it, with no frame. */
+[data-mode=bare] .device{left:0;top:0;transform:none;width:100%;height:100%}
+[data-mode=bare] .screen{width:100vw;height:100vh;height:100dvh}
 `;

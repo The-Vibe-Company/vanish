@@ -1,5 +1,5 @@
 import type { Site, Tier } from '../types.js';
-import { isFramedPresentation, isRawPageRequest } from './showcase-params.js';
+import { isRawPageRequest } from './showcase-params.js';
 
 export const VISIT_RETENTION_DAYS = 400;
 export const DEFAULT_VISIT_DAYS = 30;
@@ -54,12 +54,11 @@ function getDevice(userAgent: string, mobileHint: string | null): Device {
  * shell visit was already counted. It is a same-origin navigation. A raw link
  * opened from elsewhere (typed, bookmarked, from mail or chat) still counts.
  * Browsers may flag the shell's scripted switch as user-initiated, so only the
- * initiator's origin is used. `frame` is only a switch on sites with a
- * presentation; elsewhere it is the demo's own parameter.
+ * initiator's origin is used. Any site can be framed by a `?frame=<device>`
+ * link, so this holds whatever the site's stored presentation.
  */
-function isShellFallback(request: Request, presentation: string | null | undefined): boolean {
-  return isFramedPresentation(presentation)
-    && isRawPageRequest(new URL(request.url))
+function isShellFallback(request: Request): boolean {
+  return isRawPageRequest(new URL(request.url))
     && request.headers.get('Sec-Fetch-Site') === 'same-origin';
 }
 
@@ -86,7 +85,7 @@ export function recordSiteVisit(
     isAutomatedAgent(userAgent) ||
     SPECULATIVE_PURPOSE.test(headers.get('Purpose') ?? '') ||
     SPECULATIVE_PURPOSE.test(headers.get('Sec-Purpose') ?? '') ||
-    isShellFallback(request, site.presentation)
+    isShellFallback(request)
   ) {
     return;
   }

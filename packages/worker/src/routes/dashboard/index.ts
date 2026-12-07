@@ -3,10 +3,12 @@
  * The page inlines `dashboardModulesCss` at the end of its <style> and
  * `dashboardModulesScript` inside its client IIFE, then calls the mounted
  * renderers (renderOrgSwitcher, renderSiteDrawer, renderCollectionsPage,
- * renderMembersPage, renderOrgBillingNotice) and plan helpers.
+ * renderMembersPage, renderOrgBillingNotice), plan helpers and the in-place
+ * patch (patchChildren) that rerenderMain() uses.
  */
 import { billingCss, billingScript } from './billing.js';
 import { collectionsCss, collectionsScript } from './collections.js';
+import { domPatchScript } from './dom-patch.js';
 import { expiryCss, expiryScript } from './expiry.js';
 import { membersCss, membersScript } from './members.js';
 import { orgSwitcherCss, orgSwitcherScript } from './org-switcher.js';
@@ -20,6 +22,7 @@ import { visitsCss, visitsScript } from './visits.js';
 
 const modules = [
   { css: sharedCss, script: sharedScript },
+  { css: '', script: domPatchScript },
   { css: plansCss, script: plansScript },
   { css: orgSwitcherCss, script: orgSwitcherScript },
   { css: siteDrawerCss, script: siteDrawerScript },

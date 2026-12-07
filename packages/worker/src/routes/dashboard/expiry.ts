@@ -5,9 +5,11 @@
  */
 
 export const expiryCss = `
-.dx-expiry-now { display: flex; gap: 1.5rem; flex-wrap: wrap; margin-bottom: .85rem; }
+.dx-expiry-now { display: flex; gap: 1.5rem; flex-wrap: wrap; margin-bottom: 1rem; }
 .dx-expiry-now > div { min-width: 0; }
-.dx-health { display: inline-flex; align-items: center; gap: .4rem; }
+.dx-expiry-now .dx-ver-label { font-family: var(--mono); font-size: .875rem; font-variant-numeric: tabular-nums; }
+.dx-expiry-soon { color: var(--signal-ink); font-weight: 600; }
+.dx-health { display: inline-flex; align-items: center; gap: .45rem; font-family: var(--sans); }
 `;
 
 export const expiryScript = String.raw`
@@ -29,7 +31,7 @@ export const expiryScript = String.raw`
     var head = '<div class="dx-section-head"><h3>Expiry</h3><span class="dx-section-sub">' +
       (keepUntil ? (keepUntil === 'never' ? 'kept forever' : 'kept until ' + escapeHtml(keepUntil)) : 'default retention for your plan') + '</span></div>';
     var when = s.hasExpiry
-      ? '<div class="dx-ver-label">' + fmtDate(s.expires) + '</div><div class="dx-visits-k">vanishes in <span' + countdownAttr(s.expires, 'until') + '>' + fmtTimeUntil(s.expires - Date.now()) + '</span></div>'
+      ? '<div class="dx-ver-label">' + fmtDate(s.expires) + '</div><div class="dx-visits-k">vanishes in <span' + (siteStatus(s) === 'expiring' ? ' class="dx-expiry-soon"' : '') + countdownAttr(s.expires, 'until') + '>' + fmtTimeUntil(s.expires - Date.now()) + '</span></div>'
       : '<div class="dx-ver-label">Never</div><div class="dx-visits-k">no expiry date</div>';
     var health = entry.healthError
       ? '<div class="dx-visits-k">' + escapeHtml(entry.healthError) + ' <button class="ov-link" data-dx="site-retry-health" data-id="' + attr(s.id) + '">retry</button></div>'
