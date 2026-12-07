@@ -61,13 +61,16 @@ export async function serveShowcase(
   c: AppContext,
   presentation: Presentation | string | null | undefined,
   headers: Headers,
+  options: { linkFrames?: boolean } = {},
 ): Promise<Response | null> {
   if (!isHtmlContentType(headers.get('Content-Type'))) {
     return null;
   }
   const request = c.req.raw;
   const url = new URL(request.url);
-  const requested = requestedFrame(url);
+  const asked = requestedFrame(url);
+  // A keyless site cannot store a presentation, so a link cannot give it one either.
+  const requested = options.linkFrames === false && asked !== 'raw' ? null : asked;
   const stored = isFramedPresentation(presentation) ? presentation as FramedDevice : null;
   if (stored || (requested && requested !== 'raw')) {
     headers.set('Vary', 'Sec-Fetch-Dest');

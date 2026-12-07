@@ -369,6 +369,18 @@ describe('presentation showcase', () => {
       expect(await framed.text()).toBe(INDEX_HTML);
     });
 
+    it('never frames a site published without an account, whatever the link says', async () => {
+      const site = await publishDemo({});
+      sqlite.prepare('UPDATE sites SET user_id = NULL WHERE id = ?').run(site.id);
+      for (const path of ['/?frame=mobile', '/?frame=tablet', '/?tab=2&frame=desktop', '/?frame=0']) {
+        const page = await request(`/s/${site.id}${path}`, { headers: navigation() });
+        expect(page.status).toBe(200);
+        expect(page.headers.get('X-Vanish-Presentation')).toBeNull();
+        expect(page.headers.get('Vary')).toBeNull();
+        expect(await page.text()).toBe(INDEX_HTML);
+      }
+    });
+
     it('serves the page for ?frame=0, legacy ?vanish-raw=1 and unknown frame values', async () => {
       const site = await publishDemo({});
       for (const path of ['/?frame=0', '/?frame=mobile&frame=0', '/?vanish-raw=1&frame=desktop', '/?frame=x', '/?frame=Mobile']) {

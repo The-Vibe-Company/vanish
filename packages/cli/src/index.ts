@@ -128,7 +128,7 @@ sites
 sites
   .command('extend')
   .description('Extend a paid-plan mini-site expiry')
-  .argument('<site>', 'site ID or slug')
+  .argument('<site>', 'site ID, slug, or channel')
   .option('--days <days>', 'Custom retention in days (paid plans)', parseInt)
   .option('--until <date>', 'Keep through a UTC date (YYYY-MM-DD), or use never on Unlimited')
   .option('--json', 'Output as JSON')

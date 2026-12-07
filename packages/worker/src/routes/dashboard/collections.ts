@@ -220,6 +220,18 @@ export const collectionsScript = String.raw`
     rerenderMain();
     if (editing) dxFocus('[data-dx="collection-label-edit"][data-id="' + editing.id + '"][data-site="' + editing.site + '"]');
   });
+  document.addEventListener('keydown', function(e) {
+    var el = e.target;
+    var form = el && el.form;
+    if (e.key !== 'Escape' || !form || form.getAttribute('data-dx-form') !== 'collection-label') return;
+    var c = dx.collections;
+    var editing = c && c.editing;
+    if (!editing || c.pending[editing.id]) return;
+    e.preventDefault();
+    c.editing = null;
+    rerenderMain();
+    dxFocus('[data-dx="collection-label-edit"][data-id="' + editing.id + '"][data-site="' + editing.site + '"]');
+  });
   dxOnForm('collection-label', function(form) {
     var c = dxCols();
     var id = form.getAttribute('data-id');
