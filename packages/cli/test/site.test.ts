@@ -400,6 +400,31 @@ describe('siteCommand', () => {
     });
   });
 
+  it('prints activation without DNS instructions for a wildcard child', async () => {
+    mocks.loadConfig.mockReturnValue({ api_url: 'https://vanish.test', api_key: 'vnsh_key' });
+    mocks.client.me.mockResolvedValue({ tier: 'pro', limits: {} });
+    mocks.client.createDomain.mockResolvedValue({
+      hostname: 'portfolio.studio.example.com',
+      parentHostname: 'studio.example.com',
+      channel: 'client-preview',
+      status: 'pending_tls',
+      dnsRecords: [],
+      managedDns: false,
+    });
+
+    await siteCommand(dir, {
+      root: 'index.html',
+      channel: 'client-preview',
+      domain: 'portfolio.studio.example.com',
+      clipboard: false,
+    });
+
+    const output = stderrSpy.mock.calls.flat().join('');
+    expect(output).toContain('no DNS change needed, activating');
+    expect(output).toContain('vanish domains verify portfolio.studio.example.com');
+    expect(output).not.toMatch(/DNS (CNAME|TXT)/);
+  });
+
   it('rolls back a preflighted domain when publication later fails', async () => {
     mocks.loadConfig.mockReturnValue({ api_url: 'https://vanish.test', api_key: 'vnsh_key' });
     mocks.client.me.mockResolvedValue({

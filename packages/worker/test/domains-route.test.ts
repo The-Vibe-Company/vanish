@@ -38,7 +38,8 @@ describe('domain routes', () => {
       CUSTOM_DOMAIN_FALLBACK_HOST: 'fallback.vanish.sh',
     };
 
-    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      if (new URL(url).hostname === 'cloudflare-dns.com') return Response.json({ Status: 0 });
       if (init?.method === 'GET') {
         return new Response(JSON.stringify({
           success: true,
@@ -77,11 +78,7 @@ describe('domain routes', () => {
       hostname: 'preview.example.com',
       channel: 'client-preview',
       status: 'active',
-      dnsRecords: [{
-        type: 'CNAME',
-        name: 'preview.example.com',
-        value: 'fallback.vanish.sh',
-      }],
+      dnsRecords: [{ type: 'CNAME', name: 'preview.example.com', value: 'fallback.vanish.sh' }],
     });
 
     const first = await call('https://preview.example.com/', { headers: { Host: 'preview.example.com' } });
@@ -223,6 +220,229 @@ describe('domain routes', () => {
       kind: 'domain_route',
     });
   });
+
+  it('creates a wildcard child using HTTP DCV and serves it after TLS becomes active', async () => {
+    seedCustomerParent();
+    const dns = fakeProvider({ cname: 'alias.example.com.' });
+    const created = await addDomain('x.demo.thevibecompany.co');
+    expect(created.status).toBe(201);
+    expect(await created.json()).toMatchObject({
+      parentHostname: 'demo.thevibecompany.co',
+      managedDns: false,
+      status: 'pending_tls',
+      dnsRecords: [],
+    });
+    expect(dns.methods).toEqual(['POST http']);
+
+    dns.tlsActive = true;
+    expect(await (await verifyDomain('x.demo.thevibecompany.co')).json()).toMatchObject({ status: 'active', dnsRecords: [] });
+    const site = await call('https://x.demo.thevibecompany.co/');
+    expect(site.status).toBe(200);
+    expect(await site.text()).toBe('<h1>one</h1>');
+  });
+
+  it.each([
+    ['empty answer', undefined],
+    ['wrong CNAME', 'other.example.com.'],
+    ['unavailable resolver', 'error'],
+  ])('keeps TXT onboarding for a child with %s', async (_label, cname) => {
+    seedCustomerParent();
+    const dns = fakeProvider({ cname });
+    const created = await addDomain('x.demo.thevibecompany.co');
+    expect(created.status).toBe(201);
+    expect(await created.json()).toMatchObject({
+      status: 'pending_dns',
+      dnsRecords: [
+        { type: 'CNAME', name: 'x.demo.thevibecompany.co', value: 'fallback.vanish.sh' },
+        { type: 'TXT', name: '_cf-custom-hostname.x.demo.thevibecompany.co', value: 'ownership' },
+        { type: 'TXT', name: '_acme-challenge.x.demo.thevibecompany.co', value: 'certificate' },
+      ],
+    });
+    expect(dns.methods).toEqual(['POST txt']);
+  });
+
+  it('preserves TXT onboarding for a root custom domain added before DNS', async () => {
+    const dns = fakeProvider({});
+    const created = await addDomain('demo.thevibecompany.co');
+    expect(created.status).toBe(201);
+    expect(await created.json()).toMatchObject({ parentHostname: null, status: 'pending_dns' });
+    expect(dns.methods).toEqual(['POST txt']);
+  });
+
+  it('keeps a standalone hostname with a resolving CNAME on TXT during creation, verify, and cron', async () => {
+    const dns = fakeProvider({ cname: 'fallback.vanish.sh.' });
+    const hostname = 'x.demo.thevibecompany.co';
+    const created = await addDomain(hostname);
+    expect(created.status).toBe(201);
+    const expected = {
+      status: 'pending_tls',
+      parentHostname: null,
+      dnsRecords: [{ type: 'TXT', name: `_acme-challenge.${hostname}`, value: 'certificate' }],
+    };
+    expect(await created.json()).toMatchObject(expected);
+    expect(await (await verifyDomain(hostname)).json()).toMatchObject(expected);
+    await runCron();
+    expect(dns.methods).toEqual(['POST txt']);
+  });
+
+  it('keeps a child on TXT until its same-org parent is verified', async () => {
+    seedCustomerParent();
+    sqlite.prepare("UPDATE custom_domains SET status = 'pending_tls', verified_at = NULL").run();
+    const dns = fakeProvider({ cname: 'fallback.vanish.sh.' });
+    const hostname = 'x.demo.thevibecompany.co';
+    expect((await addDomain(hostname)).status).toBe(201);
+    expect((await verifyDomain(hostname)).status).toBe(200);
+    await runCron();
+    expect(dns.methods).toEqual(['POST txt']);
+  });
+
+  it('allows standalone enrollment below an unverified foreign ancestor', async () => {
+    sqlite.prepare("INSERT INTO users (id, tier) VALUES ('other-user', 'pro')").run();
+    sqlite.prepare(`
+      INSERT INTO custom_domains (hostname, user_id, channel, status)
+      VALUES ('demo.thevibecompany.co', 'other-user', 'other-channel', 'pending_dns')
+    `).run();
+    const dns = fakeProvider({ cname: 'fallback.vanish.sh.' });
+    const created = await addDomain('x.demo.thevibecompany.co');
+    expect(created.status).toBe(201);
+    expect(await created.json()).toMatchObject({
+      parentHostname: null,
+      dnsRecords: [{ type: 'TXT', name: '_acme-challenge.x.demo.thevibecompany.co', value: 'certificate' }],
+    });
+    expect(dns.methods).toEqual(['POST txt']);
+  });
+
+  it.each(['verify', 'cron'] as const)('switches a stuck TXT child once via %s, then polls until active', async (entry) => {
+    const hostname = 'x.demo.thevibecompany.co';
+    seedCustomerParent();
+    const dns = fakeProvider({});
+    expect((await addDomain(hostname)).status).toBe(201);
+    sqlite.prepare("UPDATE custom_domains SET status = 'pending_tls' WHERE hostname = ?").run(hostname);
+    dns.cname = 'fallback.vanish.sh.';
+
+    if (entry === 'verify') {
+      const results = await Promise.all([verifyDomain(hostname), verifyDomain(hostname)]);
+      expect(results.map(result => result.status)).toEqual([200, 200]);
+    } else {
+      await runCron();
+    }
+    expect(getDomain(hostname)).toMatchObject({ status: 'pending_tls', dns_records: '[]' });
+    expect(dns.methods).toEqual(['POST txt', 'PATCH http']);
+
+    // A stale provider read still reporting TXT must never trigger another PATCH.
+    dns.method = 'txt';
+    await runCron();
+    expect(dns.methods).toEqual(['POST txt', 'PATCH http']);
+    dns.method = 'http';
+    dns.tlsActive = true;
+    await runCron();
+    expect(getDomain(hostname)).toMatchObject({ status: 'active', dns_records: '[]' });
+    expect(dns.methods).toEqual(['POST txt', 'PATCH http']);
+  });
+
+  it('reports a rejected switch and keeps polling without retrying the PATCH', async () => {
+    const hostname = 'x.demo.thevibecompany.co';
+    seedCustomerParent();
+    const dns = fakeProvider({ patchError: true });
+    expect((await addDomain(hostname)).status).toBe(201);
+    dns.cname = 'fallback.vanish.sh.';
+
+    expect(await (await verifyDomain(hostname)).json()).toMatchObject({
+      status: 'error',
+      lastError: 'DCV switch rejected',
+    });
+    expect(await (await verifyDomain(hostname)).json()).toMatchObject({ status: 'pending_tls' });
+    expect(dns.methods).toEqual(['POST txt', 'PATCH http']);
+  });
+
+  it('refuses a child of another organization before DNS or provider calls', async () => {
+    seedCustomerParent();
+    fakeProvider({ cname: 'fallback.vanish.sh.' });
+    sqlite.prepare("INSERT INTO users (id, tier) VALUES ('other-user', 'pro')").run();
+    const otherKey = 'vnsh_other-user';
+    sqlite.prepare("INSERT INTO api_keys (key_hash, user_id) VALUES (?, 'other-user')").run(await hashApiKey(otherKey));
+
+    const response = await addDomain('x.demo.thevibecompany.co', otherKey);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: 'invalid_hostname' });
+    expect(getDomain('x.demo.thevibecompany.co')).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  function seedCustomerParent() {
+    sqlite.prepare(`
+      INSERT INTO custom_domains (hostname, user_id, channel, status, verified_at)
+      VALUES ('demo.thevibecompany.co', 'pro-user', 'client-preview', 'active', datetime('now'))
+    `).run();
+  }
+
+  function addDomain(hostname: string, key = apiKey) {
+    return call('https://vanish.sh/domains', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hostname, channel: 'client-preview' }),
+    });
+  }
+
+  function verifyDomain(hostname: string) {
+    return call(`https://vanish.sh/domains/${hostname}/verify`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+  }
+
+  async function runCron() {
+    const pending: Promise<unknown>[] = [];
+    await worker.scheduled({ scheduledTime: Date.now() } as ScheduledEvent, env, {
+      waitUntil: (promise: Promise<unknown>) => pending.push(promise),
+    } as unknown as ExecutionContext);
+    await Promise.all(pending);
+  }
+
+  function fakeProvider({ cname, patchError }: { cname?: string; patchError?: boolean }) {
+    const state = { cname, method: 'txt', tlsActive: false, methods: [] as string[] };
+    let hostname = '';
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const endpoint = new URL(url);
+      if (endpoint.hostname === 'cloudflare-dns.com') {
+        expect(init?.headers).toEqual({ Accept: 'application/dns-json' });
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+        expect(init?.redirect).toBe('manual');
+        if (state.cname === 'error') return new Response(null, { status: 503 });
+        const name = endpoint.searchParams.get('name');
+        const target = name === 'alias.example.com' ? 'FALLBACK.VANISH.SH.' : state.cname;
+        return Response.json({ Status: 0, Answer: target ? [{ name, type: 5, data: target }] : [] });
+      }
+      expect(endpoint.hostname).toBe('api.cloudflare.com');
+      if (endpoint.searchParams.has('hostname.exact')) return Response.json({ success: true, result: [] });
+      if (init?.body) {
+        const body = JSON.parse(String(init.body));
+        expect(body.ssl.type).toBe('dv');
+        state.methods.push(`${init.method} ${body.ssl.method}`);
+        if (patchError && init.method === 'PATCH') {
+          return Response.json({ success: false, errors: [{ message: 'DCV switch rejected' }] }, { status: 400 });
+        }
+        state.method = body.ssl.method;
+        hostname = body.hostname ?? hostname;
+      }
+      return Response.json({
+        success: true,
+        result: {
+          id: 'cf-test-host',
+          hostname,
+          status: state.cname && state.cname !== 'error' && state.cname !== 'other.example.com.' ? 'active' : 'pending',
+          ownership_verification: { name: `_cf-custom-hostname.${hostname}`, value: 'ownership' },
+          ssl: {
+            method: state.method,
+            type: 'dv',
+            status: state.tlsActive ? 'active' : 'pending_validation',
+            validation_records: [{ txt_name: `_acme-challenge.${hostname}`, txt_record: 'certificate' }],
+          },
+        },
+      });
+    }));
+    return state;
+  }
 
   it('rejects nested vanish.sh routes outside the owned namespace', async () => {
     const response = await call('https://vanish.sh/domains', {

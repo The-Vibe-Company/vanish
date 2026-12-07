@@ -217,8 +217,8 @@ describe('migration 0007_slug_namespace_triggers', () => {
     });
   });
 
-  describe('migration replay 0000→0007 and mirror trigger removal', () => {
-    it('replays 0000→0007 cleanly on existing data with pre-existing duplicates and matches schema.sql identically', async () => {
+  describe('migration replay 0000→0008 and mirror trigger removal', () => {
+    it('replays 0000→0008 cleanly on existing data with pre-existing duplicates and matches schema.sql identically', async () => {
       const db = migratedSqlite('0006');
       try {
         // Seed existing data, including pre-existing cross-table duplicates that
@@ -281,8 +281,10 @@ describe('migration 0007_slug_namespace_triggers', () => {
         expect(db.prepare("SELECT id, slug, plan, personal FROM orgs WHERE id = 'porg_newbie'").get())
           .toEqual({ id: 'porg_newbie', slug: '~newbie', plan: 'free', personal: 1 });
 
-        // Schema DDL after replaying 0000→0007 matches schema.sql identically.
-        expect(migrationFiles().at(-1)).toBe('0007_slug_namespace_triggers.sql');
+        // The additive DCV marker matches the schema used to bootstrap fresh databases.
+        const migration = '0008_custom_domain_http_validation.sql';
+        expect(migrationFiles().at(-1)).toBe(migration);
+        db.exec(readFileSync(new URL(`../migrations/${migration}`, import.meta.url), 'utf8'));
         const fresh = new DatabaseSync(':memory:');
         try {
           fresh.exec('PRAGMA foreign_keys = ON;');
@@ -290,6 +292,8 @@ describe('migration 0007_slug_namespace_triggers', () => {
           for (const type of ['table', 'index', 'trigger'] as const) {
             expect(listObjects(db, type), type).toEqual(listObjects(fresh, type));
           }
+          expect(db.prepare('PRAGMA table_info(custom_domains)').all())
+            .toEqual(fresh.prepare('PRAGMA table_info(custom_domains)').all());
           for (const name of listObjects(db, 'trigger')) {
             expect(triggerSql(db, name), name).toBe(triggerSql(fresh, name));
           }
