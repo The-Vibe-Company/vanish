@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.26](https://github.com/The-Vibe-Company/vanish/compare/vanish-cli-v0.1.25...vanish-cli-v0.1.26) (2026-12-07)
+
+
+### Miscellaneous Chores
+
+* **vanish-cli:** Synchronize vanish versions
+
 ## [0.1.25](https://github.com/The-Vibe-Company/vanish/compare/vanish-cli-v0.1.24...vanish-cli-v0.1.25) (2026-12-07)
 
 

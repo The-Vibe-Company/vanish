@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.26](https://github.com/The-Vibe-Company/vanish/compare/@vanish/worker-v0.1.25...@vanish/worker-v0.1.26) (2026-12-07)
+
+
+### Bug Fixes
+
+* find eligible Stripe webhook endpoints during deploy ([#110](https://github.com/The-Vibe-Company/vanish/issues/110)) ([6da4219](https://github.com/The-Vibe-Company/vanish/commit/6da42197bf1d30960930a9096a9d4c2f1446737b))
+
 ## [0.1.25](https://github.com/The-Vibe-Company/vanish/compare/@vanish/worker-v0.1.24...@vanish/worker-v0.1.25) (2026-12-07)
 
 
