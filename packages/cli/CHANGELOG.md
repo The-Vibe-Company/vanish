@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.25](https://github.com/The-Vibe-Company/vanish/compare/vanish-cli-v0.1.24...vanish-cli-v0.1.25) (2026-12-07)
+
+
+### Features
+
+* **worker:** make the device frame opt-in with ?frame links and no toolbar ([#107](https://github.com/The-Vibe-Company/vanish/issues/107)) ([8556b46](https://github.com/The-Vibe-Company/vanish/commit/8556b46d2547ac2fb9aabbe5e186972e75d386d3))
+
+
+### Bug Fixes
+
+* **domains:** activate wildcard child routes without extra DNS ([#109](https://github.com/The-Vibe-Company/vanish/issues/109)) ([5708108](https://github.com/The-Vibe-Company/vanish/commit/570810886c2c7d62d80645fa7c3ca00a4a8e6786))
+* resolve collection channels and expose site retention ([#103](https://github.com/The-Vibe-Company/vanish/issues/103)) ([e05cfee](https://github.com/The-Vibe-Company/vanish/commit/e05cfeecfaccfca9df7539b92eb993f6da572cf7))
+
 ## [0.1.24](https://github.com/The-Vibe-Company/vanish/compare/vanish-cli-v0.1.23...vanish-cli-v0.1.24) (2026-12-06)
 
 
