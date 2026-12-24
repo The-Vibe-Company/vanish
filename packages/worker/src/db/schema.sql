@@ -141,6 +141,10 @@ CREATE INDEX IF NOT EXISTS idx_sites_expires_datetime
 CREATE INDEX IF NOT EXISTS idx_sites_draft_activity
   ON sites(COALESCE(last_activity_at, created_at))
   WHERE published_at IS NULL AND deleted_at IS NULL;
+-- Slug lookups that include deleted sites (tombstones, `id = ? OR slug = ?`).
+CREATE INDEX IF NOT EXISTS idx_sites_slug
+  ON sites(slug)
+  WHERE slug IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS site_channels (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

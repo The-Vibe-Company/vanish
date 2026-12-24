@@ -9,6 +9,7 @@ import { serveShowcase } from './showcase.js';
 import { getActiveSiteRouting } from './site-settings.js';
 import { decodeRoutingPath, findSiteFile, resolveSiteRoute } from './site-routing.js';
 import { hasProductEvent, logProductEvent, productEventsEnabled } from './events.js';
+import { deleteSiteVersionsAndObjects } from './site-versions.js';
 import {
   getSiteAccess,
   hasSiteAccess,
@@ -54,7 +55,7 @@ export async function serveSiteIfFound(
   }
 
   if (isExpired(site.expires_at)) {
-    c.executionCtx.waitUntil(deleteSiteObjectsAndMarkDeleted(c.env, site.id));
+    c.executionCtx.waitUntil(deleteExpiredSite(c.env, site.id));
     return c.json({ error: 'This site has expired' }, 410);
   }
 
@@ -172,6 +173,12 @@ function notFound(c: AppContext, protectedSite: boolean, error = 'File not found
     '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="robots" content="noindex"><title>Page not found</title><h1>Page not found</h1></html>',
     { status: 404, headers },
   );
+}
+
+/** Removes an expired site with its version snapshots, like the hourly cleanup does. */
+async function deleteExpiredSite(env: Env, id: string): Promise<void> {
+  await deleteSiteVersionsAndObjects(env, id, { deferR2Delete: true });
+  await deleteSiteObjectsAndMarkDeleted(env, id);
 }
 
 export async function deleteSiteObjectsAndMarkDeleted(env: Env, id: string): Promise<void> {

@@ -20,7 +20,7 @@ npm test
 npm run build
 ```
 
-The local migration command applies migrations 0000–0007 on a fresh database.
+The local migration command applies migrations 0000–0009 on a fresh database.
 The random local `ACCESS_SESSION_SECRET` lets the Worker sign access cookies
 for password-protected reviews. Without it, setting password access returns
 HTTP 503 with `access_protection_unavailable`.
@@ -35,6 +35,12 @@ Conventional Commits (Husky and commitlint) and
 `.agents/skills/review-code-dev` to review the diff.
 
 ## D1 migrations and deployments
+
+D1 limits rows read and written per day. Before adding a query on a request
+path or in the hourly cleanup, check that it does not scan a growing table:
+`test/d1-query-plans.test.ts` checks the plans of the main paths, and
+`npx tsx packages/worker/scripts/measure-d1-rows.ts --plans` reports rows read
+and written per request type against a local D1.
 
 Put each schema change in a new numbered migration under
 `packages/worker/migrations/` and reflect the same change in
