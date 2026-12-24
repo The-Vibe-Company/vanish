@@ -217,8 +217,8 @@ describe('migration 0007_slug_namespace_triggers', () => {
     });
   });
 
-  describe('migration replay 0000→0008 and mirror trigger removal', () => {
-    it('replays 0000→0008 cleanly on existing data with pre-existing duplicates and matches schema.sql identically', async () => {
+  describe('migration replay 0000→0009 and mirror trigger removal', () => {
+    it('replays 0000→0009 cleanly on existing data with pre-existing duplicates and matches schema.sql identically', async () => {
       const db = migratedSqlite('0006');
       try {
         // Seed existing data, including pre-existing cross-table duplicates that
@@ -281,10 +281,12 @@ describe('migration 0007_slug_namespace_triggers', () => {
         expect(db.prepare("SELECT id, slug, plan, personal FROM orgs WHERE id = 'porg_newbie'").get())
           .toEqual({ id: 'porg_newbie', slug: '~newbie', plan: 'free', personal: 1 });
 
-        // The additive DCV marker matches the schema used to bootstrap fresh databases.
-        const migration = '0008_custom_domain_http_validation.sql';
-        expect(migrationFiles().at(-1)).toBe(migration);
-        db.exec(readFileSync(new URL(`../migrations/${migration}`, import.meta.url), 'utf8'));
+        // The additive migrations after 0007 match the schema used to bootstrap fresh databases.
+        const later = ['0008_custom_domain_http_validation.sql', '0009_d1_read_indexes.sql'];
+        expect(migrationFiles().slice(-later.length)).toEqual(later);
+        for (const migration of later) {
+          db.exec(readFileSync(new URL(`../migrations/${migration}`, import.meta.url), 'utf8'));
+        }
         const fresh = new DatabaseSync(':memory:');
         try {
           fresh.exec('PRAGMA foreign_keys = ON;');

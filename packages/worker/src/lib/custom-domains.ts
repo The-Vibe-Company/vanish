@@ -1,5 +1,6 @@
 import type { CustomDomain, CustomDomainStatus, Env } from '../types.js';
 import { parse as parseDomain } from 'tldts';
+import { revokeCachedHost } from './site-cache.js';
 
 const DNS_LOOKUP_TIMEOUT_MS = 3_000;
 const MAX_CNAME_HOPS = 8;
@@ -447,6 +448,10 @@ export async function maintainCustomDomains(env: Env): Promise<void> {
 
     for (const domain of expiring.results || []) {
       if (domain.status !== 'deleting' && domain.status !== 'suspended') {
+        // Best effort: the provider hostname is removed next, which stops the traffic anyway.
+        await revokeCachedHost(env, domain.hostname).catch(error => {
+          console.error('Failed to revoke cached custom domain:', error);
+        });
         await env.DB.prepare(`
           UPDATE custom_domains
           SET status = 'suspended', grace_expires_at = NULL, updated_at = datetime('now')

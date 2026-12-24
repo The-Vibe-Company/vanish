@@ -2,6 +2,7 @@ import type { Env } from '../types.js';
 import { cleanSiteVisits } from '../lib/visits.js';
 import { sendSiteExpiryWarnings } from './site-expiry-warnings.js';
 import { maintainCustomDomains } from '../lib/custom-domains.js';
+import { pruneCacheRevocations } from '../lib/site-cache.js';
 import {
   DEFAULT_MAX_R2_DELETE_BATCHES,
   R2_BULK_DELETE_CHUNK_SIZE,
@@ -12,6 +13,7 @@ import {
 
 const BATCH_SIZE = 100;
 const MAX_EXPIRED_SITES_PER_RUN = 100;
+const DELETED_SITE_VERSIONS_SWEEP_UTC_HOUR = 0;
 
 /**
  * Cron handler: deletes expired files from R2 and marks them deleted in D1.
@@ -83,9 +85,12 @@ export async function handleCleanup(env: Env, now = Date.now()): Promise<void> {
     }
   }
 
-  // Clean up any remaining version snapshots belonging to soft-deleted sites
-  // (e.g. expired sites marked deleted on read by serveSite).
-  await cleanupDeletedSiteVersions(env, { maxSites: MAX_EXPIRED_SITES_PER_RUN });
+  // Every deletion path removes the site's versions itself, so this is only a
+  // safety net for a deletion that failed half-way. It reads every
+  // site_versions row, so it runs once a day instead of every hour.
+  if (new Date(now).getUTCHours() === DELETED_SITE_VERSIONS_SWEEP_UTC_HOUR) {
+    await cleanupDeletedSiteVersions(env, { maxSites: MAX_EXPIRED_SITES_PER_RUN });
+  }
 
   // Drafts are temporary upload workspaces. A failed or interrupted publish
   // should not consume a user's quota for the full retention period.
@@ -284,6 +289,12 @@ export async function handleCleanup(env: Env, now = Date.now()): Promise<void> {
   }
 
   await cleanSiteVisits(env.DB);
+
+  try {
+    await pruneCacheRevocations(env, now);
+  } catch (err) {
+    console.error('Failed to prune site cache revocation markers:', err);
+  }
 
   console.log(
     `Cleanup complete: ${totalDeleted} expired uploads deleted, ` +

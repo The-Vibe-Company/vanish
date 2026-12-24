@@ -146,15 +146,24 @@ export async function getSiteVisits(db: D1Database, siteId: string, days: number
   };
 }
 
+// Every site with visit rows has a mark: both are written in one batch, and
+// only this cleanup removes marks, together with the visits. Walking the marks
+// (CROSS JOIN keeps them as the outer loop) reads about one row per live site
+// with visits, instead of every site ever created.
+const DELETED_SITES_WITH_VISITS = `
+  SELECT m.site_id FROM site_visit_marks m CROSS JOIN sites s ON s.id = m.site_id
+  WHERE s.deleted_at IS NOT NULL
+`;
+
 export async function cleanSiteVisits(db: D1Database): Promise<void> {
   await db.batch([
     db.prepare(`
       DELETE FROM site_visits
-      WHERE day < ? OR site_id IN (SELECT id FROM sites WHERE deleted_at IS NOT NULL)
+      WHERE day < ? OR site_id IN (${DELETED_SITES_WITH_VISITS})
     `).bind(utcDay(VISIT_RETENTION_DAYS)),
     db.prepare(`
       DELETE FROM site_visit_marks
-      WHERE site_id IN (SELECT id FROM sites WHERE deleted_at IS NOT NULL)
+      WHERE site_id IN (${DELETED_SITES_WITH_VISITS})
     `),
   ]);
 }

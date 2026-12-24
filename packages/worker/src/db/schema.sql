@@ -141,6 +141,10 @@ CREATE INDEX IF NOT EXISTS idx_sites_expires_datetime
 CREATE INDEX IF NOT EXISTS idx_sites_draft_activity
   ON sites(COALESCE(last_activity_at, created_at))
   WHERE published_at IS NULL AND deleted_at IS NULL;
+-- Slug lookups that include deleted sites (tombstones, `id = ? OR slug = ?`).
+CREATE INDEX IF NOT EXISTS idx_sites_slug
+  ON sites(slug)
+  WHERE slug IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS site_channels (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -545,6 +549,9 @@ CREATE TABLE IF NOT EXISTS site_files (
   PRIMARY KEY (site_id, path)
 );
 
+CREATE INDEX IF NOT EXISTS idx_site_files_r2_key
+  ON site_files(site_id, r2_key);
+
 CREATE TABLE IF NOT EXISTS site_settings (
   site_id TEXT PRIMARY KEY REFERENCES sites(id) ON DELETE CASCADE,
   presentation TEXT NOT NULL DEFAULT 'none' CHECK (presentation IN ('none', 'mobile', 'tablet', 'desktop')),
@@ -798,6 +805,8 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 
 CREATE INDEX IF NOT EXISTS idx_rate_limits_lookup
   ON rate_limits(identifier, action, created_at);
+CREATE INDEX IF NOT EXISTS idx_rate_limits_created
+  ON rate_limits(created_at);
 
 -- Rows written without org_id (previous worker during deploy) belong to the
 -- creator's personal org.

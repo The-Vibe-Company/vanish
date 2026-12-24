@@ -68,6 +68,8 @@ async function queueWarnings(env: Env, now: number, nowIso: string): Promise<voi
       JOIN orgs o ON o.id = s.org_id
       WHERE s.published_at IS NOT NULL AND s.deleted_at IS NULL AND s.expires_at IS NOT NULL
         AND julianday(s.expires_at) > julianday(?3) AND julianday(s.expires_at) <= julianday(?4)
+        -- Implied by the julianday window; lets idx_sites_expires_datetime bound the scan.
+        AND datetime(s.expires_at) >= datetime(?3) AND datetime(s.expires_at) <= datetime(?4)
         AND o.plan IN ('pro', 'unlimited')
         AND ${DURABLE_SITE_SQL}
     `).bind(String(days), QUEUED, nowIso, end).run();
@@ -85,9 +87,10 @@ async function sendQueuedWarnings(env: Env, now: number, nowIso: string, from: s
     WHERE daily.scope = ?3 AND daily.owner = s.org_id AND daily.idempotency_key = ?4
       AND daily.response_json != json_quote(json_extract(e.properties, '$.deliveryKey'))
   )`;
+  // CROSS JOIN keeps the few queued events as the outer loop (not every site of every org).
   const { results: organizations } = await env.DB.prepare(`
     SELECT s.org_id
-    FROM events e JOIN sites s ON s.id = e.site_id
+    FROM events e CROSS JOIN sites s ON s.id = e.site_id
     WHERE ${valid} AND ${eligibleToday} AND EXISTS (${managerEmailQuery('s.org_id')})
     AND (
         json_extract(e.properties, '$.group') IS NULL
