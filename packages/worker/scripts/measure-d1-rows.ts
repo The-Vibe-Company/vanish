@@ -328,6 +328,7 @@ await measure('Site health of a deleted slug', async () => (await fetchWorker('h
 await measure('Custom domain visit, site not requested before', async () => (await fetchWorker('https://demo2.example.com/', { headers: BROWSER })).status);
 await measure('Custom domain visit, same site again', async () => (await fetchWorker('https://demo2.example.com/', { headers: BROWSER })).status, 10);
 await measure('/health', async () => (await fetchWorker('https://vanish.sh/health')).status, 10);
+await measure('/health/ready', async () => (await fetchWorker('https://vanish.sh/health/ready')).status, 10);
 
 let publishCount = 0;
 await measure('Publish (create, 3 files, publish; authenticated)', async () => {
@@ -394,6 +395,7 @@ const DAILY: Record<string, number> = {
   'Custom domain visit, site not requested before': 2_000,
   'Custom domain visit, same site again': 3_000,
   '/health': 2_880,
+  '/health/ready': 1_440,
   'Publish (create, 3 files, publish; authenticated)': 300,
   'Hourly cleanup cron (steady state)': 23,
   'Cleanup cron at 00:00 UTC': 1,
