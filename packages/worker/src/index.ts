@@ -21,6 +21,7 @@ import domainRoutes, { customDomainMiddleware } from './routes/domains.js';
 import siteAccessRoutes from './routes/site-access.js';
 import { handleCleanup } from './cron/cleanup.js';
 import { structuredError } from './lib/api-response.js';
+import { getSiteIdentifierFromHost } from './lib/site-url.js';
 import { D1_RETRY_AFTER_SECONDS, isD1UnavailableError, temporarilyUnavailable } from './lib/d1-availability.js';
 import statsRoutes from './routes/stats.js';
 
@@ -53,7 +54,9 @@ app.use('/billing/portal', personalKeyOnly);
 app.get('/health', (c) => c.json({ status: 'ok', version: '0.1.0' }));
 
 // Readiness: one minimal D1 read, so monitoring sees when D1 refuses queries.
-app.get('/health/ready', async (c) => {
+app.get('/health/ready', async (c, next) => {
+  // Leave the path to the site on <site>.vanish.sh hosts.
+  if (getSiteIdentifierFromHost(c.env.BASE_URL, c.req.header('Host') || new URL(c.req.url).host)) return next();
   c.header('Cache-Control', 'no-store');
   try {
     await c.env.DB.prepare('SELECT 1 AS ok FROM users LIMIT 1').first();
