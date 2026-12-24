@@ -23,7 +23,6 @@ import {
 } from '../lib/site-access.js';
 import { getSiteByIdentifier } from './sites.js';
 import { orgOwnsResource } from '../lib/orgs.js';
-import { revokeCachedSite } from '../lib/site-cache.js';
 
 type AppContext = Context<{ Bindings: Env }>;
 
@@ -255,7 +254,6 @@ async function updateAccess(c: AppContext, subject: AccessSubject): Promise<Resp
     return c.json({ error: prepared.error, code: prepared.code }, prepared.status);
   }
 
-  if (subject.kind === 'site') await revokeCachedSite(c.env, subject.id);
   await c.env.DB.batch([
     prepared.statement,
     c.env.DB.prepare('DELETE FROM access_codes WHERE resource_type = ? AND resource_id = ?').bind(subject.kind, subject.id),

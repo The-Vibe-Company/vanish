@@ -12,7 +12,7 @@ const MIGRATION_FILES = [
   '../migrations/0006_orgs.sql',
   '../migrations/0007_slug_namespace_triggers.sql',
   '../migrations/0008_custom_domain_http_validation.sql',
-  '../migrations/0009_d1_read_indexes.sql',
+  '../migrations/0009_sites_slug_index.sql',
 ] as const;
 
 const NEW_TABLES = [

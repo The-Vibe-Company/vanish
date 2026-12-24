@@ -1,5 +1,5 @@
 import type { Context } from 'hono';
-import type { Env, Site, SiteAccess, SiteFile, SiteSettings } from '../types.js';
+import type { Env, Site, SiteFile } from '../types.js';
 import { SITE_HEALTH_PATH } from './site-health.js';
 import { siteHealthResponse } from '../routes/site-health.js';
 import { isExpired } from './expiry.js';
@@ -10,19 +10,6 @@ import { getActiveSiteRouting } from './site-settings.js';
 import { decodeRoutingPath, findSiteFile, resolveSiteRoute } from './site-routing.js';
 import { hasProductEvent, logProductEvent, productEventsEnabled } from './events.js';
 import { deleteSiteVersionsAndObjects } from './site-versions.js';
-import { temporarilyUnavailable } from './d1-availability.js';
-import {
-  canServeStale,
-  forgetSite,
-  forgetSiteId,
-  getCachedSite,
-  isFresh,
-  rememberFile,
-  rememberSite,
-  siteRevocationKey,
-  type CachedSite,
-  type CachedSiteRow,
-} from './site-cache.js';
 import {
   getSiteAccess,
   hasSiteAccess,
@@ -32,15 +19,7 @@ import {
 
 type AppContext = Context<{ Bindings: Env }>;
 /** Published site plus its presentation, read in the same query (no extra round trip). */
-type ServedSite = CachedSiteRow;
-
-/** A lookup this request cannot answer: D1 failed, or a stale entry lacks it. */
-class SiteLookupUnavailable extends Error {}
-
-interface SiteLookups {
-  file(path: string): Promise<SiteFile | null>;
-  routing(): Promise<SiteSettings | null>;
-}
+type ServedSite = Site & { presentation?: string | null };
 
 export async function serveSite(
   c: AppContext,
@@ -58,11 +37,6 @@ export async function serveSite(
  * always returns a health response, including for unknown sites. An existing site's
  * 404/410/access-gate response is returned directly so callers never perform
  * an extra D1 read or fall through to a collection on the site hot path.
- *
- * Public (`link`) sites resolve through the short-lived site cache: a visit
- * within SITE_CACHE_TTL_MS of the last one reads nothing from D1, and the last
- * known resolution answers while D1 refuses (see site-cache.ts). When D1
- * fails and the cache cannot vouch for the site, the answer is 503.
  */
 export async function serveSiteIfFound(
   c: AppContext,
@@ -74,127 +48,38 @@ export async function serveSiteIfFound(
     return siteHealthResponse(c, identifier);
   }
 
-  const resolved = await resolveSite(c, identifier, browserReturnPath);
-  if (!resolved || resolved instanceof Response) {
-    return resolved;
-  }
-
-  try {
-    return await serveResolvedSite(c, resolved, pathname);
-  } catch (error) {
-    if (!(error instanceof SiteLookupUnavailable)) throw error;
-    return temporarilyUnavailable(c);
-  }
-}
-
-interface ResolvedSite {
-  entry: CachedSite;
-  protectedSite: boolean;
-  /** Served from an entry older than the TTL because D1 failed. */
-  stale: boolean;
-}
-
-async function resolveSite(
-  c: AppContext,
-  identifier: string,
-  browserReturnPath: string,
-): Promise<ResolvedSite | Response | null> {
-  const now = Date.now();
-  const cached = getCachedSite(identifier);
-  if (cached && isFresh(cached, now) && !isExpired(cached.site.expires_at)) {
-    return { entry: cached, protectedSite: false, stale: false };
-  }
-
-  let site: ServedSite | null;
-  let access: SiteAccess | null = null;
-  try {
-    site = await getPublishedSiteByIdentifier(c.env, identifier);
-    if (site && !isExpired(site.expires_at)) access = await getSiteAccess(c.env, site.id);
-  } catch (error) {
-    console.error('Site lookup failed:', error);
-    if (cached && await canServeStale(c.env, cached, siteRevocationKey(cached.site.id), cached.site.expires_at, now)) {
-      return { entry: cached, protectedSite: false, stale: true };
-    }
-    return temporarilyUnavailable(c);
-  }
+  const site = await getPublishedSiteByIdentifier(c.env, identifier);
 
   if (!site) {
-    forgetSite(identifier);
     return null;
   }
 
   if (isExpired(site.expires_at)) {
-    forgetSite(identifier);
     c.executionCtx.waitUntil(deleteExpiredSite(c.env, site.id));
     return c.json({ error: 'This site has expired' }, 410);
   }
 
-  if (isProtectedPolicy(access)) {
-    // Protected sites are never cached: every request checks the policy in D1.
-    forgetSite(identifier);
-    if (!(await hasSiteAccess(c.req.raw, c.env, access))) {
-      // Keep the query string, so a `?frame=<device>` link (or the page's own state) survives the gate.
-      const returnPath = browserReturnPath + new URL(c.req.url).search;
-      return accessRequired(c.req.raw, { kind: 'site', id: site.id }, access, returnPath, c.env.BASE_URL);
-    }
-    return { entry: { identifier, site, fetchedAt: now, files: new Map() }, protectedSite: true, stale: false };
+  const access = await getSiteAccess(c.env, site.id);
+  const protectedSite = isProtectedPolicy(access);
+  if (protectedSite && !(await hasSiteAccess(c.req.raw, c.env, access))) {
+    // Keep the query string, so a `?frame=<device>` link (or the page's own state) survives the gate.
+    const returnPath = browserReturnPath + new URL(c.req.url).search;
+    return accessRequired(c.req.raw, { kind: 'site', id: site.id }, access, returnPath, c.env.BASE_URL);
   }
-
-  return { entry: rememberSite(identifier, site, now), protectedSite: false, stale: false };
-}
-
-function siteLookups(env: Env, entry: CachedSite, stale: boolean): SiteLookups {
-  return {
-    async file(path) {
-      if (entry.files.has(path)) return entry.files.get(path)!;
-      if (stale) throw new SiteLookupUnavailable();
-      let file: SiteFile | null;
-      try {
-        file = await findSiteFile(env.DB, entry.site.id, path);
-      } catch (error) {
-        console.error('Site file lookup failed:', error);
-        throw new SiteLookupUnavailable();
-      }
-      rememberFile(entry, path, file);
-      return file;
-    },
-    async routing() {
-      if (entry.routing !== undefined) return entry.routing;
-      if (stale) throw new SiteLookupUnavailable();
-      try {
-        entry.routing = await getActiveSiteRouting(env.DB, entry.site.id);
-      } catch (error) {
-        console.error('Site routing lookup failed:', error);
-        throw new SiteLookupUnavailable();
-      }
-      return entry.routing;
-    },
-  };
-}
-
-async function serveResolvedSite(c: AppContext, resolved: ResolvedSite, pathname: string): Promise<Response> {
-  const { entry: { site }, protectedSite, stale } = resolved;
-  const lookups = siteLookups(c.env, resolved.entry, stale);
-  const serve = async (file: SiteFile, status: 200 | 404, fallback = false) => {
-    const response = await serveFile(c, site, file, protectedSite, status, fallback, stale);
-    // A stale entry whose object is gone may describe a deleted site: do not guess.
-    if (!response && stale) throw new SiteLookupUnavailable();
-    return response;
-  };
 
   const request = decodeRoutingPath(pathname);
   const json = acceptsJson(c.req.header('Accept'));
   if (request) {
     if (!request.trailingSlash || !request.path) {
-      const exact = await lookups.file(request.path || site.root_path);
+      const exact = await findSiteFile(c.env.DB, site.id, request.path || site.root_path);
       if (exact) {
-        const response = await serve(exact, 200);
+        const response = await serveFile(c, site, exact, protectedSite, 200);
         if (response) return response;
       }
     }
 
-    const settings = await lookups.routing();
-    const route = settings ? await resolveSiteRoute(lookups.file, site, request, settings) : null;
+    const settings = await getActiveSiteRouting(c.env.DB, site.id);
+    const route = settings ? await resolveSiteRoute(c.env.DB, site, request, settings) : null;
     if (route && 'redirect' in route) {
       const url = new URL(c.req.url);
       // Keep the current hostname and any local /s prefix.
@@ -203,14 +88,14 @@ async function serveResolvedSite(c: AppContext, resolved: ResolvedSite, pathname
       return new Response(null, { status: 308, headers });
     }
     if (route) {
-      const response = await serve(route.file, 200, route.fallback);
+      const response = await serveFile(c, site, route.file, protectedSite, 200, route.fallback);
       if (response) return response;
     }
 
     if (!json) {
-      const errorFile = await lookups.file(settings?.notFoundPath ?? '404.html');
+      const errorFile = await findSiteFile(c.env.DB, site.id, settings?.notFoundPath ?? '404.html');
       if (errorFile) {
-        const response = await serve(errorFile, 404);
+        const response = await serveFile(c, site, errorFile, protectedSite, 404);
         if (response) return response;
       }
     }
@@ -226,7 +111,6 @@ async function serveFile(
   protectedSite: boolean,
   status: 200 | 404,
   fallback = false,
-  stale = false,
 ): Promise<Response | null> {
   const headers = siteHeaders(protectedSite);
   headers.set('Content-Type', file.content_type || guessContentType(file.path));
@@ -241,8 +125,7 @@ async function serveFile(
     // Only a stored page is wrapped, so the shell never frames a 404.
     if (!(await c.env.BUCKET.head(file.r2_key))) return null;
     // The shell is the top-level visit; the framed page load is not counted again.
-    // A stale answer means D1 is refusing queries: skip the writes.
-    if (!stale) recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, showcase, site, c.get('user')?.id);
+    recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, showcase, site, c.get('user')?.id);
     return showcase;
   }
 
@@ -250,7 +133,7 @@ async function serveFile(
   if (!object) return null;
 
   const response = new Response(object.body, { status, headers });
-  if (status === 200 && !stale) {
+  if (status === 200) {
     c.executionCtx.waitUntil(logSiteFirstServed(c.env, site));
     recordSiteVisit(c.env.DB, c.executionCtx, c.req.raw, response, site, c.get('user')?.id);
   }
@@ -298,12 +181,7 @@ async function deleteExpiredSite(env: Env, id: string): Promise<void> {
   await deleteSiteObjectsAndMarkDeleted(env, id);
 }
 
-/**
- * Deletes the live objects before marking the site deleted. The site cache
- * relies on this order: a stale entry whose object is gone is never served.
- */
 export async function deleteSiteObjectsAndMarkDeleted(env: Env, id: string): Promise<void> {
-  forgetSiteId(id);
   while (true) {
     const files = await env.DB.prepare(`
       SELECT r2_key FROM site_files WHERE site_id = ? LIMIT 100

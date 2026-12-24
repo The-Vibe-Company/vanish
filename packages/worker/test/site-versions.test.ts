@@ -1,6 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearSiteCache } from '../src/lib/site-cache.js';
 import worker from '../src/index.js';
 import { handleCleanup } from '../src/cron/cleanup.js';
 import { hashApiKey } from '../src/lib/api-key.js';
@@ -26,8 +25,6 @@ describe('site deploy history and rollback', () => {
   let bucket: MemoryBucket;
 
   beforeEach(async () => {
-    // Fixtures reuse identifiers across tests; start each one with an empty site cache.
-    clearSiteCache();
     const db = createSqliteD1();
     sqlite = db.sqlite;
     bucket = new MemoryBucket();

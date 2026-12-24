@@ -1,6 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { clearSiteCache } from '../src/lib/site-cache.js';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/lib/api-key.js';
 import {
@@ -21,8 +20,6 @@ describe('site settings contract and serveSite extraction', () => {
   let sqlite: DatabaseSync;
 
   beforeEach(async () => {
-    // Fixtures reuse identifiers across tests; start each one with an empty site cache.
-    clearSiteCache();
     const db = createSqliteD1();
     sqlite = db.sqlite;
     env = {
@@ -854,8 +851,6 @@ describe('site settings contract and serveSite extraction', () => {
       const rewrites = [{ source: '/go', destination: '/incident.html' }];
       sqlite.prepare("UPDATE site_settings SET rewrites_json = ?, presentation = 'mobile', clean_urls = 0, spa_fallback = 1 WHERE site_id = ?")
         .run(JSON.stringify(rewrites), draft.id);
-      // A direct database edit skips the app's cache invalidation.
-      clearSiteCache();
       expect(await (await request(`/s/${draft.id}/asset.txt`)).text()).toBe('legacy asset');
       const escapedSlug = '%' + draft.slug.charCodeAt(0).toString(16) + draft.slug.slice(1);
       expect(await (await request(`/s/${escapedSlug}/docs/index.html`)).text()).toBe('legacy docs');
@@ -881,8 +876,6 @@ describe('site settings contract and serveSite extraction', () => {
       const plainRewrites = JSON.parse('[{"source":"/updated","destination":"/incident.html"}]');
       await upsertSiteSettings(env.DB, draft.id, { rewrites: plainRewrites });
       await upsertSiteSettings(env.DB, draft.id, { presentation: 'none' });
-      // A direct database edit skips the app's cache invalidation.
-      clearSiteCache();
       expect(await (await request(`/s/${draft.id}/updated`)).text()).toBe('legacy incident');
       expect(await (await request(`/s/${draft.id}/docs/`)).text()).toBe('legacy docs');
     });

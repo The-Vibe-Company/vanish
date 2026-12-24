@@ -1,6 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearSiteCache } from '../src/lib/site-cache.js';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/lib/api-key.js';
 import type { CustomDomain, Env } from '../src/types.js';
@@ -13,8 +12,6 @@ describe('domain routes', () => {
   let apiKey: string;
 
   beforeEach(async () => {
-    // Fixtures reuse identifiers across tests; start each one with an empty site cache.
-    clearSiteCache();
     ({ d1, sqlite } = createSqliteD1());
     apiKey = 'vnsh_pro-user';
     sqlite.prepare(`
@@ -28,7 +25,6 @@ describe('domain routes', () => {
     env = {
       DB: d1,
       BUCKET: {
-        put: async () => ({}),
         get: async (key: string) => {
           const body = key === 'objects/two' ? '<h1>two</h1>' : '<h1>one</h1>';
           return { body: new Response(body).body };
@@ -686,8 +682,6 @@ describe('domain routes', () => {
       INSERT INTO site_channels (user_id, channel, site_id) VALUES ('pro-user', ?, ?)
       ON CONFLICT (user_id, channel) DO UPDATE SET site_id = excluded.site_id
     `).run(channel, siteId);
-    // A direct database edit skips the app's cache invalidation.
-    clearSiteCache();
   }
 
   function seedReservation(slug: string) {

@@ -309,27 +309,25 @@ await rawDb.prepare(`INSERT INTO api_keys (key_hash, user_id, key_prefix, name, 
 // Warm the per-isolate state (first-request work) without counting it.
 await fetchWorker('https://slug-1.vanish.sh/', { headers: BROWSER });
 
-// Public (link-mode) sites visited through their slug URL. "First" requests use
-// a site not requested in the last 30 seconds; "repeat" requests hit a site
-// requested a moment before (the site cache answers those without D1).
+// Public (link-mode) sites visited through their slug URL, either a site not
+// requested before in this run or the same site again.
 const publicSlugs = Array.from({ length: 400 }, (_, i) => i + 20).filter(i => i % 3 !== 0).map(i => `slug-${i}`);
 let nextSlug = 0;
 const freshSlug = () => publicSlugs[nextSlug++];
-await measure('Page visit, first in 30 s (browser)', async () => (await fetchWorker(`https://${freshSlug()}.vanish.sh/`, { headers: BROWSER })).status, 10);
+await measure('Page visit (browser), site not requested before', async () => (await fetchWorker(`https://${freshSlug()}.vanish.sh/`, { headers: BROWSER })).status, 10);
 await fetchWorker('https://slug-2.vanish.sh/', { headers: BROWSER });
-await measure('Page visit, repeat within 30 s (browser)', async () => (await fetchWorker('https://slug-2.vanish.sh/', { headers: BROWSER })).status, 10);
-await measure('Asset request, repeat within 30 s', async () => (await fetchWorker('https://slug-2.vanish.sh/assets/file-1.js', { headers: { 'User-Agent': BROWSER['User-Agent'] } })).status, 10);
+await measure('Page visit (browser), same site again', async () => (await fetchWorker('https://slug-2.vanish.sh/', { headers: BROWSER })).status, 10);
+await measure('Asset request, same site again', async () => (await fetchWorker('https://slug-2.vanish.sh/assets/file-1.js', { headers: { 'User-Agent': BROWSER['User-Agent'] } })).status, 10);
 await measure('Clean URL miss → 404 page (/missing)', async () => (await fetchWorker(`https://${freshSlug()}.vanish.sh/missing`, { headers: BROWSER })).status, 10);
 await measure('Protected site gate (password)', async () => (await fetchWorker('https://slug-3.vanish.sh/', { headers: BROWSER })).status, 10);
-await measure('Link check HEAD (curl), first in 30 s', async () => (await fetchWorker(`https://${freshSlug()}.vanish.sh/`, { method: 'HEAD', headers: CURL })).status, 10);
-await measure('Link check GET (curl), first in 30 s', async () => (await fetchWorker(`https://${freshSlug()}.vanish.sh/`, { headers: CURL })).status, 10);
-await measure('Link check GET (curl), repeat within 30 s', async () => (await fetchWorker('https://slug-2.vanish.sh/', { headers: CURL })).status, 10);
+await measure('Link check HEAD (curl), site not requested before', async () => (await fetchWorker(`https://${freshSlug()}.vanish.sh/`, { method: 'HEAD', headers: CURL })).status, 10);
+await measure('Link check GET (curl), site not requested before', async () => (await fetchWorker(`https://${freshSlug()}.vanish.sh/`, { headers: CURL })).status, 10);
+await measure('Link check GET (curl), same site again', async () => (await fetchWorker('https://slug-2.vanish.sh/', { headers: CURL })).status, 10);
 await measure('Site health /.vanish/health', async () => (await fetchWorker('https://slug-2.vanish.sh/.vanish/health', { headers: CURL })).status, 10);
 await measure('Site health of a deleted slug', async () => (await fetchWorker('https://vanish.sh/sites/slug-1500/health', { headers: CURL })).status, 10);
-await measure('Custom domain visit, first in 30 s', async () => (await fetchWorker('https://demo2.example.com/', { headers: BROWSER })).status);
-await measure('Custom domain visit, repeat within 30 s', async () => (await fetchWorker('https://demo2.example.com/', { headers: BROWSER })).status, 10);
+await measure('Custom domain visit, site not requested before', async () => (await fetchWorker('https://demo2.example.com/', { headers: BROWSER })).status);
+await measure('Custom domain visit, same site again', async () => (await fetchWorker('https://demo2.example.com/', { headers: BROWSER })).status, 10);
 await measure('/health', async () => (await fetchWorker('https://vanish.sh/health')).status, 10);
-await measure('/health/ready', async () => (await fetchWorker('https://vanish.sh/health/ready')).status, 10);
 
 let publishCount = 0;
 await measure('Publish (create, 3 files, publish; authenticated)', async () => {
@@ -364,24 +362,38 @@ await handleCleanup(env, atUtcHour(12));
 await measure('Hourly cleanup cron (steady state)', async () => { await handleCleanup(env, atUtcHour(12)); return 200; });
 await measure('Cleanup cron at 00:00 UTC', async () => { await handleCleanup(env, atUtcHour(0)); return 200; });
 
+// `--migration=0009_sites_slug_index.sql`: rows a migration writes on this data set.
+// Indexes it creates are dropped first, so the run builds them like production would.
+for (const file of (args.get('migration') ?? '').split(',').filter(Boolean)) {
+  const sql = readFileSync(new URL(`../migrations/${file}`, import.meta.url), 'utf8');
+  for (const [, index] of sql.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)) {
+    await rawDb.prepare(`DROP INDEX IF EXISTS ${index}`).run();
+  }
+  await measure(`Migration ${file}`, async () => {
+    for (const statement of sql.split(';').map(part => part.split('\n').filter(line => !line.trim().startsWith('--')).join('\n').trim()).filter(Boolean)) {
+      record(statement, [], (await rawDb.prepare(statement).run()).meta);
+    }
+    return 200;
+  });
+}
+
 await mf.dispose();
 
 // Daily volume assumptions for the ranking (no production metrics available here).
 const DAILY: Record<string, number> = {
-  'Page visit, first in 30 s (browser)': 8_000,
-  'Page visit, repeat within 30 s (browser)': 12_000,
-  'Asset request, repeat within 30 s': 100_000,
+  'Page visit (browser), site not requested before': 8_000,
+  'Page visit (browser), same site again': 12_000,
+  'Asset request, same site again': 100_000,
   'Clean URL miss → 404 page (/missing)': 2_000,
   'Protected site gate (password)': 500,
-  'Link check HEAD (curl), first in 30 s': 5_000,
-  'Link check GET (curl), first in 30 s': 3_000,
-  'Link check GET (curl), repeat within 30 s': 2_000,
+  'Link check HEAD (curl), site not requested before': 5_000,
+  'Link check GET (curl), site not requested before': 3_000,
+  'Link check GET (curl), same site again': 2_000,
   'Site health /.vanish/health': 5_000,
   'Site health of a deleted slug': 500,
-  'Custom domain visit, first in 30 s': 2_000,
-  'Custom domain visit, repeat within 30 s': 3_000,
+  'Custom domain visit, site not requested before': 2_000,
+  'Custom domain visit, same site again': 3_000,
   '/health': 2_880,
-  '/health/ready': 1_440,
   'Publish (create, 3 files, publish; authenticated)': 300,
   'Hourly cleanup cron (steady state)': 23,
   'Cleanup cron at 00:00 UTC': 1,

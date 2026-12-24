@@ -70,14 +70,6 @@ with the currently deployed Worker. Production uses forward migrations.
 - Presentation and routing are site settings. Version rollback restores
   files and the root path at the same URL and preserves settings and access.
   Collections group published sites from the same org for comparison.
-- `GET /health` never reads D1. `GET /health/ready` makes one D1 read and
-  returns 503 with `Retry-After` when D1 refuses. Requests that D1 refuses get
-  503 `temporarily_unavailable` with `Retry-After`, not 500. Public (`link`)
-  site resolutions are cached per isolate for 30 seconds
-  (`packages/worker/src/lib/site-cache.ts`), and the last one is served while
-  D1 refuses. Call `revokeCachedSite` before a write that changes a site's
-  access, slug or expiry, and `revokeCachedHost` before re-pointing or
-  removing a custom domain.
 - Public site health endpoints are `GET /sites/:id/health` and
   `GET /.vanish/health` on the site host. Site and file (`/f/`) access gates
   return HTTP 401 with `X-Vanish-Access: required` and `X-Vanish-Access-Mode`.

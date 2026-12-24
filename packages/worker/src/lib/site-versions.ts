@@ -583,21 +583,32 @@ export async function getSiteVersionsBytes(db: D1Database, siteId: string): Prom
  */
 export async function getOrgVersionsBytes(db: D1Database, orgId: string): Promise<number> {
   try {
+    // The live files of the org's sites are read once into `live`, which SQLite
+    // searches through an automatic index. Probing site_files per version file
+    // read every file of the site each time (issue #114).
     const row = await db.prepare(`
+      WITH live AS MATERIALIZED (
+        SELECT sf.site_id, sf.r2_key
+        FROM sites s
+        JOIN site_files sf ON sf.site_id = s.id
+        WHERE s.org_id = ?1
+          AND s.deleted_at IS NULL
+          AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime('now'))
+      )
       SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes
       FROM (
         SELECT svf.r2_key, MAX(svf.size_bytes) AS size_bytes
         FROM site_version_files svf
         JOIN site_versions sv ON sv.id = svf.version_id
         JOIN sites s ON s.id = sv.site_id
-        WHERE s.org_id = ?
+        WHERE s.org_id = ?1
           AND s.deleted_at IS NULL
           AND (s.expires_at IS NULL OR datetime(expires_at) > datetime('now'))
           AND NOT EXISTS (
             SELECT 1
-            FROM site_files sf
-            WHERE sf.site_id = sv.site_id
-              AND sf.r2_key = svf.r2_key
+            FROM live
+            WHERE live.site_id = sv.site_id
+              AND live.r2_key = svf.r2_key
           )
         GROUP BY svf.r2_key
       )

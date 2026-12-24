@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index.js';
 import { handleCleanup } from '../src/cron/cleanup.js';
 import { hashApiKey } from '../src/middleware/auth.js';
-import { clearSiteCache } from '../src/lib/site-cache.js';
 import type { Env } from '../src/types.js';
 import { migratedSqlite, wrapSqliteD1 } from './helpers/sqlite-d1.js';
 
@@ -13,11 +12,15 @@ import { migratedSqlite, wrapSqliteD1 } from './helpers/sqlite-d1.js';
  * These tests replay the real request paths on a database built from the
  * migrations and check every executed statement's query plan.
  */
-// site_visit_marks is left out on purpose: the visit cleanup walks it (one row
-// per site with visits) instead of every site ever created.
+// Left out on purpose:
+// - site_visit_marks: the visit cleanup walks it (one row per site with visits)
+//   instead of every site ever created;
+// - rate_limits: it only holds the last two hours. Its hourly cleanup scan is
+//   cheaper than an index, which would add a written row to every insert
+//   (D1 allows far fewer rows written than read per day).
 const GROWING_TABLES = new Set([
   'sites', 'site_files', 'site_versions', 'site_version_files', 'site_visits',
-  'events', 'uploads', 'rate_limits', 'idempotency_keys',
+  'events', 'uploads', 'idempotency_keys',
 ]);
 const KEY = 'vnsh_query_plan_owner';
 
@@ -29,7 +32,6 @@ describe('D1 query plans', () => {
   let executed: Executed[];
 
   beforeEach(async () => {
-    clearSiteCache();
     sqlite = migratedSqlite();
     executed = [];
     env = {
@@ -95,10 +97,10 @@ describe('D1 query plans', () => {
     expect(published.status).toBe(200);
 
     expect(fullScans()).toEqual([]);
-    // "Is this object still live?" probes use (site_id, r2_key), not every file of the site.
-    const versionBytes = executed.find(({ sql }) => sql.includes('FROM site_version_files svf') && sql.includes('sf.r2_key'));
+    // "Is this object still live?" probes search the org's live files read once, not every file of the site.
+    const versionBytes = executed.find(({ sql }) => sql.includes('WITH live AS MATERIALIZED'));
     expect(versionBytes).toBeDefined();
-    expect(planOf(versionBytes!)).toContain('idx_site_files_r2_key');
+    expect(planOf(versionBytes!)).toContain('SEARCH live USING AUTOMATIC COVERING INDEX');
   });
 
   it('serves pages, link checks and site health without walking growing tables', async () => {
@@ -106,7 +108,6 @@ describe('D1 query plans', () => {
     expect((await call('https://live.vanish.sh/missing', { method: 'HEAD' })).status).toBe(404);
     expect((await call('https://live-demo.vanish.sh/.vanish/health')).status).toBe(200);
     expect((await call('https://vanish.sh/sites/gone-demo/health')).status).toBe(410);
-    expect((await call('https://vanish.sh/health/ready')).status).toBe(200);
 
     expect(fullScans()).toEqual([]);
   });

@@ -5,7 +5,6 @@ import { isExpired } from '../lib/expiry.js';
 import { structuredError } from '../lib/api-response.js';
 import { buildSiteUrl } from '../lib/site-url.js';
 import { deleteSiteObjectsAndMarkDeleted } from '../lib/site-serve.js';
-import { forgetSiteId } from '../lib/site-cache.js';
 import { orgOwnsResource } from '../lib/orgs.js';
 import {
   buildRollbackSiteVersionStatements,
@@ -105,8 +104,6 @@ siteVersionRoutes.post('/sites/:id/versions/:number/rollback', async (c) => {
   });
 
   await c.env.DB.batch(rollback.statements);
-  // New content at the same URL: other isolates pick it up within the cache TTL.
-  forgetSiteId(site.id);
   const createdVersion = await getSiteVersionById(c.env.DB, rollback.versionId);
   if (!createdVersion) {
     return c.json(

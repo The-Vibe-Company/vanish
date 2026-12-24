@@ -1,6 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { clearSiteCache } from '../src/lib/site-cache.js';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/lib/api-key.js';
 import { FRAME_BUST_PATTERN, isDocumentNavigation, pickLocale } from '../src/lib/showcase.js';
@@ -31,8 +30,6 @@ describe('presentation showcase', () => {
   let sqlite: DatabaseSync;
 
   beforeEach(async () => {
-    // Fixtures reuse identifiers across tests; start each one with an empty site cache.
-    clearSiteCache();
     const db = createSqliteD1();
     sqlite = db.sqlite;
     env = {

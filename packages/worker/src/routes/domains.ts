@@ -21,16 +21,6 @@ import { SITE_HEALTH_PATH } from '../lib/site-health.js';
 import { siteSlugActorId } from '../lib/site-slug.js';
 import { siteHealthResponse } from './site-health.js';
 import { serveSite } from '../lib/site-serve.js';
-import { temporarilyUnavailable } from '../lib/d1-availability.js';
-import {
-  canServeStale,
-  forgetHost,
-  getCachedHost,
-  hostRevocationKey,
-  isFresh,
-  rememberHost,
-  revokeCachedHost,
-} from '../lib/site-cache.js';
 import { getSiteByChannel } from './sites.js';
 
 const domains = new Hono<{ Bindings: Env }>();
@@ -57,45 +47,23 @@ export const customDomainMiddleware = createMiddleware<{ Bindings: Env }>(async 
   const pathname = new URL(c.req.url).pathname;
   if (pathname === SITE_HEALTH_PATH) return siteHealthResponse(c, hostname, hostname);
 
-  // Same short cache as site resolution (site-cache.ts): the hostname's site
-  // is re-read after the TTL, and an older mapping is used only when D1 fails
-  // and no revocation marker for the hostname is newer.
-  const cached = getCachedHost(hostname);
-  let siteId = cached && isFresh(cached) ? cached.siteId : null;
-  if (!siteId) {
-    let result: Pick<Site, 'id'> | null;
-    let stale = false;
-    try {
-      result = await c.env.DB.prepare(`
-        SELECT s.id
-        FROM custom_domains d
-        JOIN site_channels sc ON sc.org_id = d.org_id AND sc.channel = d.channel
-        JOIN sites s ON s.id = sc.site_id
-        WHERE d.hostname = ?
-          AND d.status = 'active'
-          AND s.deleted_at IS NULL
-          AND s.published_at IS NOT NULL
-        LIMIT 1
-      `).bind(hostname).first<Pick<Site, 'id'>>();
-    } catch (error) {
-      console.error('Custom domain lookup failed:', error);
-      if (!cached || !(await canServeStale(c.env, cached, hostRevocationKey(hostname)))) {
-        return temporarilyUnavailable(c);
-      }
-      result = { id: cached.siteId };
-      stale = true;
-    }
+  const result = await c.env.DB.prepare(`
+    SELECT s.id
+    FROM custom_domains d
+    JOIN site_channels sc ON sc.org_id = d.org_id AND sc.channel = d.channel
+    JOIN sites s ON s.id = sc.site_id
+    WHERE d.hostname = ?
+      AND d.status = 'active'
+      AND s.deleted_at IS NULL
+      AND s.published_at IS NOT NULL
+    LIMIT 1
+  `).bind(hostname).first<Pick<Site, 'id'>>();
 
-    if (!result) {
-      forgetHost(hostname);
-      return c.html(`<!doctype html><html><head><meta name="robots" content="noindex"><title>No active preview</title></head><body style="font:16px system-ui;max-width:600px;margin:15vh auto;padding:24px"><h1>No active preview</h1><p>This Vanish domain is ready, but its channel has no active handoff.</p></body></html>`, 404);
-    }
-    // A stale mapping keeps its original age, so it never outlives the stale window.
-    if (!stale) rememberHost(hostname, result.id);
-    siteId = result.id;
+  if (!result) {
+    return c.html(`<!doctype html><html><head><meta name="robots" content="noindex"><title>No active preview</title></head><body style="font:16px system-ui;max-width:600px;margin:15vh auto;padding:24px"><h1>No active preview</h1><p>This Vanish domain is ready, but its channel has no active handoff.</p></body></html>`, 404);
   }
 
-  return serveSite(c, siteId, pathname);
+  return serveSite(c, result.id, pathname);
 });
 
 domains.post('/domains', async (c) => {
@@ -441,7 +409,6 @@ domains.patch('/domains/:hostname', async (c) => {
   if (!channel || !(await getSiteByChannel(c.env, orgId, channel))) {
     return c.json({ error: 'Channel not found', code: 'channel_not_found' }, 404);
   }
-  await revokeCachedHost(c.env, hostname!);
   await c.env.DB.prepare(`
     UPDATE custom_domains SET channel = ?, updated_at = datetime('now') WHERE hostname = ?
   `).bind(channel, hostname).run();
@@ -468,7 +435,6 @@ domains.delete('/domains/:hostname', async (c) => {
     }
   }
 
-  await revokeCachedHost(c.env, hostname!);
   try {
     const marked = await c.env.DB.prepare(`
       UPDATE custom_domains

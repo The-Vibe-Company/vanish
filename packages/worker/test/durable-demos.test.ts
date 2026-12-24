@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearSiteCache } from '../src/lib/site-cache.js';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/lib/api-key.js';
 import type { Env } from '../src/types.js';
@@ -18,8 +17,6 @@ describe('durable demo public seams', () => {
   let now: number;
 
   beforeEach(async () => {
-    // Fixtures reuse identifiers across tests; start each one with an empty site cache.
-    clearSiteCache();
     const db = createSqliteD1();
     sqlite = db.sqlite;
     now = Date.parse(new Date().toISOString().slice(0, 10) + 'T12:00:00.000Z');

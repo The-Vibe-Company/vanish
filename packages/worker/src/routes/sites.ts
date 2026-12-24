@@ -19,7 +19,6 @@ import {
   prepareAccessPolicy,
 } from '../lib/site-access.js';
 import { deleteSiteObjectsAndMarkDeleted, serveSiteIfFound } from '../lib/site-serve.js';
-import { forgetSiteId, revokeCachedSite } from '../lib/site-cache.js';
 import { decodeSiteUrlPath, findSiteFile, normalizeSiteRootPath } from '../lib/site-routing.js';
 import {
   buildAssertSlugAvailableForSiteStatement,
@@ -453,8 +452,6 @@ sites.patch('/sites/:id', async (c) => {
     return c.json({ error: patch.error, code: patch.code }, patch.status);
   }
 
-  // Slug and expiry changes must not be undone by a cached resolution.
-  await revokeCachedSite(c.env, site.id);
   try {
     await c.env.DB.batch(buildSiteConfigUpdate(c.env.DB, site, requestOrgId(c), siteSlugActorId(c), patch, payload.days !== undefined));
     const updated = await getSite(c.env, site.id);
@@ -515,10 +512,6 @@ sites.patch('/sites/:id/settings', async (c) => {
   `).bind(Number(expiresAt !== undefined), expiresAt ?? null, site.id), buildUpsertSiteSettingsStatement(
     c.env.DB, site.id, validated.value, { requirePreviousChange: true },
   )];
-  // An expiry change must not be undone by a cached resolution elsewhere;
-  // presentation and routing changes reach other isolates within the cache TTL.
-  if (expiresAt !== undefined) await revokeCachedSite(c.env, site.id);
-  else forgetSiteId(site.id);
   const [updated] = await c.env.DB.batch(statements);
   if (!updated.meta.changes) {
     return c.json(structuredError('site_unavailable', 'This site has expired or was deleted', 410), 410);
@@ -1144,10 +1137,6 @@ sites.post('/sites/:id/replacements/:draftId/publish', async (c) => {
     replacementStatements.push(preserveRelativeKeepUntil(c.env.DB, target.id));
   }
   try {
-    // Slug, expiry and access changes must not be undone by a cached resolution
-    // elsewhere; new content reaches other isolates within the cache TTL.
-    if (newSlug || preparedAccess.statement || expiry !== undefined) await revokeCachedSite(c.env, target.id);
-    else forgetSiteId(target.id);
     await c.env.DB.batch(replacementStatements);
   } catch (error) {
     if (patch.slug && isSlugTombstoneConflictError(error)) return c.json(slugTombstoneError(patch.slug), 409);

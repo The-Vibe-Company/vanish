@@ -282,7 +282,7 @@ describe('migration 0007_slug_namespace_triggers', () => {
           .toEqual({ id: 'porg_newbie', slug: '~newbie', plan: 'free', personal: 1 });
 
         // The additive migrations after 0007 match the schema used to bootstrap fresh databases.
-        const later = ['0008_custom_domain_http_validation.sql', '0009_d1_read_indexes.sql'];
+        const later = ['0008_custom_domain_http_validation.sql', '0009_sites_slug_index.sql'];
         expect(migrationFiles().slice(-later.length)).toEqual(later);
         for (const migration of later) {
           db.exec(readFileSync(new URL(`../migrations/${migration}`, import.meta.url), 'utf8'));
