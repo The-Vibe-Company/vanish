@@ -21,6 +21,8 @@ import domainRoutes, { customDomainMiddleware } from './routes/domains.js';
 import siteAccessRoutes from './routes/site-access.js';
 import { handleCleanup } from './cron/cleanup.js';
 import { structuredError } from './lib/api-response.js';
+import { getSiteIdentifierFromHost } from './lib/site-url.js';
+import { D1_RETRY_AFTER_SECONDS, isD1UnavailableError, temporarilyUnavailable } from './lib/d1-availability.js';
 import statsRoutes from './routes/stats.js';
 
 const app = new Hono<{ Bindings: Env }>();
@@ -48,8 +50,23 @@ app.use('/upload', rateLimitMiddleware);
 app.use('/billing/checkout', personalKeyOnly);
 app.use('/billing/portal', personalKeyOnly);
 
-// Health check
+// Health check: answers without touching D1 so it stays fast.
 app.get('/health', (c) => c.json({ status: 'ok', version: '0.1.0' }));
+
+// Readiness: one minimal D1 read, so monitoring sees when D1 refuses queries.
+app.get('/health/ready', async (c, next) => {
+  // Leave the path to the site on <site>.vanish.sh hosts.
+  if (getSiteIdentifierFromHost(c.env.BASE_URL, c.req.header('Host') || new URL(c.req.url).host)) return next();
+  c.header('Cache-Control', 'no-store');
+  try {
+    await c.env.DB.prepare('SELECT 1 AS ok FROM users LIMIT 1').first();
+  } catch (error) {
+    console.error('Readiness check failed:', error);
+    c.header('Retry-After', String(D1_RETRY_AFTER_SECONDS));
+    return c.json({ status: 'unavailable', version: '0.1.0', checks: { d1: 'unavailable' } }, 503);
+  }
+  return c.json({ status: 'ok', version: '0.1.0', checks: { d1: 'ok' } });
+});
 
 // Resolve customer-owned hosts before the canonical vanish.sh routes.
 app.route('/', domainRoutes);
@@ -91,6 +108,10 @@ app.notFound((c) => c.json(structuredError('not_found', 'Not found', 404), 404))
 // Error handler
 app.onError((err, c) => {
   console.error('Unhandled error:', err);
+  if (isD1UnavailableError(err)) {
+    // D1 refused (daily limit, overload, outage): say so, and when to retry.
+    return temporarilyUnavailable(c);
+  }
   return c.json(structuredError('internal_error', 'Internal server error', 500, { retryable: true }), 500);
 });
 

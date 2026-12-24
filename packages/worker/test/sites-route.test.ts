@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { clearSiteCache, siteRevocationKey } from '../src/lib/site-cache.js';
 import worker from '../src/index.js';
 import { hashApiKey } from '../src/middleware/auth.js';
 import type { Env, Tier } from '../src/types.js';
@@ -14,6 +15,8 @@ describe('site routes', () => {
   let beforeStatement: StatementHook | undefined;
 
   beforeEach(() => {
+    // Fixtures reuse identifiers across tests; start each one with an empty site cache.
+    clearSiteCache();
     const db = createSqliteD1();
     sqlite = db.sqlite;
     beforeStatement = undefined;
@@ -392,7 +395,8 @@ describe('site routes', () => {
       headers: authHeaders(key),
     });
     expect(remove.status).toBe(200);
-    expect(bucket.objects.size).toBe(0);
+    // Only the cache revocation marker written by the access change remains.
+    expect([...bucket.objects.keys()]).toEqual([siteRevocationKey(draft.id)]);
   });
 
   it('records privacy-light publish start events without paths or tokens', async () => {

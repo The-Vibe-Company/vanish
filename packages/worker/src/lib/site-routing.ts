@@ -39,7 +39,7 @@ export async function findSiteFile(db: D1Database, siteId: string, path: string)
 }
 
 export async function resolveSiteRoute(
-  db: D1Database,
+  findFile: (path: string) => Promise<SiteFile | null>,
   site: Site,
   request: { path: string; trailingSlash: boolean },
   settings: SiteSettings,
@@ -48,22 +48,22 @@ export async function resolveSiteRoute(
   const pathname = path ? `/${path}${trailingSlash ? '/' : ''}` : '/';
   const rewrite = settings.rewrites.find(rule => matchesRewrite(rule.source, pathname));
   if (rewrite) {
-    const file = await findSiteFile(db, site.id, rewriteDestination(rewrite, site.root_path));
+    const file = await findFile(rewriteDestination(rewrite, site.root_path));
     if (file) return rewrite.source === '/*' ? { file, fallback: true } : { file };
   }
 
   if (path) {
-    const index = await findSiteFile(db, site.id, `${path}/index.html`);
+    const index = await findFile(`${path}/index.html`);
     if (index) return trailingSlash ? { file: index } : { redirect: true };
 
     if (settings.cleanUrls && !trailingSlash) {
-      const file = await findSiteFile(db, site.id, `${path}.html`);
+      const file = await findFile(`${path}.html`);
       if (file) return { file };
     }
   }
 
   if (settings.spaFallback) {
-    const file = await findSiteFile(db, site.id, site.root_path);
+    const file = await findFile(site.root_path);
     if (file) return { file, fallback: true };
   }
 

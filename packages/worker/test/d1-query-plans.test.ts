@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index.js';
 import { handleCleanup } from '../src/cron/cleanup.js';
 import { hashApiKey } from '../src/middleware/auth.js';
+import { clearSiteCache } from '../src/lib/site-cache.js';
 import type { Env } from '../src/types.js';
 import { migratedSqlite, wrapSqliteD1 } from './helpers/sqlite-d1.js';
 
@@ -32,6 +33,7 @@ describe('D1 query plans', () => {
   let executed: Executed[];
 
   beforeEach(async () => {
+    clearSiteCache();
     sqlite = migratedSqlite();
     executed = [];
     env = {
@@ -108,6 +110,7 @@ describe('D1 query plans', () => {
     expect((await call('https://live.vanish.sh/missing', { method: 'HEAD' })).status).toBe(404);
     expect((await call('https://live-demo.vanish.sh/.vanish/health')).status).toBe(200);
     expect((await call('https://vanish.sh/sites/gone-demo/health')).status).toBe(410);
+    expect((await call('https://vanish.sh/health/ready')).status).toBe(200);
 
     expect(fullScans()).toEqual([]);
   });
